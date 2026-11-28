@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
-  postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
+  postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postReverseRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
   type RouteEditChange
 } from '@/api/client'
 import type { EffortScale, PlannedRoute, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
@@ -310,11 +310,26 @@ export const useRoutesStore = defineStore('routes', () => {
       putSaved(data.route)
       wasInGarmin = data.wasInGarmin
       history.value = { ...history.value, [id]: { canUndo: data.canUndo, canRedo: data.canRedo } }
-      // What the new line passes is no longer "nearby".
-      const passed = new Set(data.route.highlights.map(h => h.id))
-      nearby.value = nearby.value.filter(h => !passed.has(h.id))
+      // The rings again: what the line no longer passes becomes a ring, what it now passes leaves.
+      if (editingId.value === id) void startEdit(id)
     }, 'The route could not be changed.')
     return { ...result, wasInGarmin }
+  }
+
+  /** Ride it the other way round: an edit like any other, so undo puts it back. */
+  const reverse = async (id: number) => {
+    let wasInGarmin = false
+    let changedKm = 0
+    const result = await withBusy(id, 'edit', async () => {
+      const data = await postReverseRoute(id)
+      putSaved(data.route)
+      wasInGarmin = data.wasInGarmin
+      changedKm = data.changedKm
+      history.value = { ...history.value, [id]: { canUndo: data.canUndo, canRedo: data.canRedo } }
+      // The rings again: what the line no longer passes becomes a ring, what it now passes leaves.
+      if (editingId.value === id) void startEdit(id)
+    }, 'The route could not be reversed.')
+    return { ...result, wasInGarmin, changedKm }
   }
 
   /** Undo or redo a hand edit. */
@@ -410,7 +425,7 @@ export const useRoutesStore = defineStore('routes', () => {
     start, type, distanceKm, count, wishes, adventure, effort, chooseEffort,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
-    editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, stepEdit, loadNearbyInView,
+    editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,
     load, generate, save, rework, remove, sendToGarmin, setHome, setTab
   }
 })

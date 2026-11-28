@@ -1019,6 +1019,9 @@ export interface RouteLineUpdate {
   newShare: number | null;
   /** The via points the line is routed through, in riding order. */
   waypoints: Array<[number, number]>;
+  /** Who drew the line, when the whole line was drawn again (a reverse); absent keeps what is stored. */
+  router?: PlannedRoute['router'];
+  garminShare?: number;
 }
 
 /**
@@ -1029,13 +1032,15 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
   db.prepare(`UPDATE planned_route SET geometry = @geometry, distanceKm = @distanceKm, elevationUp = @elevationUp,
       elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
       highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
-      newShare = @newShare, waypoints = @waypoints WHERE id = @id`)
+      newShare = @newShare, waypoints = @waypoints,
+      router = COALESCE(@router, router), garminShare = COALESCE(@garminShare, garminShare) WHERE id = @id`)
     .run({
       id, geometry: JSON.stringify(u.geometry), distanceKm: u.distanceKm, elevationUp: u.elevationUp,
       elevationDown: u.elevationDown, surfaces: u.surfaces ? JSON.stringify(u.surfaces) : null,
       highlights: JSON.stringify(u.highlights), highlightCount: u.highlightCount, highlightsPer10Km: u.highlightsPer10Km,
       garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare,
-      waypoints: JSON.stringify(u.waypoints)
+      waypoints: JSON.stringify(u.waypoints),
+      router: u.router ?? null, garminShare: u.garminShare ?? null
     }).changes > 0;
 
 /** Keep a suggestion. Returns false when the id does not exist. */

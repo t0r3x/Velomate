@@ -7,7 +7,7 @@ import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
-  reshapeRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
+  reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
@@ -112,6 +112,19 @@ routePlannerRouter.post('/api/routes/:id/reshape', async (req: Request, res: Res
     res.json({ route: edited, ...editState(route.id), wasInGarmin: !!route.garminCourseId });
   } catch (err: any) {
     fail(res, err, 'The route could not be changed.');
+  }
+});
+
+/** A saved route the other way round, as an edit: undo puts it back. */
+routePlannerRouter.post('/api/routes/:id/reverse', async (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  if (route.status !== 'saved') return res.status(400).json({ error: 'Save the route first, then edit it.' });
+  try {
+    const { route: reversed, changedKm } = await reverseRoute(route.id);
+    res.json({ route: reversed, changedKm, ...editState(route.id), wasInGarmin: !!route.garminCourseId });
+  } catch (err: any) {
+    fail(res, err, 'The route could not be reversed.');
   }
 });
 

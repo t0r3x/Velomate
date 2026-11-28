@@ -301,7 +301,9 @@
   height: 100%;
   overflow: hidden;
 }
-.rp-map { position: relative; flex: 1; min-height: 0; }
+/* A size container: the overlays rearrange by the map's own width (a narrow map column on a wide
+   screen has the same problem as a phone). */
+.rp-map { position: relative; flex: 1; min-height: 0; container-type: inline-size; container-name: rp-map; }
 .rp-map-canvas { position: absolute; inset: 0; }
 
 /* Overlay colours against the map tiles. These follow the map, not the theme: the cycling map
@@ -344,8 +346,11 @@
 .rp-map-btn:disabled { opacity: 0.45; cursor: default; }
 .rp-map-btn:disabled:hover { color: var(--text-secondary); }
 /* Undo / redo while editing: top left, away from the layer toggles. */
-.rp-map-history { position: absolute; z-index: 800; top: 0.75rem; left: 0.75rem; }
+.rp-map-history { position: absolute; z-index: 800; top: 0.75rem; left: 0.75rem; display: flex; align-items: center; }
 .rp-map-history .rp-map-btn { padding: 0.4rem 0.75rem; }
+/* Done stands apart from the undo/redo pair, in the accent: it is the way out of editing. */
+.rp-map-history .rp-map-reverse { margin-left: 0.4rem; }
+.rp-map-history .rp-map-done { margin-left: 0.4rem; color: var(--text-primary); border-color: var(--primary-color); }
 
 /* A map layer that could not be loaded: under the layer toggles, where it was switched on. */
 .rp-map-warning {
@@ -426,9 +431,12 @@
    both maps and unlike the route's own dots; the line can be grabbed; the drag shows a guide. */
 /* Editing: highlights beside the route as amber rings, the same colour as the route's own highlights. */
 .rp-hl-near { fill: #0f172a; fill-opacity: 0.45; stroke: #f59e0b; stroke-width: 3; stroke-opacity: 1; cursor: pointer; }
-.rp-line-grab { stroke: transparent; fill: none; cursor: grab; }
+/* touch-action: none, or a finger on the line scrolls or pans instead of dragging it. */
+.rp-line-grab { stroke: transparent; fill: none; cursor: grab; touch-action: none; }
 .rp-map.is-editing .rp-line.is-selected { stroke-dasharray: none; }
-.rp-via-icon { cursor: grab; }
+.rp-via-icon { cursor: grab; touch-action: none; }
+/* Touch: a 36 px target with the 16 px dot in its middle. */
+.rp-via-icon.is-touch { display: flex; align-items: center; justify-content: center; }
 .rp-via-icon span { display: block; width: 16px; height: 16px; box-sizing: border-box; background: #fff; border: 3px solid #111827; border-radius: 50%; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
 .rp-via-icon:hover span { transform: scale(1.2); }
 /* Dragging: the stretch that will change greyed, an elastic from its two ends through the
@@ -545,6 +553,20 @@
 }
 @media (max-width: 480px) {
   .rp-field-row { flex-direction: column; gap: 1.1rem; }
-  .rp-map-controls { top: 0.5rem; right: 0.5rem; }
   .rp-profile-bar { padding: 0.6rem 0.85rem 0.4rem; }
+}
+
+/* A narrow map (a phone, or a narrow map column): the layer buttons wrap from the right and let
+   touches through between them; undo, redo, Reverse and Done move to the bottom left, above the
+   hint, which becomes a bar clear of the zoom buttons; warnings sit above them. */
+@container rp-map (max-width: 640px) {
+  .rp-map-controls { top: 0.5rem; right: 0.5rem; left: 0.5rem; flex-wrap: wrap; justify-content: flex-end; gap: 0.3rem; pointer-events: none; }
+  .rp-map-controls > * { pointer-events: auto; }
+  .rp-map-btn { padding: 0.35rem 0.6rem; font-size: 0.7rem; }
+  .rp-map-history { top: auto; bottom: 5.6rem; left: 0.5rem; z-index: 810; flex-wrap: wrap; gap: 0.3rem; }
+  /* 40 px tall: a fingertip target. */
+  .rp-map-history .rp-map-btn { min-height: 2.5rem; padding: 0.5rem 0.85rem; font-size: 0.8rem; }
+  .rp-map-history .rp-map-reverse, .rp-map-history .rp-map-done { margin-left: 0; }
+  .rp-map-warning { top: auto; bottom: 8.4rem; left: 0.5rem; right: 0.5rem; max-width: none; }
+  .rp-map-hint { left: 0.5rem; right: 3.4rem; bottom: 0.5rem; transform: none; text-align: center; font-size: 0.72rem; border-radius: var(--radius-sm); }
 }

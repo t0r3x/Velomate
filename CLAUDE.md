@@ -435,6 +435,8 @@ POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highligh
 POST   /api/routes/:id/reshape              ← saved routes: { from: {lat,lng}, to } (line grabbed) or { moveIndex, to }
                                                (via point moved) → { route, canUndo, canRedo, wasInGarmin }.
                                                409 while a generation or another change is running
+POST   /api/routes/:id/reverse              ← saved routes: the route the other way round, as an edit (undoable)
+                                               → { route, changedKm, canUndo, canRedo, wasInGarmin }
 POST   /api/routes/:id/undo-edit|redo-edit  ← → { route, canUndo, canRedo }: steps through this session's reshapes (up to 50;
                                                dropped once the route is sent to Garmin or deleted)
 GET    /api/routes/:id/nearby               ← { highlights[] } within 2.5 km of the route that it does not pass
@@ -1295,6 +1297,17 @@ restart, dropped when the route is sent to Garmin: undoing then would put back t
 the new course. The view stays put
 while editing.
 
+**Reverse** ("Reverse" on the map while editing, `reverseRoute()`): never the line turned back to front, which
+would ride one-way streets and one-way turns against the traffic. The line is routed again from its end through
+its via points in reverse order (`routeStretch()`, Komoot's profile, Garmin as fallback), so it keeps every road
+the other way round where that is legal and takes the legal way where it is not. `changedKm` (sampled every 50 m,
+25 m from the old line) goes in the toast, climbing swaps up and down plus the measured difference, highlights
+and their km are measured again, `router` / `garminShare` follow whoever drew the new line (a `RouteLineUpdate`
+may carry them; undo restores them). In-and-backs the reverse made are cut, ones the route already had stay (the
+athlete's own), and a line that came back without altitude takes the old line's. Name and description stay as they
+were, also when the description tells the old direction. Same lock, same history and the same dropped Garmin link
+as a reshape.
+
 **Failures are said, not swallowed.** A generation collects notices (`addNotice()`, shown under the form with a
 warning icon): Garmin not reached or stopping mid-run (Komoot drew alone), Komoot routing giving up (Garmin drew
 alone), all of Garmin's round trips failing, adventure mode with nothing to go by. On the map a warning appears
@@ -1394,6 +1407,14 @@ the dashboard opens once and drops from the address. The map is Leaflet (`RouteM
 - Popup content is built as DOM nodes: highlight names come from Komoot and are not markup.
 - Below 1024px (the dashboard's own breakpoint) it is one column and the page scrolls; above it the panel
   scrolls inside its card and the map fills the rest.
+- **Dragging is pointer events on the line and handle elements** (`pointerdown` on `getElement()`, then
+  `pointermove`/`pointerup` on the window, `touch-action: none`), not Leaflet's mouse events: on a phone those
+  only fire after the finger lifts, so a drag never started, and a long press reached the map as a right-click,
+  which sets the start. The right-click start is off while editing and on touch screens (`COARSE`), which also
+  get a 32 px grab line, 36 px handle targets and a wider snap. A map narrower than 640 px (a **container query**
+  on `.rp-map`, so a narrow map column on a wide screen counts too): layer buttons wrap from the right and let
+  touches through between them, undo / redo / Reverse / Done sit bottom left above the hint, the hint is a bar clear
+  of the zoom buttons, warnings above those. A drag still going when the map unmounts is ended first (`endDrag`).
 - `ElevationProfile.vue` never scales its axis below 80 m: a polder loop with 40 m of climbing would
   otherwise be drawn like a mountain stage. Hovering it marks the point on the map.
 

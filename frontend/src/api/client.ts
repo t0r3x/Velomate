@@ -316,6 +316,12 @@ export const postReshapeRoute = (id: number, change: RouteEditChange) =>
     body: JSON.stringify(change)
   })
 
+/** A saved route the other way round (routed again, so one-way streets are kept); undo puts it back. */
+export const postReverseRoute = (id: number) =>
+  request<{ route: PlannedRoute; changedKm: number; canUndo: boolean; canRedo: boolean; wasInGarmin: boolean }>(
+    `/api/routes/${id}/reverse`, { method: 'POST' }
+  )
+
 /** Undo or redo a hand edit. */
 export const postStepRouteEdit = (id: number, direction: 'undo' | 'redo') =>
   request<{ route: PlannedRoute; canUndo: boolean; canRedo: boolean }>(`/api/routes/${id}/${direction}-edit`, { method: 'POST' })

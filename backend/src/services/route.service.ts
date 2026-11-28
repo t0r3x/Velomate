@@ -2843,7 +2843,8 @@ const lineOf = (route: PlannedRoute): RouteLineUpdate => ({
   geometry: route.geometry, distanceKm: route.distanceKm, elevationUp: route.elevationUp, elevationDown: route.elevationDown,
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
-  newShare: route.newShare, waypoints: route.waypoints ?? []
+  newShare: route.newShare, waypoints: route.waypoints ?? [],
+  router: route.router, garminShare: route.garminShare
 });
 
 /**
@@ -3038,6 +3039,118 @@ export const endSend = (id: number): void => { sending.delete(id); };
  * race the edit, which writes its line and its undo step when it lands.
  */
 export const isReshaping = (id: number): boolean => reshaping === id;
+
+/** Within this distance of the old line a point of the reversed line is "the same road" (metres). */
+const SAME_ROAD_M = 25;
+
+/**
+ * The route ridden the other way round. Not the line turned back to front: a one-way street or a
+ * turn that is only allowed one way would then be ridden against it. The line is routed again
+ * from the start through its via points in reverse order, so the router keeps every road the
+ * other way round where that is allowed and finds the legal way where it is not. `changedKm`
+ * is how much of the new line leaves the old one, for the toast.
+ */
+const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm: number }> => {
+  const original = getPlannedRoute(id);
+  if (!original) throw new RouteError(404, 'Route not found.');
+  const coords = original.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
+  if (coords.length < 2) throw new RouteError(400, 'This route has no line to reverse.');
+  const line = indexLine(coords);
+  const vias = locateVias(line, routeWaypoints(original).map(([lat, lng]) => ({ lat, lng }))).map(v => v.p).reverse();
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  const routed = await routeStretch(original.type, [last, ...vias, first]);
+  // In-and-backs the reverse made are cut (a via point on a one-way path reached the legal way
+  // can mean riding in to it and back out); one the route already had stays, it was the
+  // athlete's own choice (the reshape's rule).
+  const oldTips = stubsOf(line).map(st => line.pointAt((st.fromM + st.toM) / 2));
+  const routedLine = indexLine(routed.coords);
+  const made = stubsOf(routedLine).filter(st => {
+    const tip = routedLine.pointAt((st.fromM + st.toM) / 2);
+    return !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
+  });
+  const keep = (i: number) => !made.some(st => routedLine.along[i] > st.fromM && routedLine.along[i] < st.toM);
+  const tour: RoutedTour = made.length === 0 ? routed : {
+    ...routed,
+    coords: routed.coords.filter((_, i) => keep(i)),
+    surfaceAt: routed.surfaceAt?.filter((_, i) => keep(i))
+  };
+  if (made.length > 0) logger.info(`[Routes] Reverse: ${made.length} in-and-back(s) the routing made cut`);
+  let geometry = simplifyTour(tour);
+  // Garmin's line comes without altitude when its elevation call fails: the old line's
+  // altitude at the nearest place, or a hilly route would be stored flat.
+  if (geometry.every(([, , alt]) => !alt) && coords.some(c => c.alt)) {
+    const altAt = (m: number) => {
+      let i = 1;
+      while (i < coords.length - 1 && line.along[i] < m) i++;
+      const span = line.along[i] - line.along[i - 1];
+      const t = span > 0 ? Math.max(0, Math.min(1, (m - line.along[i - 1]) / span)) : 0;
+      return coords[i - 1].alt + t * (coords[i].alt - coords[i - 1].alt);
+    };
+    geometry = geometry.map(([lat, lng]) => [lat, lng, Math.round(altAt(line.nearest({ lat, lng }).at) * 10) / 10] as [number, number, number]);
+  }
+  const newCoords = geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
+
+  // How much of it rides elsewhere than before, sampled every 50 m.
+  const newLine = indexLine(newCoords);
+  const total = newLine.along[newLine.along.length - 1];
+  let elsewhereM = 0;
+  for (let m = 25; m < total; m += 50) if (line.nearest(newLine.pointAt(m)).metres > SAME_ROAD_M) elsewhereM += 50;
+
+  // Climbing turns round: what was descended is now climbed. The difference between the two
+  // lines is measured the same way on both, as stored (the reshape's rule).
+  const oldClimb = climbOf(coords);
+  const newClimb = climbOf(newCoords);
+  const distance = Math.round((original.distanceKm + lineKm(newCoords) - lineKm(coords)) * 10) / 10;
+
+  const config = ROUTE_TYPES[original.type];
+  const pool = await fetchHighlights(original.start, Math.round(Math.max(distance, original.targetKm ?? distance) * REACH_SHARE * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
+    .catch(() => [] as Highlight[]);
+  markDensity(pool);
+  const chosen = new Set(original.highlights.filter(h => h.chosen).map(h => h.id));
+  const highlights = pool.length > 0
+    ? highlightsAlong(newLine, pool, chosen, config.highlightSports[0])
+    : original.highlights.map(h => ({ ...h, atKm: Math.round(newLine.nearest(h).at / 100) / 10 })).sort((a, b) => a.atKm - b.atKm);
+
+  const update: RouteLineUpdate = {
+    geometry,
+    distanceKm: distance,
+    elevationUp: Math.max(0, Math.round(original.elevationDown - oldClimb.down + newClimb.up)),
+    elevationDown: Math.max(0, Math.round(original.elevationUp - oldClimb.up + newClimb.down)),
+    // The router's own mix for the whole new line; the old one when it gave none.
+    surfaces: tour.surfaces && (tour.surfaces.unknown ?? 0) <= 0.5 ? tour.surfaces : original.surfaces,
+    highlights,
+    highlightCount: highlights.length,
+    highlightsPer10Km: Math.round((highlights.length / Math.max(distance, 1)) * 100) / 10,
+    garminCourseId: null,
+    garminSyncedAt: null,
+    newShare: editedNewShare(original, newCoords),
+    waypoints: vias.map(roundPoint),
+    // The whole line was drawn again, by whoever routed it now.
+    router: tour.router,
+    garminShare: tour.garminShare ?? (tour.router === 'garmin' ? 1 : 0)
+  };
+  const history = historyOf(id);
+  history.undo.push(lineOf(original));
+  if (history.undo.length > EDIT_HISTORY_MAX) history.undo.shift();
+  history.redo = [];
+  updateRouteLine(id, update);
+  const changedKm = Math.round(elsewhereM / 100) / 10;
+  logger.info(`[Routes] Reversed "${original.name}": ${original.distanceKm} → ${distance} km, ${changedKm} km on other roads`);
+  const stored = getPlannedRoute(id);
+  if (!stored) throw new RouteError(500, 'The reversed route could not be stored.');
+  return { route: withEstimates(stored), changedKm };
+};
+
+/** Reverse a saved route. The same lock and the same history as a hand edit. */
+export const reverseRoute = (id: number): Promise<{ route: PlannedRoute; changedKm: number }> => {
+  if (inFlight) return Promise.reject(new RouteError(409, 'Wait until the routes being made are ready.'));
+  if (sending.has(id)) return Promise.reject(new RouteError(409, 'This route is being sent to Garmin.'));
+  reshaping = id;
+  const run = runReverse(id);
+  inFlight = run.then(() => [] as PlannedRoute[], () => [] as PlannedRoute[]).finally(() => { inFlight = null; progress = null; reshaping = null; });
+  return run;
+};
 
 /** Reshape a route by hand. Shares the single-flight lock: one change to the routes at a time. */
 export const reshapeRoute = (id: number, change: RouteEditChange): Promise<PlannedRoute> => {

@@ -279,7 +279,8 @@
           :nearby-failed="store.nearbyFailed"
           :can-undo="store.editingId !== null && !store.generating && store.canUndo(store.editingId)"
           :can-redo="store.editingId !== null && !store.generating && store.canRedo(store.editingId)"
-          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape" @step-edit="stepEditing" @view="store.loadNearbyInView"
+          :locked="store.generating"
+          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape" @step-edit="stepEditing" @stop-edit="store.stopEdit()" @reverse="reverseEditing" @view="store.loadNearbyInView"
         />
         <div v-if="store.selected" class="rp-profile-bar">
           <div class="rp-profile-head">
@@ -490,6 +491,23 @@ async function reshape(change: RouteEditChange) {
   } else if (!result.ok && result.error) {
     toast('error', 'Not changed', result.error)
   }
+}
+
+/** The route being edited, the other way round. Says how much had to take another road. */
+async function reverseEditing() {
+  const id = store.editingId
+  if (id === null) return
+  const result = await store.reverse(id)
+  if (!result.ok) {
+    if (result.error) toast('error', 'Not reversed', result.error)
+    return
+  }
+  const roads = result.changedKm >= 0.1
+    ? `${result.changedKm.toFixed(1)} km takes other roads than the way out did.`
+    : 'The same roads, the other way round.'
+  toast('success', 'Direction reversed', result.wasInGarmin
+    ? `${roads} The course in Garmin Connect is still the old direction: send it again to replace it.`
+    : roads, result.wasInGarmin ? 8000 : undefined)
 }
 
 async function stepEdit(route: PlannedRoute, direction: 'undo' | 'redo') {

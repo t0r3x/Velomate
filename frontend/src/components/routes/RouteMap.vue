@@ -32,15 +32,24 @@
     </div>
 
     <!-- Undo / redo while editing, where the dragging happens (also Ctrl+Z / Ctrl+Y). -->
-    <div v-if="editing" class="rp-map-seg rp-map-history" role="group" aria-label="Edit history">
+    <div v-if="editing" class="rp-map-history">
+      <div class="rp-map-seg" role="group" aria-label="Edit history">
+        <button
+          type="button" class="rp-map-btn" :disabled="busy || !canUndo"
+          aria-label="Undo" title="Undo (Ctrl+Z)" @click="emit('step-edit', 'undo')"
+        ><i class="fa-solid fa-rotate-left"></i></button>
+        <button
+          type="button" class="rp-map-btn" :disabled="busy || !canRedo"
+          aria-label="Redo" title="Redo (Ctrl+Y)" @click="emit('step-edit', 'redo')"
+        ><i class="fa-solid fa-rotate-right"></i></button>
+      </div>
+      <!-- The other way round: routed again, so one-way streets stay legal. -->
       <button
-        type="button" class="rp-map-btn" :disabled="busy || !canUndo"
-        aria-label="Undo" title="Undo (Ctrl+Z)" @click="emit('step-edit', 'undo')"
-      ><i class="fa-solid fa-rotate-left"></i></button>
-      <button
-        type="button" class="rp-map-btn" :disabled="busy || !canRedo"
-        aria-label="Redo" title="Redo (Ctrl+Y)" @click="emit('step-edit', 'redo')"
-      ><i class="fa-solid fa-rotate-right"></i></button>
+        type="button" class="rp-map-btn rp-map-reverse" :disabled="busy || locked"
+        title="Ride it the other way round" @click="emit('reverse')"
+      >Reverse</button>
+      <!-- Done here too: on a phone the card's Done is below the whole form. -->
+      <button type="button" class="rp-map-btn rp-map-done" @click="emit('stop-edit')">Done</button>
     </div>
 
     <!-- A layer that could not be loaded says so, instead of the map just staying empty. -->
@@ -82,6 +91,8 @@ const props = defineProps<{
   rerouting?: boolean
   /** Komoot's highlights could not be loaded while editing. */
   nearbyFailed?: boolean
+  /** Another route is being made or reworked: one change to the routes at a time. */
+  locked?: boolean
   /** The route being edited has a change to undo / to redo. */
   canUndo?: boolean
   canRedo?: boolean
@@ -94,6 +105,10 @@ const emit = defineEmits<{
   /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. */
   reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; to: { lat: number; lng: number } }]
   'step-edit': [direction: 'undo' | 'redo']
+  /** Ride the route being edited the other way round. */
+  reverse: []
+  /** Stop editing (the map's Done). */
+  'stop-edit': []
   /** While editing: the part of the map in view (centre, radius to a corner in km), to load its highlights. */
   view: [view: { lat: number; lng: number; radiusKm: number }]
 }>()
@@ -385,18 +400,21 @@ function drawRoutes() {
     arrowsFor(selected).forEach(m => m.addTo(routeLayer))
     // Editing: a wide grab line on top, pressed and dragged to move the route.
     if (props.editing) {
-      L.polyline(line, { className: 'rp-line-grab', weight: 18 })
-        .on('mousedown', e => startDrag(e as L.LeafletMouseEvent))
+      // Pointer events on the element itself, not Leaflet's mouse events: on a touch screen those
+      // only arrive after the finger lifts, so the drag never started and a long press reached
+      // the map as a right-click instead (which set the start).
+      const grab = L.polyline(line, { className: 'rp-line-grab', weight: COARSE ? 32 : 18 })
         .on('mousemove', e => showGrab(e as L.LeafletMouseEvent))
         .on('mouseout', hideGrab)
         .addTo(routeLayer)
+      grab.getElement()?.addEventListener('pointerdown', ev => startDrag(ev as PointerEvent))
       // The via points the route hangs on, as handles: drag one to move it, or drag the line
       // between two of them to add one. Only the stretch between its neighbours is redrawn.
       ;(selected.waypoints ?? []).forEach(([lat, lng], index) => {
-        L.marker([lat, lng], { icon: viaIcon, zIndexOffset: 800, keyboard: false, title: 'Drag to move this point' })
-          .on('mousedown', e => startDrag(e as L.LeafletMouseEvent, index))
+        const handle = L.marker([lat, lng], { icon: COARSE ? viaIconTouch : viaIcon, zIndexOffset: 800, keyboard: false, title: 'Drag to move this point' })
           .on('mouseover', hideGrab)
           .addTo(routeLayer)
+        handle.getElement()?.addEventListener('pointerdown', ev => startDrag(ev as PointerEvent, index))
       })
     }
 
@@ -451,8 +469,12 @@ function drawRoutes() {
 // to the other. On release the planner routes that stretch; the elastic stays until it has.
 
 const dragIcon = L.divIcon({ className: 'rp-drag-icon', html: '<span></span>', iconSize: [18, 18], iconAnchor: [9, 9] })
+/** A touch screen: bigger targets, and a long press is not a right-click. */
+const COARSE = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
 /** A via point's handle: white with a dark rim, like Garmin's shaping points. */
 const viaIcon = L.divIcon({ className: 'rp-via-icon', html: '<span></span>', iconSize: [16, 16], iconAnchor: [8, 8] })
+/** The same, with a finger-sized target around it (the dot itself stays the same size). */
+const viaIconTouch = L.divIcon({ className: 'rp-via-icon is-touch', html: '<span></span>', iconSize: [36, 36], iconAnchor: [18, 18] })
 /** Where the line would be grabbed, under the pointer while it is over the line. */
 const grabIcon = L.divIcon({ className: 'rp-grab-icon', html: '<span></span>', iconSize: [14, 14], iconAnchor: [7, 7] })
 /** A drop within this many pixels of a ring lands on that highlight. */
@@ -560,7 +582,8 @@ function dragSpan(route: PlannedRoute, grab: L.LatLng, viaIndex?: number) {
 function ringAt(m: L.Map, at: L.LatLng): RouteHighlight | null {
   const p = m.latLngToContainerPoint(at)
   let snap: RouteHighlight | null = null
-  let best = SNAP_PX
+  // A fingertip covers more than a pointer does.
+  let best = COARSE ? SNAP_PX * 1.5 : SNAP_PX
   for (const h of showHighlights.value ? props.nearby ?? [] : []) {
     const d = m.latLngToContainerPoint([h.lat, h.lng]).distanceTo(p)
     if (d < best) { best = d; snap = h }
@@ -583,21 +606,28 @@ function hideGrab() {
 }
 
 let dragging = false
+/** Ends the drag in progress, if any: the map going away must not leave its window listeners. */
+let endDrag: (() => void) | null = null
 
-/** `viaIndex`: a via point's handle was grabbed, not the line. */
-function startDrag(e: L.LeafletMouseEvent, viaIndex?: number) {
-  if (!map || props.busy) return
+/**
+ * A press on the line or on a handle (`viaIndex`), by mouse, pen or finger alike: pointer events
+ * throughout, followed on the window so a drag that leaves the line keeps going.
+ */
+function startDrag(e: PointerEvent, viaIndex?: number) {
+  if (!map || props.busy || dragging) return
+  if (e.pointerType === 'mouse' && e.button !== 0) return
   const selected = props.routes.find(r => r.id === props.selectedId)
   if (!selected) return
-  // stop() on a Leaflet event only stops it reaching the map; the DOM mousedown's default
-  // (starting a text selection across the page while dragging) needs the original event.
-  L.DomEvent.stop(e)
-  L.DomEvent.preventDefault(e.originalEvent)
+  // Not to the map (it would pan), and no text selection across the page while dragging.
+  e.preventDefault()
+  e.stopPropagation()
   const m = map
   m.dragging.disable()
   hideGrab()
   dragging = true
-  const from = e.latlng
+  const pointerId = e.pointerId
+  const latLngOf = (ev: PointerEvent) => m.mouseEventToLatLng(ev as unknown as MouseEvent)
+  const from = latLngOf(e)
   const span = dragSpan(selected, from, viaIndex)
   dragLayer.clearLayers()
   // The stretch that is about to change, greyed over the route.
@@ -605,10 +635,13 @@ function startDrag(e: L.LeafletMouseEvent, viaIndex?: number) {
   const elastic = L.polyline([span.prev, from, span.next], { className: 'rp-drag-guide', interactive: false }).addTo(dragLayer)
   const ghost = L.marker(from, { icon: dragIcon, interactive: false, keyboard: false, zIndexOffset: 1000 }).addTo(dragLayer)
   let done = false
-  const move = (ev: L.LeafletMouseEvent) => {
+  const move = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    ev.preventDefault()
     // Over a ring the point jumps onto it: that is where it will land.
-    const ring = ringAt(m, ev.latlng)
-    const at = ring ? L.latLng(ring.lat, ring.lng) : ev.latlng
+    const latlng = latLngOf(ev)
+    const ring = ringAt(m, latlng)
+    const at = ring ? L.latLng(ring.lat, ring.lng) : latlng
     ghost.setLatLng(at)
     ghost.getElement()?.classList.toggle('is-snapped', !!ring)
     elastic.setLatLngs([span.prev, at, span.next])
@@ -617,9 +650,10 @@ function startDrag(e: L.LeafletMouseEvent, viaIndex?: number) {
     if (done) return
     done = true
     dragging = false
-    m.off('mousemove', move)
-    m.off('mouseup', up)
-    document.removeEventListener('mouseup', outside)
+    endDrag = null
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', cancel)
     m.dragging.enable()
     const ring = to ? ringAt(m, to) : null
     const target = ring ? L.latLng(ring.lat, ring.lng) : to
@@ -634,12 +668,19 @@ function startDrag(e: L.LeafletMouseEvent, viaIndex?: number) {
       ? { moveIndex: viaIndex, to: { lat: target.lat, lng: target.lng } }
       : { from: { lat: from.lat, lng: from.lng }, to: { lat: target.lat, lng: target.lng } })
   }
-  const up = (ev: L.LeafletMouseEvent) => finish(ev.latlng)
-  // Let go outside the map: the drag is cancelled.
-  const outside = () => setTimeout(() => finish(null), 0)
-  m.on('mousemove', move)
-  m.on('mouseup', up)
-  document.addEventListener('mouseup', outside)
+  const up = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    // Let go outside the map: the drag is cancelled.
+    const r = m.getContainer().getBoundingClientRect()
+    const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom
+    finish(inside ? latLngOf(ev) : null)
+  }
+  // The system took the pointer (a scroll, an incoming call): nothing changes.
+  const cancel = (ev: PointerEvent) => { if (ev.pointerId === pointerId) finish(null) }
+  endDrag = () => finish(null)
+  window.addEventListener('pointermove', move, { passive: false })
+  window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', cancel)
 }
 
 function applyHover() {
@@ -670,7 +711,13 @@ onMounted(() => {
 
   map.on('click', e => { if (props.picking) emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng }) })
   // Right-click sets the start at any time, without entering picking mode first.
-  map.on('contextmenu', e => emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng }))
+  // Not while editing, and not on a touch screen: there a long press is how a finger grabs
+  // the line, and it set the start instead.
+  map.on('contextmenu', e => {
+    const pe = e.originalEvent as PointerEvent
+    if (props.editing || COARSE || pe.pointerType === 'touch' || pe.pointerType === 'pen') return
+    emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng })
+  })
 
   applyBase()
   applyHeatmap()
@@ -685,6 +732,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  endDrag?.()
   if (viewTimer) clearTimeout(viewTimer)
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
