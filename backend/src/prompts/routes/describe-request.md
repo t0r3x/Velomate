@@ -1,0 +1,3 @@
+BIKE TYPE: {{TYPE}}
+
+{{ROUTES}}

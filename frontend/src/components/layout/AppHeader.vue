@@ -34,6 +34,15 @@
     </div>
 
     <div class="ah-actions">
+      <!-- The way to the route planner, and back from it: the app's only other view. -->
+      <button
+        type="button" class="ah-action" :class="{ 'is-current': onRoutes }"
+        :aria-label="onRoutes ? 'Back to the dashboard' : 'Route planner'"
+        :title="onRoutes ? 'Back to the dashboard' : 'Route planner'"
+        @click="router.push(onRoutes ? '/' : '/routes')"
+      >
+        <i class="fa-solid" :class="onRoutes ? 'fa-arrow-left' : 'fa-route'"></i>
+      </button>
       <!-- Same glyphs as the dialogs they open (Training Profile: user-gear, Preferences: wrench). -->
       <button type="button" class="ah-action" aria-label="Training profile" @click="emit('open-profile')">
         <i class="fa-solid fa-user-gear"></i>
@@ -66,6 +75,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore }           from '@/stores/auth.store'
 import { useProfileStore }        from '@/stores/profile.store'
 import { useActivitiesStore }     from '@/stores/activities.store'
@@ -82,6 +92,10 @@ import veloIcon from '@/assets/velomate_icon.png'
 
 // The dialogs these open live in DashboardView, which keeps at most one open at a time.
 const emit = defineEmits<{ 'open-settings': []; 'open-profile': []; 'open-preferences': [] }>()
+
+const router = useRouter()
+const route  = useRoute()
+const onRoutes = computed(() => route.name === 'routes')
 
 // In Electron the header lives inside the title bar (which carries the icon and name), so it
 // skips its own brand; in the browser it is a card above the dashboard.
@@ -429,6 +443,8 @@ const tip = computed(() => {
   cursor: pointer;
 }
 .ah-action:hover { color: var(--text-primary); background: var(--raise); }
+/* The view you are in: the accent marks an active state, as it does on the range presets. */
+.ah-action.is-current { color: var(--text-primary); border-color: var(--primary-color); }
 .ah-action:focus-visible { outline: none; }
 .kbd-nav .ah-action:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
 

@@ -57,6 +57,7 @@ import { getAgeProfile, getAge, setAgeFromAthlete, applyGarminBirthDate, isSaneA
 import { UserHRProfile } from './types';
 import { localDate, localDateTime, normalizeStartTime, APP_NAME, fromRpe, fromFeeling } from './utils';
 import logger from './logger';
+import { routePlannerRouter } from './route-planner.router';
 
 dotenv.config();
 
@@ -1762,6 +1763,11 @@ const runGeminiAutoCheck = async () => {
 
 runGeminiAutoCheck();
 setInterval(runGeminiAutoCheck, 60 * 60 * 1000);
+
+// ── Route planner ─────────────────────────────────────────────────────────────
+// A separate view with its own router (route-planner.router.ts). Mounted before the SPA
+// catch-all below, which would otherwise answer its GETs with index.html.
+app.use(routePlannerRouter);
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 

@@ -151,6 +151,53 @@ db.exec(`
     executionScore      INTEGER,
     executionNote       TEXT
   );
+
+  CREATE TABLE IF NOT EXISTS planned_route (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT    NOT NULL,
+    description     TEXT,
+    type            TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'suggested',
+    targetKm        REAL,
+    distanceKm      REAL,
+    elevationUp     INTEGER,
+    elevationDown   INTEGER,
+    durationMin     INTEGER,
+    durationSource  TEXT,
+    startLat        REAL,
+    startLng        REAL,
+    startLabel      TEXT,
+    geometry        TEXT    NOT NULL,
+    highlights      TEXT    NOT NULL,
+    surfaces        TEXT,
+    highlightCount  INTEGER,
+    highlightsPer10Km REAL,
+    generatedAt     TEXT,
+    savedAt         TEXT,
+    garminCourseId  TEXT,
+    garminSyncedAt  TEXT,
+    source          TEXT,
+    router          TEXT,
+    garminShare     REAL
+  );
+`);
+
+// planned_route existed for a day without garminShare (routes were drawn by one engine then).
+if (!hasColumn('planned_route', 'garminShare')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN garminShare REAL');
+}
+if (!hasColumn('planned_route', 'newShare')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN newShare REAL');
+}
+
+// Where a recorded ride went, for the route planner's adventure mode. One row per ride that
+// was asked for; geometry is '[]' for a ride without GPS, so it is not asked for again.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS activity_track (
+    activityId TEXT PRIMARY KEY,
+    geometry   TEXT NOT NULL,
+    fetchedAt  TEXT
+  );
 `);
 
 // Additive migration for installs whose `recommendation` table predates `nextWeekFocus` —
@@ -732,4 +779,182 @@ export const getUnscoredFreeSuggestions = (limit = 5): FreeSuggestion[] => {
        ORDER BY id DESC LIMIT ?`
   ).all(limit) as any[];
   return rows.map(freeRowToSuggestion).filter((s): s is FreeSuggestion => s !== null);
+};
+
+// ── Route planner ────────────────────────────────────────────────────────────
+
+export type RouteType = 'road' | 'gravel' | 'mtb';
+/** 'suggested' rows are the current batch and are replaced by the next one; 'saved' rows are kept. */
+export type RouteStatus = 'suggested' | 'saved';
+
+export interface RouteHighlight {
+  id: number;
+  name: string;
+  kind: 'point' | 'segment';
+  sport: string;
+  lat: number;
+  lng: number;
+  /** Where along the route it is passed. */
+  atKm: number;
+  lengthKm: number;
+  imageUrl: string | null;
+  /** True when the AI built the route around it; false when the route merely passes it. */
+  chosen: boolean;
+}
+
+export interface PlannedRoute {
+  id: number;
+  name: string;
+  description: string | null;
+  type: RouteType;
+  status: RouteStatus;
+  targetKm: number | null;
+  distanceKm: number;
+  elevationUp: number;
+  elevationDown: number;
+  durationMin: number | null;
+  /** 'athlete' = from the athlete's own average speed on this kind of ride, 'typical' = a usual speed for the bike type. */
+  durationSource: 'athlete' | 'typical' | null;
+  /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
+  source: 'ai' | 'garmin' | 'highlights';
+  /** Whose routing drew the line: Garmin's popularity routing, Komoot's, or 'mixed' when each stretch was taken from the one that passed more highlights. */
+  router: 'garmin' | 'komoot' | 'mixed';
+  /** Share of the line's length (0..1) drawn by Garmin's popularity routing. */
+  garminShare: number;
+  /** Share of the line (0..1) the athlete has not ridden before, or null when no ridden tracks are known. */
+  newShare: number | null;
+  start: { lat: number; lng: number; label: string | null };
+  /** [lat, lng, altitude] per point. */
+  geometry: Array<[number, number, number]>;
+  highlights: RouteHighlight[];
+  surfaces: Record<string, number> | null;
+  highlightCount: number;
+  highlightsPer10Km: number;
+  generatedAt: string | null;
+  savedAt: string | null;
+  garminCourseId: string | null;
+  garminSyncedAt: string | null;
+}
+
+export type NewPlannedRoute = Omit<PlannedRoute, 'id' | 'status' | 'generatedAt' | 'savedAt' | 'garminCourseId' | 'garminSyncedAt'>;
+
+const parseJson = <T>(raw: unknown, fallback: T): T => {
+  if (typeof raw !== 'string') return fallback;
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
+};
+
+const rowToRoute = (row: any): PlannedRoute | null => {
+  if (!row) return null;
+  const geometry = parseJson<Array<[number, number, number]>>(row.geometry, []);
+  // A route without a line cannot be drawn, exported or ridden: treat the row as absent.
+  if (!Array.isArray(geometry) || geometry.length < 2) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description ?? null,
+    type: row.type,
+    status: row.status,
+    targetKm: row.targetKm ?? null,
+    distanceKm: row.distanceKm ?? 0,
+    elevationUp: row.elevationUp ?? 0,
+    elevationDown: row.elevationDown ?? 0,
+    durationMin: row.durationMin ?? null,
+    durationSource: row.durationSource ?? null,
+    source: row.source === 'garmin' || row.source === 'highlights' ? row.source : 'ai',
+    router: row.router === 'garmin' || row.router === 'mixed' ? row.router : 'komoot',
+    garminShare: Number.isFinite(row.garminShare) ? row.garminShare : (row.router === 'garmin' ? 1 : 0),
+    newShare: Number.isFinite(row.newShare) ? row.newShare : null,
+    start: { lat: row.startLat, lng: row.startLng, label: row.startLabel ?? null },
+    geometry,
+    highlights: parseJson<RouteHighlight[]>(row.highlights, []),
+    surfaces: parseJson<Record<string, number> | null>(row.surfaces, null),
+    highlightCount: row.highlightCount ?? 0,
+    highlightsPer10Km: row.highlightsPer10Km ?? 0,
+    generatedAt: row.generatedAt ?? null,
+    savedAt: row.savedAt ?? null,
+    garminCourseId: row.garminCourseId ?? null,
+    garminSyncedAt: row.garminSyncedAt ?? null
+  };
+};
+
+// ── Ridden tracks ────────────────────────────────────────────────────────────
+
+/**
+ * The rides whose track need not be asked for: those that have one, and those that came back
+ * empty less than a week ago. An empty answer is a ride without GPS, or an answer whose shape
+ * was not understood (the endpoint is undocumented); asking again weekly costs a call per
+ * such ride and lets the second case mend itself.
+ */
+export const getTrackedActivityIds = (): Set<string> => {
+  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+  const rows = db.prepare(`SELECT activityId FROM activity_track WHERE geometry != '[]' OR fetchedAt > ?`).all(weekAgo) as Array<{ activityId: string }>;
+  return new Set(rows.map(r => r.activityId));
+};
+
+/** Every stored track as [lat, lng] points; rides without GPS are left out. */
+export const getActivityTracks = (): Array<Array<[number, number]>> =>
+  (db.prepare(`SELECT geometry FROM activity_track WHERE geometry != '[]'`).all() as Array<{ geometry: string }>)
+    .map(r => parseJson<Array<[number, number]>>(r.geometry, []))
+    .filter(track => Array.isArray(track) && track.length > 1);
+
+export const saveActivityTrack = (activityId: string, geometry: Array<[number, number]>): void => {
+  db.prepare('INSERT OR REPLACE INTO activity_track (activityId, geometry, fetchedAt) VALUES (?, ?, ?)')
+    .run(activityId, JSON.stringify(geometry), new Date().toISOString());
+};
+
+/** Suggestions in the order they were stored (best first), saved routes newest first. */
+export const getPlannedRoutes = (status: RouteStatus): PlannedRoute[] => {
+  const order = status === 'saved' ? 'savedAt DESC, id DESC' : 'id ASC';
+  const rows = db.prepare(`SELECT * FROM planned_route WHERE status = ? ORDER BY ${order}`).all(status) as any[];
+  return rows.map(rowToRoute).filter((r): r is PlannedRoute => r !== null);
+};
+
+export const getPlannedRoute = (id: number): PlannedRoute | null =>
+  rowToRoute(db.prepare('SELECT * FROM planned_route WHERE id = ?').get(id));
+
+/**
+ * Store a new batch of suggestions. The previous batch goes in the same transaction, so the
+ * list never holds two batches at once; saved routes are never touched.
+ */
+export const replaceSuggestedRoutes = (routes: NewPlannedRoute[]): void => {
+  const insert = db.prepare(`
+    INSERT INTO planned_route (
+      name, description, type, status, targetKm, distanceKm, elevationUp, elevationDown,
+      durationMin, durationSource, startLat, startLng, startLabel, geometry, highlights, surfaces,
+      highlightCount, highlightsPer10Km, generatedAt, source, router, garminShare, newShare
+    ) VALUES (
+      @name, @description, @type, 'suggested', @targetKm, @distanceKm, @elevationUp, @elevationDown,
+      @durationMin, @durationSource, @startLat, @startLng, @startLabel, @geometry, @highlights, @surfaces,
+      @highlightCount, @highlightsPer10Km, @generatedAt, @source, @router, @garminShare, @newShare
+    )
+  `);
+  const generatedAt = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(`DELETE FROM planned_route WHERE status = 'suggested'`).run();
+    for (const r of routes) {
+      insert.run({
+        name: r.name, description: r.description, type: r.type, targetKm: r.targetKm,
+        distanceKm: r.distanceKm, elevationUp: r.elevationUp, elevationDown: r.elevationDown,
+        durationMin: r.durationMin, durationSource: r.durationSource,
+        startLat: r.start.lat, startLng: r.start.lng, startLabel: r.start.label,
+        geometry: JSON.stringify(r.geometry), highlights: JSON.stringify(r.highlights),
+        surfaces: r.surfaces ? JSON.stringify(r.surfaces) : null,
+        highlightCount: r.highlightCount, highlightsPer10Km: r.highlightsPer10Km, generatedAt,
+        source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare
+      });
+    }
+  })();
+};
+
+/** Keep a suggestion. Returns false when the id does not exist. */
+export const savePlannedRoute = (id: number): boolean =>
+  db.prepare(`UPDATE planned_route SET status = 'saved', savedAt = COALESCE(savedAt, ?) WHERE id = ?`)
+    .run(new Date().toISOString(), id).changes > 0;
+
+export const deletePlannedRoute = (id: number): boolean =>
+  db.prepare('DELETE FROM planned_route WHERE id = ?').run(id).changes > 0;
+
+export const markPlannedRouteSynced = (id: number, courseId: string): void => {
+  db.prepare('UPDATE planned_route SET garminCourseId = ?, garminSyncedAt = ? WHERE id = ?')
+    .run(courseId, new Date().toISOString(), id);
 };

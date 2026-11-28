@@ -285,3 +285,98 @@ export interface ActivitiesRefreshResponse {
   newCount: number
   planRegenTriggered?: boolean
 }
+
+// ── Route planner ────────────────────────────────────────────────────────────
+
+export type RouteType = 'road' | 'gravel' | 'mtb'
+
+export interface RoutePlace {
+  lat: number
+  lng: number
+  label: string | null
+}
+
+export interface RouteHighlight {
+  id: number
+  name: string
+  kind: 'point' | 'segment'
+  sport: string
+  lat: number
+  lng: number
+  /** Where along the route it is passed. */
+  atKm: number
+  lengthKm: number
+  imageUrl: string | null
+  /** True when the AI built the route around it; false when the route merely passes it. */
+  chosen: boolean
+}
+
+export interface PlannedRoute {
+  id: number
+  name: string
+  description: string | null
+  type: RouteType
+  status: 'suggested' | 'saved'
+  /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
+  source: 'ai' | 'garmin' | 'highlights'
+  /** Whose routing drew the line; 'mixed' when each stretch came from the one that passed more highlights. */
+  router: 'garmin' | 'komoot' | 'mixed'
+  /** Share of the line's length (0..1) drawn by Garmin's popularity routing. */
+  garminShare: number
+  /** Share of the line (0..1) the athlete has not ridden before; null when no ridden tracks are known. */
+  newShare: number | null
+  targetKm: number | null
+  distanceKm: number
+  elevationUp: number
+  elevationDown: number
+  durationMin: number | null
+  durationSource: 'athlete' | 'typical' | null
+  start: RoutePlace
+  /** [lat, lng, altitude] per point. */
+  geometry: Array<[number, number, number]>
+  highlights: RouteHighlight[]
+  /** Shares 0..1 per surface group, or null when the surface is not known. */
+  surfaces: { paved: number; cobbles: number; gravel: number; trail: number; unknown: number } | null
+  highlightCount: number
+  highlightsPer10Km: number
+  generatedAt: string | null
+  savedAt: string | null
+  garminCourseId: string | null
+  garminSyncedAt: string | null
+}
+
+export interface RoutePrefs {
+  home: RoutePlace | null
+  last: { start: RoutePlace; distanceKm: number; type: RouteType; count: number; adventure?: boolean } | null
+}
+
+export interface RouteProgress {
+  step: 'highlights' | 'history' | 'ai' | 'routing' | 'naming'
+  done?: number
+  total?: number
+}
+
+export interface RouteLimits {
+  minKm: number
+  maxKm: number
+  maxCount: number
+  maxWishes: number
+}
+
+export interface RoutesResponse {
+  suggestions: PlannedRoute[]
+  saved: PlannedRoute[]
+  prefs: RoutePrefs
+  progress: RouteProgress | null
+  limits: RouteLimits
+}
+
+export interface RouteRequest {
+  start: RoutePlace
+  distanceKm: number
+  type: RouteType
+  count: number
+  wishes: string
+  /** Adventure mode: steer away from roads already ridden and from the saved routes. */
+  adventure: boolean
+}

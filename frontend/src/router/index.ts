@@ -9,6 +9,9 @@ const routes = [
   { path: '/setup',         name: 'setup',         component: SetupView },
   { path: '/profile-setup', name: 'profile-setup', component: ProfileSetupView },
   { path: '/',              name: 'dashboard',      component: DashboardView },
+  // The route planner: its own view, lazy-loaded so the map library is only fetched when it is
+  // opened. Behind the same guard as the dashboard (it needs the Garmin session and the AI key).
+  { path: '/routes',        name: 'routes',         component: () => import('@/views/RoutePlannerView.vue') },
   // Catch-all → dashboard (guard handles redirects)
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]

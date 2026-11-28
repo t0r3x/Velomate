@@ -216,14 +216,17 @@ const callGeminiWithFallback = async (
   label: string,
   models: string[],
   key: string,
-  buildBody: (model: string) => object
+  buildBody: (model: string) => object,
+  recordModel = true,
+  fallbackAfterMs = FALLBACK_AFTER_MS
 ): Promise<{ response: any; model: string }> => {
   while (models.length > 0) {
     const [model, next] = models;
     try {
-      const response = await callGemini(label, model, key, buildBody(model), next ? Date.now() + FALLBACK_AFTER_MS : undefined);
+      const response = await callGemini(label, model, key, buildBody(model), next ? Date.now() + fallbackAfterMs : undefined);
       // The header shows when the last plan came from a fallback model rather than the chosen one.
-      setSetting('gemini_last_model', model);
+      // Calls that are not a plan or suggestion (the route planner) leave that record alone.
+      if (recordModel) setSetting('gemini_last_model', model);
       return { response, model };
     } catch (err: any) {
       if (!next) throw err;
@@ -234,6 +237,78 @@ const callGeminiWithFallback = async (
     }
   }
   throw new Error('No model to call');
+};
+
+/**
+ * JSON.parse that forgives the wrappers a small model adds around its answer: a code fence, a
+ * sentence before or after the object. Anything else still throws.
+ */
+const parseLooseJson = (raw: string): any => {
+  try { return JSON.parse(raw); } catch { /* try without the wrapping */ }
+  const unfenced = raw.replace(/```(?:json)?/gi, '');
+  const from = unfenced.indexOf('{');
+  const to = unfenced.lastIndexOf('}');
+  if (from < 0 || to <= from) throw new Error('not JSON');
+  return JSON.parse(unfenced.slice(from, to + 1));
+};
+
+/**
+ * One JSON answer from the AI for a caller outside the training plan (the route planner).
+ * Same key, model chain, retries and fallback as a plan generation, so a route request behaves
+ * like the rest of the app; it does not touch gemini_last_model, which describes the plan.
+ * Throws when there is no key, the answer is empty, cut off or not JSON.
+ */
+export const generateJson = async (
+  label: string,
+  systemInstruction: string,
+  prompt: string,
+  opts: { temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string } = {}
+): Promise<any> => {
+  const key = getGeminiKey();
+  if (!key) throw new Error('AI API key not configured.');
+
+  const buildBody = (m: string) => ({
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      temperature: opts.temperature ?? 0.2,
+      maxOutputTokens: opts.maxOutputTokens ?? 8192,
+      thinkingConfig: thinkingConfigFor(m)
+    }
+  });
+
+  // quickMs: a small job the caller can do without (it has its own fallback). It goes straight
+  // to the last model of the chain, the fastest one the athlete's settings allow, and gets
+  // that long in total instead of the minutes a plan may take.
+  // stepMs: the whole chain, but each model that has a successor gets only this long. For a
+  // call someone is watching: the plan's 90s per model added up to a wait of three minutes.
+  let response: any;
+  let model: string;
+  if (opts.quickMs) {
+    model = getModelChain().slice(-1)[0];
+    response = await callGemini(label, model, key, buildBody(model), Date.now() + opts.quickMs);
+  } else {
+    ({ response, model } = await callGeminiWithFallback(label, getModelChain(), key, buildBody, false, opts.stepMs));
+  }
+
+  const candidate = response.data?.candidates?.[0];
+  const rawText: string = (candidate?.content?.parts || []).map((p: any) => p.text ?? '').join('');
+  const finishReason = candidate?.finishReason ?? 'unknown';
+  logger.info(`[Gemini] ${label}: answered by ${model} | finishReason: ${finishReason} | ${rawText.length} chars`);
+  if (finishReason === 'MAX_TOKENS') throw new Error('The AI answer was cut off.');
+  if (!rawText) throw new Error('Empty response from the AI.');
+  try {
+    return parseLooseJson(rawText);
+  } catch {
+    // A caller that knows how its answers go wrong gets one go at mending this one.
+    if (opts.repair) {
+      try { return parseLooseJson(opts.repair(rawText)); } catch { /* reported below */ }
+    }
+    // The text is logged because "invalid JSON" alone says nothing about what to fix.
+    logger.warn(`[Gemini] ${label}: answer is not JSON: ${rawText.slice(0, 800)}`);
+    throw new Error(`The AI returned invalid JSON (${rawText.length} chars).`);
+  }
 };
 
 // ── Zone helpers ──────────────────────────────────────────────────────────────

@@ -1,0 +1,432 @@
+/* ── Route planner ────────────────────────────────────────────────────────────
+   Loaded with the planner view only (it is imported by RoutePlannerView.vue), after style.css
+   and premium.css. Same rules as the rest of the app: surfaces and text from the theme tokens,
+   --surface-2 for a panel inside a card, selection as an outline and never a fill, metadata as
+   typography. The one set of literals is the map overlay colours further down, which have to
+   work against third-party map tiles rather than a theme surface. */
+
+.rp-layout {
+  display: grid;
+  grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+  gap: 1.75rem;
+}
+
+/* ── Left panel ───────────────────────────────────────────────────────────── */
+.rp-panel {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.rp-panel .card-header { flex: 0 0 auto; }
+.rp-panel-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* The scrollbar sits in the card's padding instead of on top of the content. */
+  margin-right: -1rem;
+  padding-right: 1rem;
+}
+
+.rp-form { display: flex; flex-direction: column; gap: 1.1rem; }
+.rp-field { display: flex; flex-direction: column; gap: 0.45rem; min-width: 0; }
+.rp-field-row { display: flex; gap: 1.25rem; align-items: flex-start; }
+.rp-field-grow { flex: 1; }
+
+.rp-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+/* Adventure mode: a checkbox with a title and one line of what it does. */
+.rp-check { display: flex; align-items: flex-start; gap: 0.6rem; cursor: pointer; }
+.rp-check input { margin: 0.15rem 0 0; width: 1rem; height: 1rem; flex: none; accent-color: var(--primary-color); cursor: pointer; }
+.rp-check-text { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.rp-check-title { font-size: 0.84rem; font-weight: 600; color: var(--text-primary); }
+.rp-check-hint { font-size: 0.74rem; line-height: 1.4; color: var(--text-muted); }
+
+.rp-optional { margin-left: 0.35rem; font-weight: 500; letter-spacing: 0.06em; opacity: 0.75; }
+
+.rp-input {
+  width: 100%;
+  padding: 0.6rem 0.85rem;
+  font-family: var(--font-main);
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+}
+.rp-input::placeholder { color: var(--text-muted); }
+.rp-input:focus {
+  outline: none;
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
+}
+
+.rp-start { position: relative; }
+.rp-places {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-overlay);
+}
+.rp-places li {
+  padding: 0.5rem 0.6rem;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+.rp-places li:hover,
+.rp-places li.is-active { color: var(--text-primary); background: var(--raise); }
+
+.rp-start-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 1rem; min-height: 1.2rem; }
+.rp-link {
+  padding: 0;
+  font-family: var(--font-main);
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+.rp-link:hover { color: var(--text-primary); text-decoration: underline; text-underline-offset: 3px; }
+.rp-link.is-active { color: var(--primary-color); }
+.rp-link:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 3px; border-radius: var(--radius-xs); }
+.rp-home-note { font-size: 0.76rem; color: var(--text-muted); }
+.rp-home-note i { margin-right: 0.3rem; font-size: 0.7rem; }
+
+/* Segmented choices (bike type, number of routes): pills, the active one marked by the accent edge. */
+.rp-seg { display: flex; gap: 0.4rem; }
+.rp-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  flex: 1;
+  padding: 0.5rem 0.9rem;
+  font-family: var(--font-main);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: none;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+}
+.rp-seg-btn i { font-size: 0.72rem; color: var(--text-muted); }
+.rp-seg-btn:hover { color: var(--text-primary); background: var(--raise); }
+.rp-seg-btn.is-active { color: var(--text-primary); border-color: var(--primary-color); }
+.rp-seg-btn.is-active i { color: var(--primary-color); }
+.rp-seg-btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+.rp-seg-num { flex: 0 0 auto; width: 2.2rem; padding: 0.5rem 0; font-family: var(--font-numeric); }
+
+.rp-distance { display: flex; align-items: center; gap: 0.9rem; }
+.rp-range { flex: 1; min-width: 0; accent-color: var(--primary-color); }
+.rp-distance-num { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--text-muted); }
+.rp-input-num { width: 4.4rem; padding: 0.45rem 0.5rem; text-align: center; font-family: var(--font-numeric); font-size: 0.95rem; }
+
+.rp-generate { width: 100%; }
+.rp-status,
+.rp-error { margin: -0.4rem 0 0; font-size: 0.78rem; line-height: 1.45; color: var(--text-muted); }
+.rp-error { color: var(--text-primary); }
+.rp-error i { margin-right: 0.3rem; color: #f59e0b; }
+
+/* ── Tabs and list ────────────────────────────────────────────────────────── */
+.rp-tabs { display: flex; gap: 1.5rem; margin: 1.5rem 0 1rem; border-bottom: 1px solid var(--hairline); }
+.rp-tab {
+  margin-bottom: -1px;
+  padding: 0 0 0.6rem;
+  font-family: var(--font-main);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+.rp-tab:hover { color: var(--text-primary); }
+.rp-tab.is-active { color: var(--text-primary); border-bottom-color: var(--primary-color); }
+.rp-tab:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 3px; }
+.rp-tab-count { margin-left: 0.3rem; font-family: var(--font-numeric); font-weight: 400; color: var(--text-muted); }
+
+.rp-list { display: flex; flex-direction: column; gap: 0.6rem; padding-bottom: 0.25rem; }
+/* The batch on screen is about to be replaced: acting on it now would act on nothing. */
+.rp-list.is-updating { opacity: 0.45; pointer-events: none; }
+.rp-empty { margin: 0.5rem 0; font-size: 0.82rem; line-height: 1.55; color: var(--text-muted); }
+
+.rp-card {
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+}
+.rp-card:hover { border-color: var(--hairline); }
+.rp-card.is-selected { border-color: var(--primary-color); }
+
+.rp-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  width: 100%;
+  padding: 1rem 1.25rem;
+  font-family: var(--font-main);
+  text-align: left;
+  color: inherit;
+  background: none;
+  border: none;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.rp-card-head:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+.rp-card-source {
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.rp-card-name {
+  font-family: var(--font-numeric);
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+.rp-card-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.45rem; }
+.rp-stat { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.rp-stat-val { font-family: var(--font-numeric); font-size: 0.9rem; color: var(--text-primary); }
+.rp-stat-label { font-size: 0.68rem; color: var(--text-muted); }
+
+.rp-card-body { display: flex; flex-direction: column; gap: 0.9rem; padding: 0 1.25rem 1rem; }
+.rp-card-desc { margin: 0; font-size: 0.82rem; line-height: 1.55; color: var(--text-secondary); }
+
+.rp-facts { display: grid; gap: 0.3rem; margin: 0; padding-top: 0.8rem; border-top: 1px solid var(--hairline); }
+.rp-facts > div { display: grid; grid-template-columns: 6.2rem minmax(0, 1fr); gap: 0.5rem; font-size: 0.78rem; }
+.rp-facts dt { color: var(--text-muted); }
+.rp-facts dd { margin: 0; color: var(--text-secondary); }
+
+.rp-hl-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 0.4rem;
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.rp-hl-head .rp-link { letter-spacing: 0; text-transform: none; }
+.rp-hl-list ol { display: grid; gap: 0.25rem; margin: 0; padding: 0; list-style: none; }
+.rp-hl-list li {
+  display: grid;
+  grid-template-columns: 2.4rem 0.9rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+.rp-hl-km { text-align: right; font-family: var(--font-numeric); color: var(--text-muted); }
+.rp-hl-list li i { font-size: 0.68rem; text-align: center; color: var(--text-muted); }
+/* The highlights the AI built the route around. */
+.rp-hl-list li.is-chosen { color: var(--text-primary); }
+.rp-hl-list li.is-chosen i { color: var(--primary-color); }
+
+.rp-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.rp-card-actions .btn { text-decoration: none; }
+.rp-card-delete { margin-left: auto; }
+.rp-card-note { margin: 0; font-size: 0.74rem; color: var(--text-muted); }
+.rp-card-note i { margin-right: 0.3rem; }
+
+/* ── Map card ─────────────────────────────────────────────────────────────── */
+.rp-map-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.rp-map { position: relative; flex: 1; min-height: 0; }
+.rp-map-canvas { position: absolute; inset: 0; }
+
+/* Overlay colours against the map tiles. These follow the map, not the theme: the cycling map
+   is light in every theme, and the standard map is dark in the dark ones. */
+.rp-map { --rp-line: #cbd5e1; --rp-casing: #0b1220; }
+.rp-map.on-light { --rp-line: #475569; --rp-casing: #ffffff; }
+
+.rp-map .leaflet-container { background: var(--surface-2); font-family: var(--font-main); }
+/* The standard map in a dark theme: OpenStreetMap's light tiles, inverted and calmed down.
+   hue-rotate brings water back to blue and parks back to green after the inversion. */
+.rp-tiles-dark { filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.88) saturate(0.55); }
+.rp-map.is-picking .leaflet-container,
+.rp-map.is-picking .leaflet-interactive { cursor: crosshair; }
+
+.rp-map-controls {
+  position: absolute;
+  z-index: 800;
+  top: 0.75rem;
+  right: 0.75rem;
+  display: flex;
+  gap: 0.5rem;
+}
+.rp-map-seg { display: inline-flex; }
+.rp-map-btn {
+  padding: 0.4rem 0.85rem;
+  font-family: var(--font-main);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+.rp-map-seg .rp-map-btn:first-child { border-radius: var(--radius-pill) 0 0 var(--radius-pill); }
+.rp-map-seg .rp-map-btn:last-child  { border-radius: 0 var(--radius-pill) var(--radius-pill) 0; margin-left: -1px; }
+.rp-map-btn:hover { color: var(--text-primary); }
+.rp-map-btn.is-active { position: relative; color: var(--text-primary); border-color: var(--primary-color); }
+.rp-map-btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+
+.rp-map-hint {
+  position: absolute;
+  z-index: 800;
+  bottom: 1.25rem;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0.45rem 1rem;
+  font-size: 0.78rem;
+  color: var(--text-primary);
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+}
+
+/* Leaflet's own controls, in the app's surfaces. */
+.rp-map .leaflet-bar { border: 1px solid var(--hairline-strong); border-radius: var(--radius-sm); box-shadow: none; overflow: hidden; }
+.rp-map .leaflet-bar a,
+.rp-map .leaflet-bar a.leaflet-disabled {
+  width: 30px;
+  height: 30px;
+  line-height: 30px;
+  color: var(--text-primary);
+  background: var(--surface-3);
+  border-bottom: 1px solid var(--hairline);
+}
+.rp-map .leaflet-bar a:last-child { border-bottom: none; }
+.rp-map .leaflet-bar a:hover { box-shadow: inset 0 0 0 99px var(--raise); }
+.rp-map .leaflet-bar a.leaflet-disabled { color: var(--text-muted); }
+.rp-map .leaflet-control-attribution {
+  padding: 0.1rem 0.45rem;
+  font-size: 10px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--surface-1) 80%, transparent);
+}
+.rp-map .leaflet-control-attribution a { color: var(--text-secondary); }
+
+/* Route lines. Set here, not through Leaflet's options: those become SVG attributes. */
+.rp-line { fill: none; stroke: var(--rp-line); stroke-width: 3; stroke-opacity: 0.7; stroke-linecap: round; stroke-linejoin: round; }
+.rp-line.is-selected { stroke: var(--primary-color); stroke-width: 5; stroke-opacity: 1; }
+.rp-line-casing { fill: none; stroke: var(--rp-casing); stroke-width: 9; stroke-opacity: 0.9; stroke-linecap: round; stroke-linejoin: round; }
+.rp-line-hit { fill: none; stroke: transparent; cursor: pointer; pointer-events: stroke; }
+
+.rp-hl { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 2; stroke-opacity: 1; cursor: pointer; }
+.rp-hl.is-chosen { fill: var(--primary-color); stroke: var(--rp-casing); }
+.rp-hover { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 3; stroke-opacity: 1; }
+
+.rp-start-icon span {
+  display: block;
+  width: 22px;
+  height: 22px;
+  background: var(--primary-color);
+  border: 3px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+.rp-arrow-icon { display: flex; align-items: center; justify-content: center; font-size: 8px; color: var(--rp-casing); pointer-events: none; }
+
+.rp-map .leaflet-tooltip.rp-tip {
+  padding: 0.3rem 0.55rem;
+  font-size: 0.74rem;
+  color: var(--text-primary);
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+}
+.rp-map .leaflet-tooltip.rp-tip::before { display: none; }
+
+.rp-popup-wrap .leaflet-popup-content-wrapper {
+  padding: 0;
+  color: var(--text-primary);
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-overlay);
+  overflow: hidden;
+}
+.rp-popup-wrap .leaflet-popup-content { margin: 0; width: 240px !important; font-family: var(--font-main); line-height: 1.4; }
+.rp-popup-wrap .leaflet-popup-tip { background: var(--surface-3); box-shadow: none; }
+.rp-popup-wrap a.leaflet-popup-close-button { color: var(--text-secondary); }
+.rp-popup img { display: block; width: 100%; height: 130px; object-fit: cover; }
+.rp-popup-name { padding: 0.75rem 2rem 0 0.9rem; font-size: 0.85rem; font-weight: 600; }
+.rp-popup-meta { padding: 0.15rem 0.9rem 0; font-size: 0.74rem; color: var(--text-muted); }
+.rp-popup a[href] { display: inline-block; padding: 0.5rem 0.9rem 0.8rem; font-size: 0.76rem; color: var(--primary-color); }
+
+/* ── Elevation profile ────────────────────────────────────────────────────── */
+.rp-profile-bar { flex: 0 0 auto; padding: 0.8rem 1.25rem 0.5rem; border-top: 1px solid var(--hairline); }
+.rp-profile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 0.35rem; }
+.rp-profile-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-numeric);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.rp-profile-meta { flex: 0 0 auto; font-family: var(--font-numeric); font-size: 0.78rem; color: var(--text-muted); }
+.rp-profile { position: relative; height: 104px; cursor: crosshair; touch-action: pan-y; }
+.rp-profile svg { display: block; }
+.rp-profile-grid { stroke: var(--hairline); stroke-width: 1; }
+.rp-profile-axis { font-family: var(--font-main); font-size: 10px; fill: var(--text-muted); }
+.rp-profile-area { fill: var(--primary-color); opacity: 0.1; }
+.rp-profile-line { fill: none; stroke: var(--primary-color); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.rp-profile-cross { stroke: var(--hairline-strong); stroke-width: 1; }
+.rp-profile-dot { fill: var(--primary-color); stroke: var(--surface-1); stroke-width: 2; }
+.rp-profile-tip { top: 2px; min-width: 0; white-space: nowrap; }
+.rp-profile-tip .tt-date { margin-bottom: 0.1rem; }
+.rp-profile-tip-val { font-family: var(--font-numeric); font-size: 0.85rem; color: var(--text-primary); }
+
+/* ── Narrow screens ───────────────────────────────────────────────────────────
+   Same breakpoint as the dashboard (style.css): below it .dashboard-shell stops bounding the
+   height and the page scrolls as a whole. So here too: one column, the map on top at a fixed
+   share of the screen, and nothing that scrolls inside a card. */
+@media (max-width: 1024px) {
+  .rp-layout { display: flex; flex-direction: column; }
+  .rp-map-card { order: -1; flex: 0 0 auto; height: 56vh; min-height: 320px; }
+  .rp-panel { height: auto; overflow: visible; flex: 0 0 auto; }
+  .rp-panel-scroll { overflow: visible; margin-right: 0; padding-right: 0; }
+}
+@media (max-width: 480px) {
+  .rp-field-row { flex-direction: column; gap: 1.1rem; }
+  .rp-map-controls { top: 0.5rem; right: 0.5rem; }
+  .rp-profile-bar { padding: 0.6rem 0.85rem 0.4rem; }
+}

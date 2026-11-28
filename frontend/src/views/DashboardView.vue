@@ -38,6 +38,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useActivitiesStore }    from '@/stores/activities.store'
 import { useRecommendationStore } from '@/stores/recommendation.store'
 import { useFreeTrainingStore }   from '@/stores/freeTraining.store'
@@ -57,6 +58,16 @@ import { bootStep } from '@/utils/boot'
 // One dialog at a time. In Electron the header sits in the title bar, above every backdrop, so
 // its items stay clickable while a dialog is open; opening another must replace it, not stack.
 const dialog = ref<'settings' | 'profile' | 'preferences' | null>(null)
+
+// The route planner shows the same header, but its dialogs live here: it sends the athlete
+// over with ?dialog=..., which is opened once and then dropped from the address.
+const route  = useRoute()
+const router = useRouter()
+const asked = route.query.dialog
+if (asked === 'settings' || asked === 'profile' || asked === 'preferences') {
+  dialog.value = asked
+  router.replace({ name: 'dashboard' })
+}
 const panelOpen = computed({
   get: () => dialog.value === 'settings',
   set: (open: boolean) => { dialog.value = open ? 'settings' : dialog.value === 'settings' ? null : dialog.value },

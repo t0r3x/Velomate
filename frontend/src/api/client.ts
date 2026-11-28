@@ -16,7 +16,13 @@ import type {
   DashboardResponse,
   ActivitiesRefreshResponse,
   SyncResult,
-  PausedResponse
+  PausedResponse,
+  PlannedRoute,
+  RoutePlace,
+  RoutePrefs,
+  RouteProgress,
+  RouteRequest,
+  RoutesResponse
 } from '@/types'
 
 class ApiError extends Error {
@@ -261,3 +267,42 @@ export const postSyncWorkouts = (scheduleDate: string) =>
     method: 'POST',
     body: JSON.stringify({ scheduleDate })
   })
+
+// ── Route planner ─────────────────────────────────────────────────────────────
+
+export const getRoutes = () => request<RoutesResponse>('/api/routes')
+
+export const getRouteProgress = () => request<{ progress: RouteProgress | null }>('/api/routes/progress')
+
+export const postGenerateRoutes = (body: RouteRequest) =>
+  request<{ suggestions: PlannedRoute[]; prefs: RoutePrefs; notice?: string | null }>('/api/routes/generate', {
+    method: 'POST',
+    body: JSON.stringify(body)
+  })
+
+export const postRouteHome = (home: RoutePlace | null) =>
+  request<{ prefs: RoutePrefs }>('/api/routes/home', { method: 'POST', body: JSON.stringify({ home }) })
+
+export const getRoutePlaces = (q: string, near?: { lat: number; lng: number }) => {
+  const params = new URLSearchParams({ q })
+  if (near) { params.set('lat', String(near.lat)); params.set('lng', String(near.lng)) }
+  return request<{ places: Array<{ lat: number; lng: number; label: string }> }>(`/api/routes/places?${params}`)
+}
+
+export const getRoutePlaceName = (lat: number, lng: number) =>
+  request<{ label: string | null }>(`/api/routes/place-name?lat=${lat}&lng=${lng}`)
+
+export const postSaveRoute = (id: number) =>
+  request<{ route: PlannedRoute }>(`/api/routes/${id}/save`, { method: 'POST' })
+
+export const deleteRoute = (id: number) =>
+  request<{ success: true }>(`/api/routes/${id}`, { method: 'DELETE' })
+
+export const postSendRouteToGarmin = (id: number) =>
+  request<{ route: PlannedRoute; alreadySent: boolean }>(`/api/routes/${id}/send-to-garmin`, { method: 'POST' })
+
+export const routeGpxUrl = (id: number) => `/api/routes/${id}/gpx`
+
+/** The backend's own words for a failed call ({ error }), when it sent any. */
+export const apiErrorText = (err: unknown): string | null =>
+  err instanceof ApiError && err.details ? err.details : null

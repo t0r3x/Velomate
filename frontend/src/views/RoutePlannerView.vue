@@ -1,0 +1,454 @@
+<template>
+  <!-- The route planner: its own view, next to the dashboard rather than inside it. The
+       left panel asks (start, bike type, distance) and lists what came back; the map shows it. -->
+  <div class="dashboard-shell">
+    <AppHeader
+      @open-settings="toDashboard('settings')"
+      @open-profile="toDashboard('profile')"
+      @open-preferences="toDashboard('preferences')"
+    />
+
+    <div class="app-container dashboard-layout rp-layout">
+      <section class="dashboard-card glass-panel rp-panel">
+        <div class="card-header">
+          <i class="fa-solid fa-route header-icon"></i>
+          <h2>Route Planner</h2>
+          <HelpPopover title="How routes are made">
+            <dl class="help-list">
+              <dt>Two kinds of route</dt>
+              <dd>
+                An <strong>AI route</strong> starts with the AI choosing a handful of Komoot highlights
+                that make a loop of your distance, preferring places with many other highlights around
+                them. Velomate puts them in the shortest order, routes the loop through them and adds or
+                drops a highlight until the distance fits, within about 10% where the area allows it. A
+                <strong>Garmin popular loop</strong> is one of Garmin's own round trips from your start,
+                with no AI involved. Velomate asks for them in all four directions and shows the two
+                that pass the most highlights.
+              </dd>
+
+              <dt>Popular or worth riding</dt>
+              <dd>
+                Garmin's popularity routing follows the roads riders of your bike type use most, which
+                between two points is usually the efficient one. So every stretch of an AI route, from
+                one highlight to the next, is drawn twice: by Garmin's popularity routing and by
+                Komoot's routing. The one that passes more highlights is kept, and popularity only
+                decides when they pass the same. Each route says how much of its line came from which.
+                The <strong>Popularity</strong> button on the map shows Garmin's data as a heatmap.
+                Without a Garmin connection the loops are drawn by Komoot's routing alone.
+              </dd>
+
+              <dt>Turn-offs</dt>
+              <dd>
+                Once the distance fits, Velomate looks for highlights up to 1.5 km to either side of the
+                line and bends the route through the best of them, most of all where several lie
+                together. A place with only one road in, which would mean riding out and back over the
+                same road, is left out.
+              </dd>
+
+              <dt>Highlights</dt>
+              <dd>
+                A highlight is a place or a stretch that riders on Komoot recommended to each other.
+                Once a route is drawn, Velomate counts every highlight its line really passes (within
+                about 100 m), not only the ones the AI built it around. That count is the quality
+                signal: a road that many riders recommended pieces of is a road worth riding. Routes
+                are listed with the most highlights per kilometre first. On the map the filled dots are
+                the highlights a route was built around, the open ones are passed along the way.
+              </dd>
+
+              <dt>Adventure mode</dt>
+              <dd>
+                For when you know the roads around your start. Velomate reads where your recorded
+                outdoor rides went (from Garmin, once per ride, and kept on this computer) and adds
+                your saved routes. With the mode on, the AI builds around highlights you have never
+                ridden past, each stretch prefers the line you have not ridden, and the turn-offs
+                go to places that are new to you. Every route then says how much of it is new. The
+                first time takes longer, because the tracks of your rides are fetched then.
+              </dd>
+
+              <dt>Riding time</dt>
+              <dd>
+                From your own average speed on rides of that bike type, once you have three of them
+                stored. Until then a typical speed is used: 25 km/h on the road, 20 on gravel, 15 on a
+                mountain bike.
+              </dd>
+
+              <dt>Start</dt>
+              <dd>
+                Search for a place, right-click the map, or drag the start marker. Set a start as
+                home and the planner opens there.
+              </dd>
+
+              <dt>Keeping a route</dt>
+              <dd>
+                A new batch replaces the suggestions you did not save. <strong>Save</strong> keeps one.
+                <strong>Send to Garmin</strong> stores it as a private course in Garmin Connect, where it
+                syncs to your device like any other course, and saves it here too.
+                <strong>GPX</strong> downloads the line with its highlights as waypoints.
+              </dd>
+            </dl>
+            <template #foot>
+              Highlights and place search come from Komoot, routing and popularity from Garmin, read
+              the way their own sites read them. Neither is an official connection, so either can
+              change or stop working. Routes are suggestions: check a line before you ride it.
+            </template>
+          </HelpPopover>
+          <div class="card-header-actions">
+            <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/')">Dashboard</button>
+          </div>
+        </div>
+
+        <div class="rp-panel-scroll">
+          <form class="rp-form" @submit.prevent="generate">
+            <div class="rp-field">
+              <label class="rp-label" for="rp-start">Start</label>
+              <div class="rp-start">
+                <input
+                  id="rp-start" v-model="query" type="text" class="rp-input" autocomplete="off"
+                  placeholder="Search a place or address"
+                  role="combobox" aria-autocomplete="list" :aria-expanded="places.length > 0" aria-controls="rp-places"
+                  @input="onQueryInput" @focus="queryFocused = true" @blur="onQueryBlur"
+                  @keydown.down.prevent="movePlace(1)" @keydown.up.prevent="movePlace(-1)"
+                  @keydown.enter="onQueryEnter" @keydown.esc="places = []"
+                />
+                <ul v-if="places.length && queryFocused" id="rp-places" class="rp-places" role="listbox">
+                  <li
+                    v-for="(p, i) in places" :key="p.label"
+                    role="option" :aria-selected="i === placeIndex" :class="{ 'is-active': i === placeIndex }"
+                    @mousedown.prevent="choosePlace(p)"
+                  >{{ p.label }}</li>
+                </ul>
+              </div>
+              <div class="rp-start-actions">
+                <button type="button" class="rp-link" :class="{ 'is-active': picking }" :aria-pressed="picking" @click="picking = !picking">
+                  {{ picking ? 'Cancel picking' : 'Pick on map' }}
+                </button>
+                <button v-if="store.prefs.home && !isHome" type="button" class="rp-link" @click="useHome">Use home</button>
+                <button v-if="store.start && !isHome" type="button" class="rp-link" @click="setHome">Set as home</button>
+                <span v-if="isHome" class="rp-home-note"><i class="fa-solid fa-house"></i> Home</span>
+              </div>
+            </div>
+
+            <div class="rp-field">
+              <span class="rp-label" id="rp-type-label">Bike type</span>
+              <div class="rp-seg" role="radiogroup" aria-labelledby="rp-type-label">
+                <button
+                  v-for="t in ROUTE_TYPES" :key="t.id"
+                  type="button" role="radio" :aria-checked="store.type === t.id" :title="t.hint"
+                  class="rp-seg-btn" :class="{ 'is-active': store.type === t.id }"
+                  @click="store.type = t.id"
+                >
+                  <i class="fa-solid" :class="t.icon"></i>{{ t.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="rp-field-row">
+              <div class="rp-field rp-field-grow">
+                <label class="rp-label" for="rp-distance">Distance</label>
+                <div class="rp-distance">
+                  <input
+                    v-model.number="store.distanceKm" type="range" class="rp-range" aria-label="Distance in kilometres"
+                    :min="store.limits.minKm" :max="Math.min(200, store.limits.maxKm)" step="5"
+                  />
+                  <span class="rp-distance-num">
+                    <input
+                      id="rp-distance" v-model.number="store.distanceKm" type="number" class="rp-input rp-input-num"
+                      :min="store.limits.minKm" :max="store.limits.maxKm" step="1"
+                    />
+                    <span>km</span>
+                  </span>
+                </div>
+              </div>
+              <div class="rp-field">
+                <span class="rp-label" id="rp-count-label">AI routes</span>
+                <div class="rp-seg" role="radiogroup" aria-labelledby="rp-count-label">
+                  <button
+                    v-for="n in store.limits.maxCount" :key="n"
+                    type="button" role="radio" :aria-checked="store.count === n"
+                    class="rp-seg-btn rp-seg-num" :class="{ 'is-active': store.count === n }"
+                    @click="store.count = n"
+                  >{{ n }}</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="rp-field">
+              <label class="rp-label" for="rp-wishes">Wishes <span class="rp-optional">optional</span></label>
+              <input
+                id="rp-wishes" v-model="store.wishes" type="text" class="rp-input"
+                :maxlength="store.limits.maxWishes" placeholder="e.g. along the river, towards the hills"
+              />
+            </div>
+
+            <label class="rp-check">
+              <input v-model="store.adventure" type="checkbox" />
+              <span class="rp-check-text">
+                <span class="rp-check-title">Adventure mode</span>
+                <span class="rp-check-hint">Steers away from roads you have ridden and from your saved routes</span>
+              </span>
+            </label>
+
+            <button type="submit" class="btn btn-primary rp-generate" :disabled="!canGenerate">
+              <i v-if="store.generating" class="fa-solid fa-spinner fa-spin"></i>
+              {{ store.generating ? 'Generating' : (store.suggestions.length ? 'Generate new routes' : 'Generate routes') }}
+            </button>
+            <p v-if="store.generating" class="rp-status" role="status">{{ progressText(store.progress) }}…</p>
+            <p v-else-if="store.error" class="rp-error" role="alert">
+              <i class="fa-solid fa-triangle-exclamation"></i> {{ store.error }}
+            </p>
+            <p v-else-if="formProblem" class="rp-status">{{ formProblem }}</p>
+            <p v-else-if="store.notice" class="rp-status" role="status">{{ store.notice }}</p>
+          </form>
+
+          <div class="rp-tabs" role="tablist">
+            <button
+              type="button" role="tab" :aria-selected="store.tab === 'suggestions'"
+              class="rp-tab" :class="{ 'is-active': store.tab === 'suggestions' }" @click="store.setTab('suggestions')"
+            >Suggestions <span class="rp-tab-count">{{ store.suggestions.length }}</span></button>
+            <button
+              type="button" role="tab" :aria-selected="store.tab === 'saved'"
+              class="rp-tab" :class="{ 'is-active': store.tab === 'saved' }" @click="store.setTab('saved')"
+            >Saved <span class="rp-tab-count">{{ store.saved.length }}</span></button>
+          </div>
+
+          <div class="rp-list" :class="{ 'is-updating': store.generating && store.tab === 'suggestions' }">
+            <RouteCard
+              v-for="route in store.visible" :key="route.id"
+              :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
+              :show-type="store.tab === 'saved'"
+              @select="store.selectedId = route.id"
+              @save="save(route)" @send="send(route)" @remove="remove(route)"
+            />
+            <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
+              <template v-if="store.tab === 'saved'">
+                Nothing saved yet. Save a suggestion, or send one to Garmin, and it stays here.
+              </template>
+              <template v-else>
+                Choose a start, a bike type and a distance. The AI builds loops around what other
+                riders recommend nearby, and Garmin adds its most popular round trips.
+              </template>
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="glass-panel rp-map-card">
+        <RouteMap
+          :routes="mapRoutes" :selected-id="store.selectedId" :start="store.start"
+          :picking="picking" :type="store.type" :hover="hoverPoint"
+          @select="store.selectedId = $event" @pick="pickOnMap"
+        />
+        <div v-if="store.selected" class="rp-profile-bar">
+          <div class="rp-profile-head">
+            <span class="rp-profile-title">{{ store.selected.name }}</span>
+            <span class="rp-profile-meta">
+              {{ formatKm(store.selected.distanceKm) }} km · {{ store.selected.elevationUp }} m up
+            </span>
+          </div>
+          <ElevationProfile :route="store.selected" @hover="hoverPoint = $event" />
+        </div>
+      </section>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import AppHeader        from '@/components/layout/AppHeader.vue'
+import HelpPopover      from '@/components/ui/HelpPopover.vue'
+import RouteMap         from '@/components/routes/RouteMap.vue'
+import RouteCard        from '@/components/routes/RouteCard.vue'
+import ElevationProfile from '@/components/routes/ElevationProfile.vue'
+import { useRoutesStore } from '@/stores/routes.store'
+import { useAuthStore }       from '@/stores/auth.store'
+import { useActivitiesStore } from '@/stores/activities.store'
+import { useToast }       from '@/composables/useToast'
+import { useConfirm }     from '@/composables/useConfirm'
+import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
+import { ROUTE_TYPES, formatKm, progressText } from '@/utils/routes'
+import type { PlannedRoute, RoutePlace } from '@/types'
+import '@/assets/routes.css'
+
+const router = useRouter()
+const store  = useRoutesStore()
+const { show: toast } = useToast()
+const { confirm }     = useConfirm()
+
+/** The header's dialogs live in the dashboard view: go there and let it open the one asked for. */
+const toDashboard = (dialog: 'settings' | 'profile' | 'preferences') =>
+  router.push({ name: 'dashboard', query: { dialog } })
+
+// ── Start: search, map pick, home ────────────────────────────────────────────
+
+const query        = ref('')
+const queryFocused = ref(false)
+const places       = ref<Array<{ lat: number; lng: number; label: string }>>([])
+const placeIndex   = ref(0)
+const picking      = ref(false)
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+let searchSeq = 0
+
+const coordText = (p: { lat: number; lng: number }) => `${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}`
+const startText = (p: RoutePlace | null) => (p ? p.label ?? coordText(p) : '')
+
+/** The field shows the start's name unless the athlete is typing a new search in it. */
+watch(() => store.start, s => { if (!queryFocused.value) query.value = startText(s) }, { immediate: true, deep: true })
+
+function onQueryInput() {
+  if (searchTimer) clearTimeout(searchTimer)
+  const text = query.value.trim()
+  if (text.length < 2) { places.value = []; return }
+  searchTimer = setTimeout(async () => {
+    const seq = ++searchSeq
+    try {
+      const { places: found } = await getRoutePlaces(text, store.start ?? store.prefs.home ?? undefined)
+      // A slower earlier search must not overwrite the answer to what is typed now.
+      if (seq === searchSeq) { places.value = found; placeIndex.value = 0 }
+    } catch {
+      if (seq === searchSeq) places.value = []
+    }
+  }, 300)
+}
+
+function choosePlace(p: { lat: number; lng: number; label: string }) {
+  store.start = { lat: p.lat, lng: p.lng, label: p.label }
+  query.value = p.label
+  places.value = []
+  picking.value = false
+}
+
+function movePlace(step: number) {
+  if (places.value.length === 0) return
+  placeIndex.value = (placeIndex.value + step + places.value.length) % places.value.length
+}
+
+function onQueryEnter(e: KeyboardEvent) {
+  // With the list open, Enter chooses a place; it must not also submit the form. Nor may it
+  // while a search is typed and its results are still on their way: that would generate
+  // routes from the previous start.
+  if (places.value.length === 0) {
+    if (query.value.trim() !== startText(store.start).trim()) e.preventDefault()
+    return
+  }
+  e.preventDefault()
+  choosePlace(places.value[placeIndex.value])
+}
+
+function onQueryBlur() {
+  queryFocused.value = false
+  places.value = []
+  query.value = startText(store.start)
+}
+
+/** A point chosen on the map: usable at once, named a moment later. */
+async function pickOnMap(point: { lat: number; lng: number }) {
+  picking.value = false
+  const start: RoutePlace = { lat: point.lat, lng: point.lng, label: null }
+  store.start = start
+  try {
+    const { label } = await getRoutePlaceName(point.lat, point.lng)
+    // Only when the athlete has not moved the start again in the meantime. Compared raw: the
+    // store hands back a reactive proxy, which is never identical to the object put into it.
+    if (label && toRaw(store.start) === start) store.start = { ...start, label }
+  } catch { /* the coordinates stay as its name */ }
+}
+
+const isHome = computed(() => {
+  const home = store.prefs.home
+  const s = store.start
+  return !!home && !!s && Math.abs(home.lat - s.lat) < 1e-5 && Math.abs(home.lng - s.lng) < 1e-5
+})
+
+function useHome() {
+  if (store.prefs.home) store.start = { ...store.prefs.home }
+}
+
+async function setHome() {
+  if (!store.start) return
+  if (await store.setHome(store.start)) toast('success', 'Home set', 'The planner opens here from now on.')
+  else toast('error', 'Home not saved', 'Try again in a moment.')
+}
+
+// ── Generate ─────────────────────────────────────────────────────────────────
+
+const formProblem = computed(() => {
+  if (!store.start) return 'Choose where the routes start: search above, or right-click the map.'
+  const km = store.distanceKm
+  if (!Number.isFinite(km) || km < store.limits.minKm || km > store.limits.maxKm) {
+    return `Distance must be between ${store.limits.minKm} and ${store.limits.maxKm} km.`
+  }
+  return null
+})
+const canGenerate = computed(() => !store.generating && !formProblem.value)
+
+async function generate() {
+  if (!canGenerate.value) return
+  const result = await store.generate()
+  if (result.ok) {
+    const n = store.suggestions.length
+    toast('success', `${n} route${n === 1 ? '' : 's'} ready`, 'Listed with the most highlights per kilometre first.')
+  }
+}
+
+// ── Route actions ────────────────────────────────────────────────────────────
+
+async function save(route: PlannedRoute) {
+  const result = await store.save(route.id)
+  if (result.ok) toast('success', 'Route saved', route.name)
+  else if (result.error) toast('error', 'Not saved', result.error)
+}
+
+async function send(route: PlannedRoute) {
+  const result = await store.sendToGarmin(route.id)
+  if (result.ok) {
+    toast('success', result.alreadySent ? 'Already in Garmin' : 'Sent to Garmin',
+      result.alreadySent ? 'This route is in Garmin Connect already.' : 'Saved as a private course. It reaches your device on its next sync.', 6000)
+  } else if (result.error) {
+    toast('error', 'Not sent to Garmin', result.error, 8000)
+  }
+}
+
+async function remove(route: PlannedRoute) {
+  if (route.status === 'saved') {
+    const ok = await confirm({
+      title: 'Delete this route?',
+      message: route.garminCourseId
+        ? `"${route.name}" is removed from Velomate. The course in Garmin Connect stays; delete it there if you want it gone.`
+        : `"${route.name}" is removed from Velomate.`,
+      confirmLabel: 'Delete',
+      danger: true
+    })
+    if (!ok) return
+  }
+  const result = await store.remove(route.id)
+  if (!result.ok && result.error) toast('error', 'Not deleted', result.error)
+}
+
+// ── Map ──────────────────────────────────────────────────────────────────────
+
+const hoverPoint = ref<{ lat: number; lng: number } | null>(null)
+
+/**
+ * Suggestions are all drawn, so they can be compared. Saved routes are from different days
+ * and places: drawn together they are a tangle, so only the selected one is shown.
+ */
+const mapRoutes = computed(() =>
+  store.tab === 'saved' ? (store.selected ? [store.selected] : []) : store.visible
+)
+
+const authStore       = useAuthStore()
+const activitiesStore = useActivitiesStore()
+
+onMounted(() => {
+  void store.load()
+  authStore.startPolling()
+  // Opened directly (a reload on this view), the header above has nothing to show yet: its
+  // sync time, heart rate and power all come from what the dashboard normally loads.
+  if (!activitiesStore.analysis) void activitiesStore.loadFromDb()
+})
+onBeforeUnmount(() => {
+  authStore.stopPolling()
+  if (searchTimer) clearTimeout(searchTimer)
+})
+</script>

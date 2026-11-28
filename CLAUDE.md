@@ -38,10 +38,11 @@ velomate/
 ├── backend/
 │   ├── src/
 │   │   ├── server.ts                  ← Express app + all API routes + runGeminiAutoCheck()
+│   │   ├── route-planner.router.ts    ← the route planner's own Express router (/api/routes*), mounted by server.ts
 │   │   ├── types.ts                   ← UserHRProfile, HeartRateZone
 │   │   ├── logger.ts                  ← Winston + daily rotation (LOG_DIR / LOG_LEVEL)
 │   │   ├── utils.ts                   ← localDate(), APP_NAME
-│   │   ├── prompts/                   ← ALL prompt text as .md files (shared/, plan/, free/) + loader.ts
+│   │   ├── prompts/                   ← ALL prompt text as .md files (shared/, plan/, free/, routes/) + loader.ts
 │   │   └── services/
 │   │       ├── database.service.ts    ← SQLite CRUD (better-sqlite3, sync) + PlanEntry/WorkoutStep types
 │   │       ├── gemini.service.ts      ← Gemini API, prompt building, auto-skip detection, parseZones()
@@ -50,7 +51,12 @@ velomate/
 │   │       ├── sso.service.ts         ← Garmin SSO login flow + MFA
 │   │       ├── profile.service.ts     ← HR profile calc + config.json fallback
 │   │       ├── power.service.ts       ← FTP (settings-backed), best 20-min power, IF, Garmin FTP lookup
-│   │       └── workout.service.ts     ← Garmin workout upload + schedule
+│   │       ├── workout.service.ts     ← Garmin workout upload + schedule
+│   │       ├── route.service.ts       ← route planner: candidates, loop fitting, Garmin/Komoot cross-reference,
+│   │       │                              detours, out-and-back check, highlight count, naming, GPX
+│   │       ├── komoot.service.ts      ← Komoot Highlights, Komoot routing with surface, Photon place search
+│   │       ├── garmin-routes.service.ts ← Garmin popularity routing, unpaved sections, round-trip loops, ride tracks, saving a course
+│   │       └── ridden.service.ts      ← adventure mode: tracks of past rides and the "ridden before" grid
 │   ├── scripts/copy-prompts.js        ← build step: src/prompts/**/*.md → dist/prompts (tsc copies no .md)
 │   └── config.json                    ← HR profile fallback (legacy, still read/written for backward compat)
 └── frontend/
@@ -63,6 +69,8 @@ velomate/
     │   ├── views/                     ← SetupView, ProfileSetupView, DashboardView
     │   ├── components/                ← layout/, activities/, profile/, recommendation/, trend/, ui/
     │   ├── utils/trainingLoad.ts      ← ride load (zone TRIMP), fitness/fatigue/form, weekly zone minutes
+    │   ├── views/RoutePlannerView.vue, components/routes/, stores/routes.store.ts, assets/routes.css
+    │   │                               ← the route planner, lazy-loaded (see "Route planner")
     │   ├── composables/                ← useTimeAgo, useUpdater, useToast, useConfirm, useZones, dialogs
     │   └── utils/electron.ts          ← isElectron(), electronAPI() wrapper
     └── dist/                          ← vite build output, served by Express in prod/packaged builds
@@ -107,6 +115,21 @@ free_suggestion -- free training mode: one dateless "next workout" per row (see 
   status TEXT ('open'|'synced'|'completed'|'dismissed'|'superseded'),
   generatedAt, syncedAt, syncedForDate, completedDate, completedActivityId TEXT,
   executionScore INTEGER, executionNote TEXT
+
+planned_route -- route planner: one generated or saved route per row (see "Route planner")
+  id INTEGER PK AUTOINCREMENT, name, description, type ('road'|'gravel'|'mtb'),
+  status ('suggested'|'saved'), source ('ai'|'garmin'|'highlights'), router ('garmin'|'komoot'|'mixed'),
+  garminShare REAL (0..1 of the line's length drawn by Garmin),
+  newShare REAL (0..1 of the line never ridden before, NULL when no ridden tracks are known),
+  targetKm, distanceKm REAL, elevationUp, elevationDown, durationMin INTEGER, durationSource,
+  startLat, startLng REAL, startLabel,
+  geometry TEXT (JSON [[lat, lng, alt], ...], thinned to 4 m),
+  highlights TEXT (JSON RouteHighlight[]), surfaces TEXT (JSON shares | null),
+  highlightCount INTEGER, highlightsPer10Km REAL,
+  generatedAt, savedAt, garminCourseId, garminSyncedAt TEXT
+
+activity_track -- route planner, adventure mode: where a recorded ride went (see "Route planner")
+  activityId TEXT PK, geometry TEXT (JSON [[lat, lng], ...] thinned to 40 m; '[]' = no GPS), fetchedAt
 
 recommendation -- id=1 singleton: current AI training plan
   id=1, workoutType, reason, priority TEXT,
@@ -311,6 +334,7 @@ mirrors the same two functions purely to give an actionable message before the r
 | `ftp_watts` / `ftp_source` | FTP in use and where it came from: `'garmin'` (follows Garmin on every sync) or `'manual'`. Absent = not set. See "Power meter" |
 | `garmin_ftp` | The FTP Garmin last reported, kept even when the athlete overrode it, so the form can offer it |
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | The athlete's age, stored as a birth date (`age.service.ts`). Same pattern as FTP: follows Garmin's `userData.birthDate` (`'garmin'`) until the athlete types an age (`'manual'`, stored as 1 Jan of this year − age); an empty field or Garmin's own age follows Garmin again. Prompt: an `ATHLETE: N years old` line (empty when unknown) and the AGE bullet in `calibration.md`: from ~50 two days without Threshold/VO2Max/Sprint between such sessions, never fewer quality sessions, never zones or readiness |
+| `route_prefs` | Route planner: JSON `{ home, last }`. `home` is the start the planner opens at, `last` the last request (start, distance, type, count, adventure). Re-validated on read (`getRoutePrefs()`) |
 
 ---
 
@@ -390,6 +414,23 @@ GET    /api/debug/garmin-power-data         ← debug-only: power/FTP keys from 
                                                user settings and the biometric FTP endpoint, next to what Velomate parsed
 GET    /api/debug/garmin-hr-data            ← debug-only: dumps userData + an activity detail, scanned for zone/threshold/LTHR-related keys
                                                (discovering whether Garmin exposes a real LTHR/zone boundaries instead of Velomate's ×0.88 guess)
+
+GET    /api/routes                          ← route planner: { suggestions[], saved[], prefs, progress, limits }
+GET    /api/routes/progress                 ← { progress } of a running generation (step, done, total) or null
+POST   /api/routes/generate                 ← { start: {lat,lng,label}, distanceKm (10-250), type, count (1-4), wishes?,
+                                                 adventure? }
+                                               → answers when the batch is stored: { suggestions[], prefs, notice }.
+                                               409 while one is running, 422 when the area has too few highlights
+POST   /api/routes/home                     ← { home: {lat,lng,label} | null }
+GET    /api/routes/places?q=&lat=&lng=      ← place search (Photon), nearest to lat/lng first
+GET    /api/routes/place-name?lat=&lng=     ← a name for a point picked on the map
+POST   /api/routes/:id/save                 ← keep a suggestion (status 'saved')
+DELETE /api/routes/:id                      ← remove a suggestion or a saved route (a Garmin course stays in Garmin)
+GET    /api/routes/:id/gpx                  ← the route as a GPX download, highlights as waypoints
+POST   /api/routes/:id/send-to-garmin       ← saves it as a private Garmin course; also marks it saved.
+                                               A route that already has a course is not sent again
+GET    /api/debug/garmin-routing?lat=&lng=&type=  ← debug-only: what Garmin's routing paths answer for this
+                                               session and bike type (see "Route planner")
 
 GET    *                                    ← SPA catch-all → serves Vue index.html (Vue Router history mode)
 ```
@@ -1001,6 +1042,178 @@ to `/api/recommendation/refresh|skip-today|reschedule` and `/api/sync-workouts` 
 
 ---
 
+## Route planner
+
+A separate view (`/routes`, `RoutePlannerView.vue`) that shares nothing with the training plan beyond the
+Garmin session and the AI key. The athlete picks a start, a bike type (road, gravel, MTB) and a distance,
+and gets loops to discover: built around **Komoot Highlights** and drawn by cross-referencing **Garmin's
+Trendline popularity routing** with **Komoot's routing**. A route is not a workout: nothing here reaches the
+coach's prompt, and nothing the coach decides changes a route. It has its own router file, its own
+lazy-loaded frontend chunk (Leaflet is only fetched when the view opens) and its own stylesheet, so it
+stays out of the dashboard's way.
+
+**Popular is not the same as worth riding.** The first version drew every line with Garmin's popularity
+routing and only *counted* highlights afterwards. The athlete's verdict after one gravel request: "too
+linear", efficient roads instead of the ones worth riding, and mostly asphalt on a gravel route. All three
+were measurable: Garmin's six best gravel loops from that start were 0-4% unpaved, and its line through the
+same stops passed 6 highlights where Komoot's passed 13. The highlights and the surface are the evidence
+for "worth riding", so they now decide the line, not just the score:
+
+- **`crossReference()`**: every loop is routed by both engines at once, and compared **stretch by stretch**
+  (a stretch runs from one stop to the next). A highlight passed is worth 1 (a segment 1.5, another bike
+  type's 0.75), each unpaved kilometre +0.35 for gravel and MTB and -1.5 for road (`UNPAVED_KM_VALUE`), each
+  extra kilometre -0.1, and popularity +0.25: it decides a tie and never outvotes a highlight. Which variant
+  each stretch gets is settled over the whole loop at once (a small dynamic programme), and the lines can only
+  be swapped at a stop where they meet within 60 m, so the result can always be ridden. Garmin's surface
+  comes from `withGarminSurface()` (one extra call per round); Komoot's from `_embedded.surfaces`.
+- **Density steers the route.** Each candidate carries `nearby`, the other highlights within 1.5 km. The AI
+  sees it and is told to build around clusters; the fitting prefers such stops; two extra per compass
+  direction are offered purely for being dense.
+- **`addDetours()`**: once the distance fits, highlights up to 1.5 km off the line are added as stops (best
+  value per added kilometre, clusters first, at most 6) and the loop is routed again. The loop is first
+  fitted to 96% of the asked distance (`FIT_AIM`) to leave room, and may grow to 110%.
+- **Out-and-back is the main defect, and it is measured** (`sticksOf()`, `retracing()`). A real route rode
+  6 km to a sculpture and the same 6 km back. A stop beyond more than 400 m of road ridden twice is taken
+  out and not offered again, unless what lies beyond is at least four times as long (3 km to a 15 km round
+  is an approach, not a spur). The cause is usually a narrow loop, so the fitting also scores `roundness()`
+  (area against length) and widens a loop below 0.5. Road ridden twice counts in the ranking too.
+- **A loop stays in its own directions** (`home` in `fitLoop()`: the chosen stops' compass sectors, one to
+  either side included). Without it every replaced stop came from the densest area, and three routes that
+  set out north, east and south-west all ended up on the same heath.
+
+**One generation (`runGeneration()` in `route.service.ts`) produces two kinds of route:**
+
+- **Highlight routes** (`source: 'ai'`, or `'highlights'` when code chose the stops; as many as asked, 1-4).
+  Code fetches the Highlights around the start and gives the AI at most 11 per compass direction, each with
+  its distance from the start and its `nearby` count. The AI only chooses *which highlights* each route
+  visits. Code then orders them into the shortest loop (`orderLoop()`), routes and cross-references it, fits
+  the distance (`fitLoop()`: drop, add or swap one stop per step, at most 6 routing rounds, accepted within
+  10%) and adds the detours. Two loops are fitted at a time (`FIT_CONCURRENCY`): three in a row took over a
+  minute.
+- **Garmin popular loops** (`source: 'garmin'`, the best 2). Garmin's own round-trip suggestions, asked in all
+  four directions (up to 12), filtered to within 20% of the distance, no AI involved. For gravel and MTB a
+  loop is only shown when enough of it is unpaved (`MIN_UNPAVED_SHARE`: 25% / 35%); around the athlete's
+  home none of them is, and that is the honest result.
+
+Both are then measured the same way: `highlightsAlong()` counts **every** highlight of the pool the finished
+line really passes (120 m for a point; a segment must be followed, not crossed), not only the chosen ones.
+The sort order is that count per kilometre, marked down for missing the distance, for a surface that does
+not suit the bike type (`surfaceFit()`) and for road ridden twice.
+
+**The AI decides, code computes** (the same split as the training plan). The AI is never asked for geometry:
+not the order of stops, not a distance, not a coordinate. It gets precomputed distances and directions and
+returns ids. Two calls per generation:
+
+1. **Select** (`prompts/routes/system.md` + `request.md`): the sets of highlight ids. Temperature 0.7,
+   because the athlete presses this to see something new. `ALREADY USED` lists the highlights of earlier
+   batches and saved routes, so a second press discovers something else. Each model with a successor gets
+   30 s (`stepMs`), not the plan's 90: someone is watching. **This call must never fail silently.** On the
+   athlete's first real request the chosen model timed out, the next was overloaded and the last answered
+   `"highlightIds": [[id 123], ...]`, which is not JSON; the result after 173 s was Garmin's loops only, the
+   one kind of route the planner exists to improve on. So: ids are listed as a bare number at the start of a
+   line (the `[id N]` notation was what the small model copied), `generateJson()` takes a `repair` for that
+   exact shape, a failed call is retried once on the fastest model, and when that fails too
+   `fallbackPicks()` chooses the stops in code (densest pairs of neighbouring directions).
+2. **Name and describe** (`describe-system.md` + `describe-request.md`), last, from what each finished line
+   really passes. The first version let the select call name its own picks, and a route named after a dike
+   kept the name after the distance fitting had dropped the dike. This call is `quickMs: 25s` on the last
+   model of the chain (`generateJson()`); when it fails, `fallbackNaming()` writes the names in code. A real
+   run waited 56 s on it with an overloaded model before that budget existed. The answer is matched by
+   number however the model wrote it (`1`, `"1"`, `"ROUTE 1"`), else by order. **Every name is checked
+   against its own route** (`borrowed()` in `nameDrafts()`): one call names all routes, and the athlete got a
+   loop to the north named after the Kampina, a heath only the eastern route's list mentioned. A word that
+   stands in another route's highlights and not in this route's own means that route is asked about again,
+   alone, and gets the computed name when that fails too.
+
+`generateJson()` in `gemini.service.ts` is the generic "one JSON answer" helper these use. It does not write
+`gemini_last_model`: that setting describes the plan, and the header reads it. It parses loosely (a code
+fence or a sentence around the object) and logs an answer it cannot parse.
+
+**Adventure mode** (`adventure` on the request, a checkbox in the form): for an athlete who knows the roads
+around home and wants the planner to leave them. `ridden.service.ts` fetches the GPS track of every stored
+outdoor ride from Garmin (`GET /activity-service/activity/{id}/details`, `geoPolylineDTO.polyline`; once per
+ride, thinned to 40 m, kept in `activity_track`; a ride without GPS is stored empty so it is asked for once)
+and lays them, plus the saved routes, on a 40 m grid around the start (`buildRiddenIndex()`): "how many rides
+came past here". With the mode on that index steers at every point where a line is chosen: candidates never
+ridden past are offered first and marked `new` / `ridden Nx` for the AI (the `ADVENTURE` line in the request,
+explained in `system.md`), a known kilometre costs `FAMILIAR_KM_COST` of a highlight in the stretch
+comparison and in the detours (scaled by `familiarity()`: once 0.6, twice 0.8, three times 1), a known
+highlight is worth `KNOWN_STOP_VALUE` (0.4) of a new one, and a route that is all known road ranks at half.
+Every route stores `newShare`, shown as "New to you: 62% of the roads"; that figure appears with the mode off
+too, as soon as tracks are stored, but **tracks are only fetched in adventure mode** (55 calls the first
+time, about 25 s). Tracks never reach the AI and never leave the machine: the prompt carries `new` or
+`ridden 4x` per highlight, nothing else. Without any ridden line near the start the generation carries on
+and says so (`notice` in the response).
+
+**Every test generation spends the athlete's AI quota** (two calls each). A dozen in one afternoon used up
+the free-tier quota of both the chosen model and Accurate, which the training plan shares.
+
+**Where the data comes from. None of it is a documented API.**
+
+| What | Source | Verified |
+|---|---|---|
+| Highlights | `api.komoot.de/v006/user_highlights/` (point + radius, `sport` filter, 100 per page, in Komoot's own popularity order) | live, no login |
+| Popularity routing through points | `POST course-service/course/route/v2?routeType=POPULARITY&courseType=` | on connectapi, 28 Nov 2026 |
+| Garmin round trips | `GET course-service/course/roundTripRoutes/multiple` (directions north/east/south/west) | on connectapi, 28 Nov 2026 |
+| Altitude | `POST course-service/course/elevation` | on connectapi, 28 Nov 2026 |
+| Unpaved sections of any line | `POST course-service/course/onroute-features` → `unpavedSections.unpavedCourseSections[{ startDistance, endDistance }]` in metres along the line, `unpavedPercentage` 0-100 | on connectapi, 28 Nov 2026 |
+| Routing by bike type, with surface per stretch | `www.komoot.com/api/routing/tour?_embedded=coordinates,surfaces` (racebike / mtb_easy / mtb); `surfaces.items[{ from, to, element }]` over coordinate indices | live, no login |
+| Place search | `photon.komoot.io` | live, public |
+| Popularity heatmap tiles | `gcx.garmin.com/maptile/popular-routes/{TYPE}/{z}/{x}/{y}.png` (z8-16) | live, no login |
+
+Garmin's course types are `ROAD_CYCLING`, `GRAVEL_BIKING` (not `GRAVEL_CYCLING`, which is a 404) and
+`MOUNTAIN_BIKING`. Komoot calls gravel `mtb_easy`.
+
+**The Garmin routing paths were read from the Garmin Connect web app (`connect.garmin.com/gc-api/...`, cookie
++ CSRF token). Velomate calls the same paths on `connectapi.garmin.com` with its bearer token, like every
+other Garmin call; confirmed there on 28 Nov 2026 with `GET /api/debug/garmin-routing` (`?type=` picks the
+bike type).** They remain undocumented, so every one has a way out: a failed Garmin routing call leaves the
+rest of that generation to Komoot alone, a failed Komoot call to Garmin alone, failed round trips mean
+highlight routes only, and each route records its `router` (`'garmin'`, `'komoot'` or `'mixed'`) and
+`garminShare`. **An answer without a line is not a failure**: Garmin has no way through those stops for that
+bike type (a sand track, for a road bike), Komoot draws that round alone and Garmin stays in for the next.
+Treating it as a failure switched a whole road generation to Komoot. `createGarminCourse()` (Send to Garmin)
+is still unconfirmed (the probe creates nothing): it posts the course object in the shape the web app holds
+one, and falls back to Garmin's GPX import when that is refused.
+
+**Rules that are easy to regress:**
+
+- `TURNAROUND_SHARE` (0.23) and `REACH_SHARE` (0.32) are tuned together. At 0.28 the AI's sets came out half
+  as long again as asked and the fitting dropped most of what it had chosen.
+- Candidates are picked **per compass direction**. Komoot's order is popularity, so an overall top-N is one
+  famous dike and every route heads the same way.
+- Popularity may decide a tie between the two engines, never more. Raising `POPULAR_BONUS` towards 1
+  brings back the efficient road.
+- A gravel or MTB route is judged on its unpaved share everywhere it is judged: the stretch comparison, the
+  detours, Garmin's loops, the ranking. "Popular with gravel riders" is asphalt around here.
+- The same castle is often a highlight twice (road riders, touring riders). `highlightsAlong()` counts a
+  name once per two kilometres; without that popular spots inflated the count.
+- Komoot's surface names are prefixed per profile (`sb#asphalt`, but `sm#nature` for the MTB profile). Parsed
+  with a generic prefix strip; a hardcoded `sb#` left every MTB route without a surface.
+- Riding time is the athlete's own average speed on rides of that bike type (3+ stored rides), else a
+  typical 25 / 20 / 15 km/h. Never Komoot's estimate: Garmin-routed lines have none.
+- Suggestions are replaced by the next batch in one transaction; saved routes are never touched. A route
+  with a Garmin course is not sent twice (only the athlete can delete a course).
+- Requests to Komoot carry coordinates and nothing else; the AI prompt carries highlight names and
+  distances, never the start's coordinates or label.
+
+**Frontend.** `AppHeader` has a route button (and a back arrow on the planner). The header's three dialogs
+live in `DashboardView`, so the planner sends the athlete to `/?dialog=profile|preferences|settings`, which
+the dashboard opens once and drops from the address. The map is Leaflet (`RouteMap.vue`):
+
+- **Path colours are CSS classes, never Leaflet options.** An option becomes an SVG attribute, where `var()`
+  does not work. Overlay colours (`--rp-line`, `--rp-casing`) follow the *map*, not the theme: the Cycling
+  map is light in every theme.
+- The standard map is OpenStreetMap's own tiles, darkened with a CSS filter in dark themes
+  (`.rp-tiles-dark`). CARTO's keyless dark tiles answered "API key required" during the build.
+- Popup content is built as DOM nodes: highlight names come from Komoot and are not markup.
+- Below 1024px (the dashboard's own breakpoint) it is one column and the page scrolls; above it the panel
+  scrolls inside its card and the map fills the rest.
+- `ElevationProfile.vue` never scales its axis below 80 m: a polder loop with 40 m of climbing would
+  otherwise be drawn like a mountain stage. Hovering it marks the point on the map.
+
+---
+
 ## Electron desktop shell
 
 `electron-main.js` (repo root, CommonJS, guarded by `if (process.type !== 'browser') return` since Windows launches it twice):
@@ -1067,3 +1280,10 @@ Bump `version` in root `package.json` before every publish — it's both the rel
 31. **`trySessionAuth()` is single-flight** (`authInFlight`). The status poll and the startup auto-check arrive
     together; with an expiring token both refreshed with the same refresh token, and when Garmin rotates it the
     loser wrote a stale token over the fresh one and reported the athlete logged out for two minutes.
+32. **The route planner's Garmin routing is undocumented** (it answered on `connectapi` in Nov 2026) and its Komoot data is unofficial.
+    Every call in `garmin-routes.service.ts` and `komoot.service.ts` must stay behind a fallback or a clear
+    error; do not make the planner depend on one of them answering. See "Route planner".
+33. **`better-sqlite3` is built for one runtime at a time.** `npm run dev`, `npm test` and any `tsx` script
+    need `npm rebuild better-sqlite3` in `backend/`; Electron needs `npm run electron:rebuild` afterwards.
+    Dev and packaged builds also share one database by default (`%APPDATA%\velomate\velomate.db`), so point
+    `VELOMATE_DB_PATH` at a copy before experimenting.

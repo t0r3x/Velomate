@@ -1,0 +1,284 @@
+import axios from 'axios';
+import logger from '../logger';
+
+/**
+ * Komoot, read without an account: Highlights near a point, the routing engine behind
+ * komoot.com/plan, and Photon (Komoot's public geocoder).
+ *
+ * None of this is a documented API. The partner API has no highlight or discover endpoints
+ * and is closed to personal projects, so these are the endpoints komoot.com itself calls.
+ * Every one was checked against the live service on 2026-11-28; any of them can change
+ * without notice, which is why the shapes are read defensively and a failure here must never
+ * reach the rest of the app. Requests are kept few (cached highlights, a handful of routing
+ * calls per generation) and carry nothing about the athlete beyond the coordinates asked for.
+ */
+
+export interface LatLng { lat: number; lng: number }
+export interface RoutePoint extends LatLng { alt: number }
+
+export interface Highlight {
+  id: number;
+  name: string;
+  /** Komoot's sport of the rider who created it: racebike, touringbicycle, mtb_easy (gravel), mtb. */
+  sport: string;
+  kind: 'point' | 'segment';
+  /** Mid point: where the highlight "is" for distance, bearing and scoring. */
+  lat: number;
+  lng: number;
+  start: LatLng;
+  end: LatLng;
+  lengthM: number;
+  /** Position in Komoot's own ordering for its sport around this point, 0 first. */
+  rank: number;
+  imageUrl: string | null;
+}
+
+export type SurfaceGroup = 'paved' | 'cobbles' | 'gravel' | 'trail' | 'unknown';
+export type SurfaceShares = Record<SurfaceGroup, number>;
+
+export interface RoutedTour {
+  distanceM: number;
+  /** Komoot's own estimate for an average rider, seconds. */
+  durationS: number;
+  elevationUp: number;
+  elevationDown: number;
+  coords: RoutePoint[];
+  surfaces: SurfaceShares;
+  /** Whose routing engine drew the line; 'mixed' when the stretches between stops were taken from both. */
+  router: 'garmin' | 'komoot' | 'mixed';
+  /** The surface of the stretch that starts at each point of `coords`, where the engine tells. */
+  surfaceAt?: SurfaceGroup[];
+  /** Share of the line's length (0..1) that Garmin's popularity routing drew. Absent means all or nothing, by `router`. */
+  garminShare?: number;
+  /** For a mixed line: Komoot's own complete route through the same points, kept for when Garmin cannot supply altitude. */
+  komootVariant?: RoutedTour;
+}
+
+const http = axios.create({
+  timeout: 25_000,
+  headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
+});
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** GET/POST with two retries on a rate limit or a server-side error. Anything else throws at once. */
+const request = async <T = any>(label: string, config: Parameters<typeof http.request>[0]): Promise<{ data: T; headers: any }> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await http.request<T>(config);
+      return { data: res.data, headers: res.headers };
+    } catch (err: any) {
+      const status = err.response?.status;
+      const retryable = status === 429 || (status >= 500 && status < 600) || err.code === 'ECONNABORTED';
+      if (!retryable || attempt >= 3) {
+        logger.warn(`[Komoot] ${label} failed (${status ?? err.code ?? 'no response'}): ${err.message}`);
+        throw err;
+      }
+      const retryAfter = parseInt(err.response?.headers?.['retry-after'] ?? '0', 10);
+      await sleep(retryAfter > 0 ? Math.min(retryAfter, 20) * 1000 : 1500 * attempt);
+    }
+  }
+};
+
+// ── Highlights ───────────────────────────────────────────────────────────────
+
+/** The list endpoint refuses a range above 100 items. */
+const PAGE_SIZE = 100;
+const HIGHLIGHT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const HIGHLIGHT_CACHE_MAX = 40;
+const highlightCache = new Map<string, { at: number; items: Highlight[] }>();
+
+const toLatLng = (p: any): LatLng | null =>
+  p && Number.isFinite(p.y) && Number.isFinite(p.x) ? { lat: p.y, lng: p.x } : null;
+
+const mapHighlight = (raw: any, rank: number): Highlight | null => {
+  const mid = toLatLng(raw?.midPoint) ?? toLatLng(raw?.startPoint);
+  if (!mid || !Number.isFinite(raw?.id) || typeof raw?.name !== 'string' || !raw.name.trim()) return null;
+  const lengthM = Number(raw.distance) > 0 ? Number(raw.distance) : 0;
+  return {
+    id: raw.id,
+    name: raw.name.trim(),
+    sport: String(raw.sport ?? ''),
+    kind: lengthM > 0 ? 'segment' : 'point',
+    lat: mid.lat,
+    lng: mid.lng,
+    start: toLatLng(raw.startPoint) ?? mid,
+    end: toLatLng(raw.endPoint) ?? mid,
+    lengthM,
+    rank,
+    imageUrl: typeof raw.frontImageUrl === 'string' ? raw.frontImageUrl : null
+  };
+};
+
+/**
+ * Highlights of one sport within `radiusM` of a point, in Komoot's own order. That order is
+ * not by distance (the first rows around Utrecht were the Vecht and the Lekdijk, 10-18 km
+ * out), so it is read as Komoot's ranking and kept as `rank`. There is no bounding-box
+ * query, only point + radius, and the sport is the creator's, so a type asks for several.
+ */
+const fetchSportHighlights = async (center: LatLng, radiusM: number, sport: string, max: number): Promise<Highlight[]> => {
+  const key = `${sport}:${center.lat.toFixed(2)},${center.lng.toFixed(2)}:${Math.round(radiusM / 1000)}:${max}`;
+  const hit = highlightCache.get(key);
+  if (hit && Date.now() - hit.at < HIGHLIGHT_CACHE_TTL_MS) return hit.items;
+
+  const items: Highlight[] = [];
+  for (let from = 0; from < max; from += PAGE_SIZE) {
+    const to = Math.min(from + PAGE_SIZE, max) - 1;
+    const { data, headers } = await request<any[]>(`highlights ${sport} ${from}-${to}`, {
+      method: 'GET',
+      url: 'https://api.komoot.de/v006/user_highlights/',
+      params: {
+        lat: center.lat.toFixed(5), lon: center.lng.toFixed(5),
+        max_distance: Math.round(radiusM), items_range: `${from}-${to}`,
+        srid: 4326, fields: 'start_point,mid_point,end_point', sport
+      }
+    });
+    if (!Array.isArray(data)) break;
+    data.forEach((raw, i) => {
+      const h = mapHighlight(raw, from + i);
+      if (h) items.push(h);
+    });
+    if (data.length < PAGE_SIZE || String(headers?.['x-kmt-more-items']) !== 'true') break;
+  }
+
+  if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
+    const oldest = [...highlightCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (oldest) highlightCache.delete(oldest[0]);
+  }
+  highlightCache.set(key, { at: Date.now(), items });
+  return items;
+};
+
+/**
+ * Highlights for several sports, merged. A sport that fails is skipped (the others still make
+ * a usable pool); only when every sport fails does the error surface.
+ */
+export const fetchHighlights = async (center: LatLng, radiusM: number, sports: string[], maxPerSport: number): Promise<Highlight[]> => {
+  const results = await Promise.allSettled(sports.map(s => fetchSportHighlights(center, radiusM, s, maxPerSport)));
+  const ok = results.filter((r): r is PromiseFulfilledResult<Highlight[]> => r.status === 'fulfilled');
+  if (ok.length === 0) throw new Error('Komoot highlights could not be loaded.');
+  const byId = new Map<number, Highlight>();
+  for (const r of ok) for (const h of r.value) if (!byId.has(h.id)) byId.set(h.id, h);
+  return [...byId.values()];
+};
+
+// ── Routing ──────────────────────────────────────────────────────────────────
+
+const SURFACE_GROUPS: Record<string, SurfaceGroup> = {
+  asphalt: 'paved', paved: 'paved', concrete: 'paved',
+  cobbles: 'cobbles', paving_stones: 'cobbles', sett: 'cobbles',
+  compacted: 'gravel', gravel: 'gravel', fine_gravel: 'gravel',
+  unpaved: 'trail', natural: 'trail', nature: 'trail', ground: 'trail', dirt: 'trail', sand: 'trail',
+  grass: 'trail', wood: 'trail', alpine: 'trail', alpin: 'trail', stone: 'trail'
+};
+
+const groupSurfaces = (raw: any): SurfaceShares => {
+  const shares: SurfaceShares = { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 0 };
+  if (!Array.isArray(raw)) return { ...shares, unknown: 1 };
+  for (const s of raw) {
+    const amount = Number(s?.amount);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    // "sb#asphalt" for the bike profiles, "sm#nature" for the mountain bike one.
+    const name = String(s?.type ?? '').replace(/^[a-z]+#/, '');
+    shares[SURFACE_GROUPS[name] ?? 'unknown'] += amount;
+  }
+  const total = Object.values(shares).reduce((a, b) => a + b, 0);
+  if (total <= 0) return { ...shares, unknown: 1 };
+  (Object.keys(shares) as SurfaceGroup[]).forEach(k => { shares[k] = Math.round((shares[k] / total) * 1000) / 1000; });
+  return shares;
+};
+
+/** Komoot's surface per stretch ({ from, to, element } over coordinate indices), as one group per point. */
+const surfacesAlong = (items: any, count: number): SurfaceGroup[] | undefined => {
+  if (!Array.isArray(items) || items.length === 0) return undefined;
+  const at: SurfaceGroup[] = new Array(count).fill('unknown');
+  for (const s of items) {
+    const group = SURFACE_GROUPS[String(s?.element ?? '').replace(/^[a-z]+#/, '')] ?? 'unknown';
+    const from = Math.max(0, Number(s?.from) || 0);
+    const to = Math.min(count - 1, Number(s?.to) || 0);
+    for (let i = from; i < to; i++) at[i] = group;
+  }
+  return at;
+};
+
+/**
+ * A tour through the given points, in order, on Komoot's routing engine for one sport
+ * (racebike / mtb_easy / mtb). The sport decides which roads and surfaces it prefers, which is
+ * the whole point of asking Komoot rather than a generic router.
+ */
+export const routeThrough = async (sport: string, points: LatLng[]): Promise<RoutedTour> => {
+  if (points.length < 2) throw new Error('A route needs at least two points.');
+  const { data } = await request<any>(`routing ${sport} (${points.length} points)`, {
+    method: 'POST',
+    url: 'https://www.komoot.com/api/routing/tour',
+    params: { sport, _embedded: 'coordinates,surfaces' },
+    headers: { 'Content-Type': 'application/json' },
+    data: {
+      sport,
+      constitution: 3,
+      path: points.map(p => ({ location: { lat: p.lat, lng: p.lng } })),
+      segments: points.slice(1).map(() => ({ type: 'Routed', geometry: [] }))
+    }
+  });
+
+  const rawCoords: any[] = data?._embedded?.coordinates?.items ?? [];
+  const coords: RoutePoint[] = rawCoords
+    .filter(c => Number.isFinite(c?.lat) && Number.isFinite(c?.lng))
+    .map(c => ({ lat: c.lat, lng: c.lng, alt: Number.isFinite(c.alt) ? c.alt : 0 }));
+  if (coords.length < 2 || !Number.isFinite(data?.distance)) throw new Error('Komoot returned no route.');
+
+  return {
+    distanceM: data.distance,
+    durationS: Number(data.duration) || 0,
+    elevationUp: Number(data.elevation_up) || 0,
+    elevationDown: Number(data.elevation_down) || 0,
+    coords,
+    surfaces: groupSurfaces(data?.summary?.surfaces),
+    // Indices only line up when no coordinate was dropped above.
+    surfaceAt: coords.length === rawCoords.length ? surfacesAlong(data?._embedded?.surfaces?.items, coords.length) : undefined,
+    router: 'komoot'
+  };
+};
+
+// ── Geocoding (Photon) ───────────────────────────────────────────────────────
+
+export interface Place extends LatLng { label: string }
+
+const placeLabel = (p: any): string => {
+  const first = p?.name ?? [p?.street, p?.housenumber].filter(Boolean).join(' ');
+  const parts = [first, p?.city && p.city !== first ? p.city : null, p?.state && !p?.city ? p.state : null, p?.country]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  return [...new Set(parts)].join(', ');
+};
+
+const toPlace = (feature: any): Place | null => {
+  const [lng, lat] = feature?.geometry?.coordinates ?? [];
+  const label = placeLabel(feature?.properties);
+  return Number.isFinite(lat) && Number.isFinite(lng) && label ? { lat, lng, label } : null;
+};
+
+/** Places matching free text, nearest to `near` first when given. */
+export const searchPlaces = async (query: string, near?: LatLng): Promise<Place[]> => {
+  const { data } = await request<any>('place search', {
+    method: 'GET',
+    url: 'https://photon.komoot.io/api/',
+    params: { q: query, limit: 6, lang: 'en', ...(near ? { lat: near.lat.toFixed(3), lon: near.lng.toFixed(3) } : {}) }
+  });
+  const places = (data?.features ?? []).map(toPlace).filter((p: Place | null): p is Place => p !== null);
+  const seen = new Set<string>();
+  return places.filter((p: Place) => !seen.has(p.label) && !!seen.add(p.label));
+};
+
+/** A name for a point picked on the map, or null when Photon knows nothing nearby. */
+export const reversePlace = async (point: LatLng): Promise<string | null> => {
+  try {
+    const { data } = await request<any>('reverse geocode', {
+      method: 'GET',
+      url: 'https://photon.komoot.io/reverse',
+      params: { lat: point.lat.toFixed(5), lon: point.lng.toFixed(5), lang: 'en' }
+    });
+    return toPlace(data?.features?.[0])?.label ?? null;
+  } catch {
+    return null;
+  }
+};
