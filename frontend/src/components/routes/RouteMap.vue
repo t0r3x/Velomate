@@ -31,14 +31,31 @@
       >Popularity</button>
     </div>
 
+    <!-- Undo / redo while editing, where the dragging happens (also Ctrl+Z / Ctrl+Y). -->
+    <div v-if="editing" class="rp-map-seg rp-map-history" role="group" aria-label="Edit history">
+      <button
+        type="button" class="rp-map-btn" :disabled="busy || !canUndo"
+        aria-label="Undo" title="Undo (Ctrl+Z)" @click="emit('step-edit', 'undo')"
+      ><i class="fa-solid fa-rotate-left"></i></button>
+      <button
+        type="button" class="rp-map-btn" :disabled="busy || !canRedo"
+        aria-label="Redo" title="Redo (Ctrl+Y)" @click="emit('step-edit', 'redo')"
+      ><i class="fa-solid fa-rotate-right"></i></button>
+    </div>
+
+    <!-- A layer that could not be loaded says so, instead of the map just staying empty. -->
+    <div v-if="mapWarnings.length" class="rp-map-warning" role="status">
+      <p v-for="w in mapWarnings" :key="w"><i class="fa-solid fa-triangle-exclamation"></i> {{ w }}</p>
+    </div>
+
     <div v-if="picking" class="rp-map-hint">Click the map to set the start</div>
-    <div v-else-if="busy" class="rp-map-hint"><i class="fa-solid fa-spinner fa-spin"></i> Rerouting</div>
-    <div v-else-if="editing" class="rp-map-hint">Drag the line to another road · drop it on a ring to pass that highlight</div>
+    <div v-else-if="rerouting" class="rp-map-hint"><i class="fa-solid fa-spinner fa-spin"></i> Rerouting</div>
+    <div v-else-if="editing" class="rp-map-hint">Drag the line or a white point to another road · drop it on a ring to pass that highlight</div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import type { PlannedRoute, RouteHighlight, RoutePlace, RouteType } from '@/types'
@@ -59,16 +76,26 @@ const props = defineProps<{
   editing?: boolean
   /** Highlights near the route being edited, shown as rings to steer by. */
   nearby?: RouteHighlight[]
-  /** An edit is being routed. */
+  /** The route being edited is busy (an edit routing, a send, a save): it cannot be dragged. */
   busy?: boolean
+  /** An edit is being routed. */
+  rerouting?: boolean
+  /** Komoot's highlights could not be loaded while editing. */
+  nearbyFailed?: boolean
+  /** The route being edited has a change to undo / to redo. */
+  canUndo?: boolean
+  canRedo?: boolean
 }>()
 
 const emit = defineEmits<{
   select: [id: number]
   /** The athlete chose a start on the map: a click while picking, a right-click, or a drag of the marker. */
   pick: [point: { lat: number; lng: number }]
-  /** The line was grabbed at `from` and dropped at `to`. */
-  reshape: [change: { from: { lat: number; lng: number }; to: { lat: number; lng: number } }]
+  /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. */
+  reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; to: { lat: number; lng: number } }]
+  'step-edit': [direction: 'undo' | 'redo']
+  /** While editing: the part of the map in view (centre, radius to a corner in km), to load its highlights. */
+  view: [view: { lat: number; lng: number; radiusKm: number }]
 }>()
 
 type BaseId = 'standard' | 'cycling'
@@ -94,6 +121,8 @@ let startMarker: L.Marker | null = null
 let hoverMarker: L.CircleMarker | null = null
 const routeLayer     = L.layerGroup()
 const highlightLayer = L.layerGroup()
+/** Kilometre marks, redrawn on zoom: their spacing depends on it. */
+const kmLayer        = L.layerGroup()
 let resizeObserver: ResizeObserver | null = null
 let themeObserver: MutationObserver | null = null
 /** The route the view was last fitted to, so re-renders do not yank the map around. */
@@ -134,16 +163,33 @@ function applyBase() {
 }
 
 /** Garmin's popularity heatmap for the bike type, as the Course Creator draws it. */
+/** Garmin's popularity tiles are failing (several errors and not one tile loaded). */
+const heatFailed = ref(false)
+/** Errors before a layer that never loaded a tile is called failed: one can be a hiccup. */
+const HEAT_FAIL_AFTER = 3
+
 function applyHeatmap() {
   if (!map) return
   heatLayer?.remove()
   heatLayer = null
+  heatFailed.value = false
   if (!heatmap.value) return
+  let loaded = 0
+  let failed = 0
   heatLayer = L.tileLayer(`https://gcx.garmin.com/maptile/popular-routes/${GARMIN_HEATMAP_TYPE[props.type]}/{z}/{x}/{y}.png`, {
     minZoom: 8, maxNativeZoom: 16, maxZoom: 19, opacity: 0.85, className: 'rp-heat-tiles',
     attribution: 'Popularity: Garmin'
-  }).addTo(map)
+  })
+    .on('tileload', () => { loaded++; heatFailed.value = false })
+    .on('tileerror', () => { failed++; if (loaded === 0 && failed >= HEAT_FAIL_AFTER) heatFailed.value = true })
+    .addTo(map)
 }
+
+/** What could not be loaded, said on the map. */
+const mapWarnings = computed(() => [
+  heatmap.value && heatFailed.value ? 'Garmin popularity could not be loaded' : null,
+  props.editing && showHighlights.value && props.nearbyFailed ? 'Komoot highlights could not be loaded' : null
+].filter((w): w is string => !!w))
 
 // A pin with a flag, not one more dot: as a blue dot it read as just another point on the
 // route, the same colour as the line and the highlights. The tip sits on the start.
@@ -178,13 +224,27 @@ function applyStart() {
   }
 }
 
+/** Kilometre marks at least this many pixels apart, or the labels run into each other. */
+const KM_MARK_MIN_PX = 44
+/** The steps tried, smallest first: every kilometre when zoomed in far enough. */
+const KM_MARK_STEPS = [1, 2, 5, 10, 20]
+
+/** The smallest step whose marks stay KM_MARK_MIN_PX apart at the map's zoom. */
+function kmStepAt(lat: number): number {
+  if (!map) return 5
+  const metresPerPx = (40075016.686 * Math.cos((lat * Math.PI) / 180)) / 2 ** (map.getZoom() + 8)
+  const pxPerKm = 1000 / metresPerPx
+  return KM_MARK_STEPS.find(s => s * pxPerKm >= KM_MARK_MIN_PX) ?? KM_MARK_STEPS[KM_MARK_STEPS.length - 1]
+}
+
 /**
- * Kilometre marks along a route: every 5 km up to 60 km, every 10 km beyond, so a long route
- * does not turn into a row of labels. Measured on the stored line.
+ * Kilometre marks along a route: every kilometre when zoomed in, thinned to every 2, 5, 10 or
+ * 20 as the map zooms out, so they never overlap. Measured on the stored line.
  */
 function kmMarksFor(route: PlannedRoute): L.Marker[] {
   const g = route.geometry
-  const step = route.distanceKm > 60 ? 10 : 5
+  if (!g.length) return []
+  const step = kmStepAt(g[0][0])
   const rad = Math.PI / 180
   const out: L.Marker[] = []
   let along = 0
@@ -274,8 +334,35 @@ function highlightPopup(h: RouteHighlight, beside = false): HTMLElement {
   return el
 }
 
+/** The selected route's kilometre marks, at the spacing the zoom allows. */
+function drawKmMarks() {
+  kmLayer.clearLayers()
+  const selected = props.routes.find(r => r.id === props.selectedId)
+  // Not while editing: the labels look like handles and sit on top of them.
+  if (map && selected && kmMarks.value && !props.editing) kmMarksFor(selected).forEach(m => m.addTo(kmLayer))
+}
+
+let viewTimer: ReturnType<typeof setTimeout> | null = null
+
+/** While editing, tell the planner what is in view (after the map has settled), so its highlights show too. */
+function reportView() {
+  if (viewTimer) clearTimeout(viewTimer)
+  if (!props.editing) return
+  viewTimer = setTimeout(() => {
+    if (!map || !props.editing) return
+    const c = map.getCenter()
+    const corner = map.getBounds().getNorthEast()
+    emit('view', { lat: c.lat, lng: c.lng, radiusKm: c.distanceTo(corner) / 1000 })
+  }, 400)
+}
+
 function drawRoutes() {
   if (!map) return
+  // Rings arriving for the view must not take the preview away while it is still in use: during
+  // the drag, and while its reroute runs (the busy watcher clears it after).
+  if (!dragging && !props.busy) dragLayer.clearLayers()
+  hideGrab()
+  drawKmMarks()
   routeLayer.clearLayers()
   highlightLayer.clearLayers()
   const selected = props.routes.find(r => r.id === props.selectedId) ?? null
@@ -296,27 +383,49 @@ function drawRoutes() {
     L.polyline(line, { className: 'rp-line-casing', interactive: false }).addTo(routeLayer)
     L.polyline(line, { className: 'rp-line is-selected', interactive: false }).addTo(routeLayer)
     arrowsFor(selected).forEach(m => m.addTo(routeLayer))
-    if (kmMarks.value) kmMarksFor(selected).forEach(m => m.addTo(routeLayer))
     // Editing: a wide grab line on top, pressed and dragged to move the route.
     if (props.editing) {
       L.polyline(line, { className: 'rp-line-grab', weight: 18 })
         .on('mousedown', e => startDrag(e as L.LeafletMouseEvent))
+        .on('mousemove', e => showGrab(e as L.LeafletMouseEvent))
+        .on('mouseout', hideGrab)
         .addTo(routeLayer)
+      // The via points the route hangs on, as handles: drag one to move it, or drag the line
+      // between two of them to add one. Only the stretch between its neighbours is redrawn.
+      ;(selected.waypoints ?? []).forEach(([lat, lng], index) => {
+        L.marker([lat, lng], { icon: viaIcon, zIndexOffset: 800, keyboard: false, title: 'Drag to move this point' })
+          .on('mousedown', e => startDrag(e as L.LeafletMouseEvent, index))
+          .on('mouseover', hideGrab)
+          .addTo(routeLayer)
+      })
     }
 
     // Rings for the highlights beside the route while editing, under the route's own dots.
     if (props.editing && showHighlights.value) {
       for (const h of props.nearby ?? []) {
-        L.circleMarker([h.lat, h.lng], { radius: (h.close ?? 0) >= 2 ? 7 : 5, className: 'rp-hl-near' })
+        L.circleMarker([h.lat, h.lng], { radius: (h.close ?? 0) >= 2 ? 8 : 6, className: 'rp-hl-near' })
           .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
           .bindPopup(() => highlightPopup(h, true), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
           .addTo(highlightLayer)
       }
     }
 
+    // Highlights as amber badges above the line: as small blue dots they were the route's own
+    // colour and the athlete could not pick them out. The ones the route was built around carry
+    // a star and are larger; the ones it merely passes are plain dots.
     for (const h of showHighlights.value ? selected.highlights : []) {
-      L.circleMarker([h.lat, h.lng], { radius: h.chosen ? 6 : 4.5, className: h.chosen ? 'rp-hl is-chosen' : 'rp-hl' })
-        .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
+      const size = h.chosen ? 24 : 15
+      L.marker([h.lat, h.lng], {
+        icon: L.divIcon({
+          className: 'rp-hl-icon',
+          html: h.chosen ? '<span class="rp-hl-pin is-chosen"><i class="fa-solid fa-star"></i></span>' : '<span class="rp-hl-pin"></span>',
+          iconSize: [size, size],
+          iconAnchor: [size / 2, size / 2]
+        }),
+        zIndexOffset: h.chosen ? 600 : 500,
+        keyboard: false
+      })
+        .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -size / 2], className: 'rp-tip' })
         .bindPopup(() => highlightPopup(h), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
         .addTo(highlightLayer)
     }
@@ -335,50 +444,195 @@ function drawRoutes() {
 }
 
 // ── Dragging the line (editing a saved route) ──
+//
+// As in Garmin's course editor: the route hangs on via points (the white handles). Grab the
+// line or a handle and the stretch between the two neighbouring via points is what changes:
+// while dragging it is greyed out and an elastic runs from one neighbour through the pointer
+// to the other. On release the planner routes that stretch; the elastic stays until it has.
 
-const dragIcon = L.divIcon({ className: 'rp-drag-icon', html: '<span></span>', iconSize: [16, 16], iconAnchor: [8, 8] })
+const dragIcon = L.divIcon({ className: 'rp-drag-icon', html: '<span></span>', iconSize: [18, 18], iconAnchor: [9, 9] })
+/** A via point's handle: white with a dark rim, like Garmin's shaping points. */
+const viaIcon = L.divIcon({ className: 'rp-via-icon', html: '<span></span>', iconSize: [16, 16], iconAnchor: [8, 8] })
+/** Where the line would be grabbed, under the pointer while it is over the line. */
+const grabIcon = L.divIcon({ className: 'rp-grab-icon', html: '<span></span>', iconSize: [14, 14], iconAnchor: [7, 7] })
 /** A drop within this many pixels of a ring lands on that highlight. */
 const SNAP_PX = 22
 /** Shorter than this a drag was a click, and nothing changes. */
 const MIN_DRAG_PX = 8
+/** A via point the line passes this much further on than its closest pass is still its first pass (metres). */
+const VIA_PASS_SLACK_M = 25
 
-function startDrag(e: L.LeafletMouseEvent) {
+/** The elastic, the greyed stretch and the dragged point: kept after release until the new line is in. */
+const dragLayer = L.layerGroup()
+let grabMarker: L.Marker | null = null
+
+/** A route's line in metres along it, for placing points on it (the backend does the same). */
+interface LineGeo { pts: Array<[number, number]>; along: number[] }
+
+/** Per geometry array, so moving the pointer along a long line does not measure it again each time. */
+const geoCache = new WeakMap<PlannedRoute['geometry'], LineGeo>()
+
+function lineGeo(route: PlannedRoute): LineGeo {
+  const hit = geoCache.get(route.geometry)
+  if (hit) return hit
+  const geo = measureLine(route)
+  geoCache.set(route.geometry, geo)
+  return geo
+}
+
+function measureLine(route: PlannedRoute): LineGeo {
+  const pts = route.geometry.map(([lat, lng]) => [lat, lng] as [number, number])
+  const along = [0]
+  for (let i = 1; i < pts.length; i++) along.push(along[i - 1] + metresBetween(pts[i - 1], pts[i]))
+  return { pts, along }
+}
+
+function metresBetween(a: [number, number], b: [number, number]): number {
+  const r = Math.PI / 180
+  const x = (b[1] - a[1]) * r * Math.cos(((a[0] + b[0]) / 2) * r)
+  return 6371000 * Math.hypot(x, (b[0] - a[0]) * r)
+}
+
+/** The first place at or after `fromM` where the line passes `p` (within the slack of its closest pass). */
+function placeOn(geo: LineGeo, p: [number, number], fromM = 0): { at: number; point: [number, number] } {
+  const hits: Array<{ d: number; at: number; point: [number, number] }> = []
+  let best = Infinity
+  const r = Math.PI / 180
+  const kx = Math.cos(p[0] * r)
+  for (let i = 1; i < geo.pts.length; i++) {
+    if (geo.along[i] < fromM) continue
+    const [ay, ax] = geo.pts[i - 1]
+    const [by, bx] = geo.pts[i]
+    const dx = (bx - ax) * kx, dy = by - ay
+    const len2 = dx * dx + dy * dy
+    let t = len2 > 0 ? (((p[1] - ax) * kx) * dx + (p[0] - ay) * dy) / len2 : 0
+    const seg = geo.along[i] - geo.along[i - 1]
+    const tMin = seg > 0 ? Math.max(0, (fromM - geo.along[i - 1]) / seg) : 0
+    t = Math.max(tMin, Math.min(1, t))
+    const point: [number, number] = [ay + t * (by - ay), ax + t * (bx - ax)]
+    const d = metresBetween(point, p)
+    hits.push({ d, at: geo.along[i - 1] + t * seg, point })
+    best = Math.min(best, d)
+  }
+  const first = hits.find(h => h.d <= best + VIA_PASS_SLACK_M)
+  return first ? { at: first.at, point: first.point } : { at: fromM, point: geo.pts[geo.pts.length - 1] }
+}
+
+/** The line between two places along it, as map points. */
+function lineBetween(geo: LineGeo, fromM: number, toM: number): L.LatLngTuple[] {
+  const out: L.LatLngTuple[] = []
+  for (let i = 0; i < geo.pts.length; i++) if (geo.along[i] >= fromM && geo.along[i] <= toM) out.push(geo.pts[i])
+  return out
+}
+
+/**
+ * What a drag changes: the neighbouring via points (or the start and finish) of the grabbed
+ * place, and the stretch of line between them. `viaIndex` when a handle was grabbed.
+ */
+function dragSpan(route: PlannedRoute, grab: L.LatLng, viaIndex?: number) {
+  const geo = lineGeo(route)
+  const total = geo.along[geo.along.length - 1] ?? 0
+  const vias: Array<{ at: number; point: [number, number] }> = []
+  let from = 0
+  for (const w of route.waypoints ?? []) {
+    const v = placeOn(geo, w, from)
+    vias.push(v)
+    from = v.at
+  }
+  const start = { at: 0, point: geo.pts[0] }
+  const end = { at: total, point: geo.pts[geo.pts.length - 1] }
+  let prev = start
+  let next = end
+  if (viaIndex != null) {
+    prev = vias[viaIndex - 1] ?? start
+    next = vias[viaIndex + 1] ?? end
+  } else {
+    const at = placeOn(geo, [grab.lat, grab.lng]).at
+    for (const v of vias) {
+      if (v.at <= at) prev = v
+      else { next = v; break }
+    }
+  }
+  return { prev: prev.point, next: next.point, stretch: lineBetween(geo, prev.at, next.at) }
+}
+
+/** The ring a pointer is over, when highlights are shown. */
+function ringAt(m: L.Map, at: L.LatLng): RouteHighlight | null {
+  const p = m.latLngToContainerPoint(at)
+  let snap: RouteHighlight | null = null
+  let best = SNAP_PX
+  for (const h of showHighlights.value ? props.nearby ?? [] : []) {
+    const d = m.latLngToContainerPoint([h.lat, h.lng]).distanceTo(p)
+    if (d < best) { best = d; snap = h }
+  }
+  return snap
+}
+
+/** Over the line while editing: a hollow handle under the pointer says "grab here". */
+function showGrab(e: L.LeafletMouseEvent) {
+  if (!map || props.busy || dragging) return
+  const selected = props.routes.find(r => r.id === props.selectedId)
+  if (!selected) return
+  const p = placeOn(lineGeo(selected), [e.latlng.lat, e.latlng.lng]).point
+  if (grabMarker) grabMarker.setLatLng(p)
+  else grabMarker = L.marker(p, { icon: grabIcon, interactive: false, keyboard: false, zIndexOffset: 700 }).addTo(map)
+}
+function hideGrab() {
+  grabMarker?.remove()
+  grabMarker = null
+}
+
+let dragging = false
+
+/** `viaIndex`: a via point's handle was grabbed, not the line. */
+function startDrag(e: L.LeafletMouseEvent, viaIndex?: number) {
   if (!map || props.busy) return
+  const selected = props.routes.find(r => r.id === props.selectedId)
+  if (!selected) return
   // stop() on a Leaflet event only stops it reaching the map; the DOM mousedown's default
   // (starting a text selection across the page while dragging) needs the original event.
   L.DomEvent.stop(e)
   L.DomEvent.preventDefault(e.originalEvent)
   const m = map
   m.dragging.disable()
+  hideGrab()
+  dragging = true
   const from = e.latlng
-  const ghost = L.marker(from, { icon: dragIcon, interactive: false, keyboard: false }).addTo(m)
-  const guide = L.polyline([from, from], { className: 'rp-drag-guide', interactive: false }).addTo(m)
+  const span = dragSpan(selected, from, viaIndex)
+  dragLayer.clearLayers()
+  // The stretch that is about to change, greyed over the route.
+  if (span.stretch.length > 1) L.polyline(span.stretch, { className: 'rp-drag-old', interactive: false }).addTo(dragLayer)
+  const elastic = L.polyline([span.prev, from, span.next], { className: 'rp-drag-guide', interactive: false }).addTo(dragLayer)
+  const ghost = L.marker(from, { icon: dragIcon, interactive: false, keyboard: false, zIndexOffset: 1000 }).addTo(dragLayer)
   let done = false
   const move = (ev: L.LeafletMouseEvent) => {
-    ghost.setLatLng(ev.latlng)
-    guide.setLatLngs([from, ev.latlng])
+    // Over a ring the point jumps onto it: that is where it will land.
+    const ring = ringAt(m, ev.latlng)
+    const at = ring ? L.latLng(ring.lat, ring.lng) : ev.latlng
+    ghost.setLatLng(at)
+    ghost.getElement()?.classList.toggle('is-snapped', !!ring)
+    elastic.setLatLngs([span.prev, at, span.next])
   }
   const finish = (to: L.LatLng | null) => {
     if (done) return
     done = true
+    dragging = false
     m.off('mousemove', move)
     m.off('mouseup', up)
     document.removeEventListener('mouseup', outside)
     m.dragging.enable()
-    ghost.remove()
-    guide.remove()
-    if (!to) return
-    // Snap to a ring: the athlete steers by the highlights.
-    const p = m.latLngToContainerPoint(to)
-    let snap: RouteHighlight | null = null
-    let best = SNAP_PX
-    for (const h of showHighlights.value ? props.nearby ?? [] : []) {
-      const d = m.latLngToContainerPoint([h.lat, h.lng]).distanceTo(p)
-      if (d < best) { best = d; snap = h }
+    const ring = to ? ringAt(m, to) : null
+    const target = ring ? L.latLng(ring.lat, ring.lng) : to
+    if (!target || m.latLngToContainerPoint(from).distanceTo(m.latLngToContainerPoint(target)) < MIN_DRAG_PX) {
+      dragLayer.clearLayers()
+      return
     }
-    const target = snap ? L.latLng(snap.lat, snap.lng) : to
-    if (m.latLngToContainerPoint(from).distanceTo(m.latLngToContainerPoint(target)) < MIN_DRAG_PX) return
-    emit('reshape', { from: { lat: from.lat, lng: from.lng }, to: { lat: target.lat, lng: target.lng } })
+    // The elastic stays, at the drop, until the new line has been drawn (drawRoutes clears it).
+    ghost.setLatLng(target)
+    elastic.setLatLngs([span.prev, target, span.next])
+    emit('reshape', viaIndex != null
+      ? { moveIndex: viaIndex, to: { lat: target.lat, lng: target.lng } }
+      : { from: { lat: from.lat, lng: from.lng }, to: { lat: target.lat, lng: target.lng } })
   }
   const up = (ev: L.LeafletMouseEvent) => finish(ev.latlng)
   // Let go outside the map: the drag is cancelled.
@@ -409,6 +663,10 @@ onMounted(() => {
   L.control.zoom({ position: 'bottomright' }).addTo(map)
   routeLayer.addTo(map)
   highlightLayer.addTo(map)
+  kmLayer.addTo(map)
+  dragLayer.addTo(map)
+  map.on('zoomend', drawKmMarks)
+  map.on('moveend', reportView)
 
   map.on('click', e => { if (props.picking) emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng }) })
   // Right-click sets the start at any time, without entering picking mode first.
@@ -427,6 +685,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (viewTimer) clearTimeout(viewTimer)
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
   map?.remove()
@@ -438,4 +697,8 @@ watch([heatmap, () => props.type], applyHeatmap)
 watch(() => props.start, applyStart, { deep: true })
 watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.nearby], drawRoutes)
 watch(() => props.hover, applyHover)
+// Entering edit mode: the view as it is counts too, not only the next pan.
+watch(() => props.editing, editing => { if (editing) reportView() })
+// An edit that failed leaves the line as it was: the preview goes when the routing is over.
+watch(() => props.busy, busy => { if (!busy) dragLayer.clearLayers() })
 </script>

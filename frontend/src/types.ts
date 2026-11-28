@@ -322,6 +322,12 @@ export interface RouteEffort {
   rides: number
 }
 
+/** How a route fits the coach's next session (riding time against its length). */
+export interface RouteTrainingFit {
+  level: 'good' | 'close' | 'poor' | null
+  text: string
+}
+
 export interface PlannedRoute {
   id: number
   name: string
@@ -344,6 +350,8 @@ export interface PlannedRoute {
   durationSource: 'athlete' | 'typical' | null
   /** How hard it is for the athlete now, against their own recent rides. */
   effort?: RouteEffort
+  /** How it fits the next planned session; absent without a plan or while paused. */
+  trainingFit?: RouteTrainingFit
   start: RoutePlace
   /** [lat, lng, altitude] per point. */
   geometry: Array<[number, number, number]>
@@ -356,9 +364,12 @@ export interface PlannedRoute {
   savedAt: string | null
   garminCourseId: string | null
   garminSyncedAt: string | null
+  /** The via points the line is routed through, in riding order: the handles when editing. */
+  waypoints?: Array<[number, number]>
 }
 
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean }
+/** `effort`: the level asked for, or null (Any) when the distance alone decides. */
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null }
 
 export interface RoutePrefs {
   home: RoutePlace | null
@@ -380,12 +391,24 @@ export interface RouteLimits {
   maxWishes: number
 }
 
+/** Effort as a choice in the planner's form: the distance per level, per bike type, at the athlete's pace. */
+export interface EffortChoice {
+  level: RouteEffort['level']
+  targetKm: number
+  /** Up to this distance a route counts as this level; null for the last one. */
+  maxKm: number | null
+}
+export type EffortScale = Record<RouteType, { minPerKm: number; levels: EffortChoice[] }>
+
 export interface RoutesResponse {
   suggestions: PlannedRoute[]
   saved: PlannedRoute[]
   prefs: RoutePrefs
   progress: RouteProgress | null
   limits: RouteLimits
+  effortScale?: EffortScale
+  /** Per saved route: whether a hand edit can be undone / redone (this backend session). */
+  editHistory?: Record<number, { canUndo: boolean; canRedo: boolean }>
 }
 
 /** What the athlete can ask of one finished route. */

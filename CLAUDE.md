@@ -126,7 +126,8 @@ planned_route -- route planner: one generated or saved route per row (see "Route
   geometry TEXT (JSON [[lat, lng, alt], ...], thinned to 4 m),
   highlights TEXT (JSON RouteHighlight[]), surfaces TEXT (JSON shares | null),
   highlightCount INTEGER, highlightsPer10Km REAL,
-  generatedAt, savedAt, garminCourseId, garminSyncedAt TEXT
+  generatedAt, savedAt, garminCourseId, garminSyncedAt TEXT,
+  waypoints TEXT (JSON [[lat, lng], ...]: the via points the line hangs on, the handles when editing)
 
 activity_track -- route planner, adventure mode: where a recorded ride went (see "Route planner")
   activityId TEXT PK, geometry TEXT (JSON [[lat, lng], ...] thinned to 40 m; '[]' = no GPS), fetchedAt
@@ -431,8 +432,10 @@ POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highligh
                                                wish; unchanged: the wish was one it cannot act on, route left as is).
                                                A suggestion is replaced in place, a saved route stays and the new
                                                version joins the suggestions
-POST   /api/routes/:id/reshape              ← saved routes: { from: {lat,lng}, to: {lat,lng} } → { route, canUndo, wasInGarmin }
-POST   /api/routes/:id/undo-edit            ← puts back the line from before the last reshape (one step, this session;
+POST   /api/routes/:id/reshape              ← saved routes: { from: {lat,lng}, to } (line grabbed) or { moveIndex, to }
+                                               (via point moved) → { route, canUndo, canRedo, wasInGarmin }.
+                                               409 while a generation or another change is running
+POST   /api/routes/:id/undo-edit|redo-edit  ← → { route, canUndo, canRedo }: steps through this session's reshapes (up to 50;
                                                dropped once the route is sent to Garmin or deleted)
 GET    /api/routes/:id/nearby               ← { highlights[] } within 2.5 km of the route that it does not pass
 DELETE /api/routes/:id                      ← remove a suggestion or a saved route (a Garmin course stays in Garmin)
@@ -1058,7 +1061,11 @@ A separate view (`/routes`, `RoutePlannerView.vue`) that shares nothing with the
 Garmin session and the AI key. The athlete picks a start, a bike type (road, gravel, MTB) and a distance,
 and gets loops to discover: built around **Komoot Highlights** and drawn by cross-referencing **Garmin's
 Trendline popularity routing** with **Komoot's routing**. A route is not a workout: nothing here reaches the
-coach's prompt, and nothing the coach decides changes a route. It has its own router file, its own
+coach's prompt, and nothing the coach decides changes a route. The one link is read-only: each route shows a **training fit** (`trainingFit()` /
+`nextSession()` in `route.service.ts`, the first row of the card's facts), its riding time against the coach's
+next session (today's when still to ride, else the first this week; free mode's open suggestion; none while
+paused). Good within 85-130% of the session's length (a Long Ride to 135%, its main block is open-ended), partly
+down to 70% or up to 170%, poor beyond. It replaced a "Riding time" row that only said how the time was estimated. It has its own router file, its own
 lazy-loaded frontend chunk (Leaflet is only fetched when the view opens) and its own stylesheet, so it
 stays out of the dashboard's way.
 
@@ -1259,23 +1266,60 @@ and reach / roundness / wiggle against the athlete's own tracks. On 28 Nov 2026 
 goes into edit mode, the line can be grabbed anywhere and dropped on another road (`RouteMap.vue` `startDrag()`,
 a dashed guide while dragging), and a drop within 22 px of a ring snaps to that highlight. The rings are the
 Komoot highlights within 2.5 km that the route does not pass (`GET /api/routes/:id/nearby`, densest first, at
-most 150): the athlete steers by them. `POST /api/routes/:id/reshape { from, to }` reroutes 1.5 km either side
-of the grab point through the drop point (Komoot's profile for the type, Garmin as fallback) and keeps the rest
-of the line exactly; no stub is cut and no rule applied, the athlete's choice wins. Distance, climbing, surface
+most 150): the athlete steers by them. Panning or zooming while editing adds the highlights of the view too
+(`?lat&lng&radiusKm`, `highlightsInView()`, a circle to the view's corner, at most 15 km; a view inside one already
+loaded is not asked again, at most 600 rings), so a line dragged far from where it was still has landmarks. **It works like Garmin's course editor: the line hangs on via points.**
+Every route stores `waypoints` (its chosen stops and turn-offs, merged under 300 m, gaps over 3 km filled with
+points on the line: `viaPointsOn()`), shown as white handles while editing. **Stored points are never merged,
+filtered or re-sorted afterwards** (`routeWaypoints()` only fills gaps over 3 km, cached per route): a merge once
+swallowed a point just dropped. They are placed on the line in their stored order by a forward search
+(`placeVias()`, `nearestFrom()`), the same way for the handles and in the reshape, so on a road ridden out and back
+a handle on the way home is not taken for one on the way out. `GET /api/routes` returns `editHistory` per saved
+route, so a reload shows Undo / Redo right. `POST /api/routes/:id/reshape` takes `{ from, to }` (the line grabbed between two via points: a new one
+at `to`) or `{ moveIndex, to }` (a handle moved), and routes only from the previous via point through `to` to the
+next one (Komoot's profile for the type, Garmin as fallback); the rest of the line stays exactly. A first version
+rerouted a fixed 1.5 km either side of the grab, which ended mid-road and rode back along it; with 6 km between
+via points one drag rerouted 9 km and lost six highlights, hence `VIA_MAX_GAP_M` 3 km. U-turns where the new
+stretch meets the old line (tip within 150 m of a join, `JOIN_TURN_M`) are cut; one at `to` itself stays, and so does one the line already
+had (an earlier drop on a dead end looks the same at its join). Climbing is the whole old line against the whole
+new one, both as stored. Send to Garmin and delete answer 409 while that route's reshape runs. Both routers respect one-way streets. While dragging, the map shows what will change (`RouteMap.vue` `dragSpan()`, placing
+the vias by the same forward search): the stretch between the two neighbouring vias greyed, a dashed elastic from
+one through the pointer to the other, the point turning amber over a ring. It stays after release until the new
+line is drawn. A hollow handle follows the pointer along the line ("grab here"), and km labels are hidden while
+editing: they looked like handles and covered them. Distance, climbing, surface
 (kept part at the old mix plus the new stretch) and the highlights passed are measured again; name and
 description stay; a Garmin course link is dropped (that course is now the old version, and the toast says so).
-One step of undo per route (`POST /api/routes/:id/undo-edit`, in memory, lost on restart, dropped when the
-route is sent to Garmin: undoing then would put back the old course link and orphan the new course). The view stays put
+Undo and redo per route (`POST /api/routes/:id/undo-edit` / `redo-edit`, two buttons top left on the map, and
+Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z outside text fields; up to 50 steps; a new edit clears redo). In memory, lost on
+restart, dropped when the route is sent to Garmin: undoing then would put back the old course link and orphan
+the new course. The view stays put
 while editing.
 
-**Map controls**: Map / Cycling, then Highlights (dots and rings, can be in the way), Km (marks every 5 km,
-10 beyond 60 km, on by default) and Popularity. The start is a dark pin with a white flag: as a blue dot it read
-as one more route point.
+**Failures are said, not swallowed.** A generation collects notices (`addNotice()`, shown under the form with a
+warning icon): Garmin not reached or stopping mid-run (Komoot drew alone), Komoot routing giving up (Garmin drew
+alone), all of Garmin's round trips failing, adventure mode with nothing to go by. On the map a warning appears
+under the layer toggles when Garmin's popularity tiles fail (3 errors and no tile loaded) or Komoot's highlights
+cannot be loaded while editing (`nearbyFailed`). Before this, each of these just left the map or the list
+quietly emptier.
+
+**Map controls**: Map / Cycling, then Highlights (dots and rings, can be in the way), Km (on by default: every
+kilometre when zoomed in, thinned to 2 / 5 / 10 / 20 so labels stay 44 px apart, redrawn on zoom) and Popularity. The start is a dark pin with a white flag: as a blue dot it read
+as one more route point. Highlights are amber badges with a white rim (a star on the ones the route was built
+around, a plain dot on the ones it passes; the editing rings amber too): as small blue dots they had the route's
+own colour and the athlete could not pick them out. Amber is a map overlay colour here, like the route's blue,
+and the card's list marks the built-around highlights in the same amber.
 
 **Effort** (`routeEffort()`, on read with the riding time): the route's riding time against the athlete's
 rides of the last 90 days: easy ≤ 0.75 × their median ride, moderate ≤ 1.15 ×, hard up to their longest,
 very hard beyond. The time already carries surface and climbing, and what someone has ridden lately is
-what they can ride. Shown as a coloured word on the card (zone ramp, no fill) with the comparison spelled out.
+what they can ride. Shown as a pill at the top of the card (zone ramp, rim and faint wash; the athlete asked for a clear pill, and "AI route" went, since they all are) with the comparison spelled out.
+**Effort as a choice** (the Effort row under Distance): a level is a riding time, so at the athlete's pace for
+the bike type it is a distance. `effortScale()` (in `GET /api/routes`) gives per type the minutes per km (2 m of
+climbing per km assumed) and per level a target distance (easy 60% of a typical ride, moderate 95%, hard halfway
+to the longest, very hard 15% beyond it, in 5 km steps) and the band's upper bound. Picking a level sets the
+distance and is remembered with the form (`effort` in `route_prefs.form`); another bike type moves the distance
+to that level's for the type; a distance set by hand outside the level's band puts it back to **Any** (no
+preference, the default), so the two can never disagree. The hint under it names the level the distance falls in either way.
 
 **Every test generation spends the athlete's AI quota** (two calls each). A dozen in one afternoon used up
 the free-tier quota of both the chosen model and Accurate, which the training plan shares.
@@ -1330,6 +1374,11 @@ one, and falls back to Garmin's GPX import when that is refused.
   with a Garmin course is not sent twice (only the athlete can delete a course).
 - Requests to Komoot carry coordinates and nothing else; the AI prompt carries highlight names and
   distances, never the start's coordinates or label.
+
+**Route cards** have their main action filled and full width on its own row (Save on a suggestion, Edit / Done on
+a saved route), above Rework, Send to Garmin, GPX and delete: the athlete asked for it, a deliberate exception to
+"one filled button per screen". Delete is on saved routes only: a suggestion is replaced by the next batch anyway, and a
+removed one would no longer count as already used.
 
 **Frontend.** `AppHeader` has a labelled pill to the planner ("Route planner", accent edge; on the planner
 "Dashboard" with a back arrow), a circle again below 480px. As one more icon beside the two dialog buttons

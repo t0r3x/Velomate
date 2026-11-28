@@ -7,7 +7,7 @@ import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
-  reshapeRoute, undoRouteEdit, canUndoEdit, forgetRouteEdit, nearbyHighlights, withEstimatesAll,
+  reshapeRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
@@ -40,12 +40,17 @@ const parseCoord = (lat: unknown, lng: unknown) => sanitizeStart({ lat: Number(l
 
 /** Everything the planner view needs to draw itself: both lists, the preferences, and whether a generation is running. */
 routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
+  const saved = withEstimatesAll(getPlannedRoutes('saved'));
   res.json({
     suggestions: withEstimatesAll(getPlannedRoutes('suggested')),
-    saved: withEstimatesAll(getPlannedRoutes('saved')),
+    saved,
+    // What can be undone and redone per saved route, so a reloaded planner shows it right.
+    editHistory: Object.fromEntries(saved.map(r => [r.id, editState(r.id)])),
     prefs: getRoutePrefs(),
     progress: getRouteProgress(),
-    limits: { minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM, maxCount: MAX_ROUTE_COUNT, maxWishes: MAX_WISHES_CHARS }
+    limits: { minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM, maxCount: MAX_ROUTE_COUNT, maxWishes: MAX_WISHES_CHARS },
+    // Effort as a choice in the form: the distance per level for each bike type, at the athlete's pace.
+    effortScale: effortScale({ minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM })
   });
 });
 
@@ -91,43 +96,57 @@ routePlannerRouter.post('/api/routes/form', (req: Request, res: Response) => {
 
 /**
  * A hand edit of a saved route: the line grabbed at `from` and dropped at `to`. Answers with the
- * route as it is now and whether the edit can be undone.
+ * route as it is now and what can be undone and redone.
  */
 routePlannerRouter.post('/api/routes/:id/reshape', async (req: Request, res: Response) => {
   const route = routeFromParam(req, res);
   if (!route) return;
   if (route.status !== 'saved') return res.status(400).json({ error: 'Save the route first, then edit it.' });
-  const from = parseCoord(req.body?.from?.lat, req.body?.from?.lng);
+  // Either the line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`.
+  const from = req.body?.from ? parseCoord(req.body.from.lat, req.body.from.lng) : null;
+  const moveIndex = Number.isInteger(req.body?.moveIndex) ? req.body.moveIndex : undefined;
   const to = parseCoord(req.body?.to?.lat, req.body?.to?.lng);
-  if (!from || !to) return res.status(400).json({ error: 'Invalid coordinates.' });
+  if (!to || (!from && moveIndex === undefined)) return res.status(400).json({ error: 'Invalid coordinates.' });
   try {
-    const edited = await reshapeRoute(route.id, from, to);
-    res.json({ route: edited, canUndo: canUndoEdit(route.id), wasInGarmin: !!route.garminCourseId });
+    const edited = await reshapeRoute(route.id, { from: from ?? undefined, moveIndex, to });
+    res.json({ route: edited, ...editState(route.id), wasInGarmin: !!route.garminCourseId });
   } catch (err: any) {
     fail(res, err, 'The route could not be changed.');
   }
 });
 
-/** Highlights near a route that it does not pass, shown while editing it. */
+/**
+ * Highlights a route does not pass, shown while editing it: along the route, or with `lat`,
+ * `lng` and `radiusKm` in the part of the map being looked at.
+ */
 routePlannerRouter.get('/api/routes/:id/nearby', async (req: Request, res: Response) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) return res.status(404).json({ error: 'Route not found.' });
+  const center = req.query.lat != null ? parseCoord(req.query.lat, req.query.lng) : null;
+  const radiusKm = Number(req.query.radiusKm);
   try {
+    if (center && Number.isFinite(radiusKm) && radiusKm > 0) {
+      return res.json({ highlights: await highlightsInView(id, center, radiusKm * 1000) });
+    }
     res.json({ highlights: await nearbyHighlights(id) });
   } catch (err: any) {
     fail(res, err, 'Highlights nearby could not be loaded.');
   }
 });
 
-routePlannerRouter.post('/api/routes/:id/undo-edit', (req: Request, res: Response) => {
-  const route = routeFromParam(req, res);
-  if (!route) return;
-  try {
-    res.json({ route: undoRouteEdit(route.id), canUndo: false });
-  } catch (err: any) {
-    fail(res, err, 'The edit could not be undone.');
-  }
-});
+/** Undo or redo a hand edit (this session's history, per route). */
+for (const direction of ['undo', 'redo'] as const) {
+  routePlannerRouter.post(`/api/routes/:id/${direction}-edit`, (req: Request, res: Response) => {
+    const route = routeFromParam(req, res);
+    if (!route) return;
+    try {
+      const stepped = stepRouteEdit(route.id, direction);
+      res.json({ route: stepped, ...editState(route.id) });
+    } catch (err: any) {
+      fail(res, err, direction === 'undo' ? 'The change could not be undone.' : 'The change could not be redone.');
+    }
+  });
+}
 
 routePlannerRouter.post('/api/routes/home', (req: Request, res: Response) => {
   const home = req.body?.home == null ? null : sanitizeStart(req.body.home);
@@ -162,6 +181,7 @@ routePlannerRouter.post('/api/routes/:id/save', (req: Request, res: Response) =>
 routePlannerRouter.delete('/api/routes/:id', (req: Request, res: Response) => {
   const route = routeFromParam(req, res);
   if (!route) return;
+  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
   deletePlannedRoute(route.id);
   forgetRouteEdit(route.id);
   res.json({ success: true });
@@ -185,6 +205,9 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
   if (route.garminCourseId) {
     return res.json({ route: withEstimates(route), alreadySent: true });
   }
+  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
+  // Held for the whole upload: an edit or undo meanwhile would leave the course and the stored line different.
+  beginSend(route.id);
   try {
     if (!(await garminRoutingAvailable())) return res.status(401).json({ error: 'Not connected to Garmin. Reconnect and try again.' });
     const courseId = await createGarminCourse(route, buildGpx(route));
@@ -198,6 +221,8 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
   } catch (err: any) {
     logger.error(`[Routes] Send to Garmin failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
     res.status(502).json({ error: 'Garmin did not accept the route. You can still download it as GPX and import it in Garmin Connect.' });
+  } finally {
+    endSend(route.id);
   }
 });
 

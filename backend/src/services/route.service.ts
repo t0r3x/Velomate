@@ -2,8 +2,10 @@ import {
   getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute,
   updateRouteLine, RouteLineUpdate,
   getSetting, setSetting, getTrackedActivityIds,
-  NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType
+  NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
+  getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure
 } from './database.service';
+import { localDate } from '../utils';
 import { fetchHighlights, routeThrough, Highlight, LatLng, RoutedTour } from './komoot.service';
 import {
   garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS
@@ -374,6 +376,11 @@ interface LineIndex {
   along: number[];
   /** The point this many metres into the line. */
   pointAt: (metres: number) => LatLng;
+  /**
+   * Where the line passes `p` first at or after `fromM`: the earliest place within `slackM` of
+   * the closest. On a road ridden out and back, `nearest()` always answers the way out.
+   */
+  nearestFrom: (p: LatLng, fromM: number, slackM: number) => { metres: number; at: number };
 }
 
 const indexLine = (coords: LatLng[]): LineIndex => {
@@ -404,6 +411,24 @@ const indexLine = (coords: LatLng[]): LineIndex => {
         lat: coords[lo].lat + t * (coords[hi].lat - coords[lo].lat),
         lng: coords[lo].lng + t * (coords[hi].lng - coords[lo].lng)
       };
+    },
+    nearestFrom: (p: LatLng, fromM: number, slackM: number) => {
+      const [px, py] = project(p);
+      const hits: Array<{ d: number; at: number }> = [];
+      let best = Infinity;
+      for (let i = 1; i < line.length; i++) {
+        if (along[i] < fromM) continue;
+        const [ax, ay] = line[i - 1];
+        const dx = line[i][0] - ax, dy = line[i][1] - ay;
+        const len = Math.sqrt(dx * dx + dy * dy);
+        const tMin = len > 0 ? Math.max(0, (fromM - along[i - 1]) / len) : 0;
+        const t = len > 0 ? Math.max(tMin, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (len * len))) : 0;
+        const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+        hits.push({ d, at: along[i - 1] + t * len });
+        best = Math.min(best, d);
+      }
+      const first = hits.find(h => h.d <= best + slackM);
+      return first ? { metres: first.d, at: first.at } : { metres: Infinity, at: Math.min(fromM, along[along.length - 1]) };
     },
     nearest: (p: LatLng) => {
       const [px, py] = project(p);
@@ -1436,23 +1461,264 @@ const routeEffort = (minutes: number | null, activities: StoredRides = getStored
   return { level, typicalMin: typical, longestMin: longest, rides: recent.length };
 };
 
+// ── Effort as a choice in the form ───────────────────────────────────────────
+
+/** Climbing assumed per kilometre when a distance is turned into a riding time before any route exists. */
+const PLANNING_CLIMB_M_PER_KM = 2;
+
+export interface EffortChoice {
+  level: RouteEffort['level'];
+  /** The distance the form is set to when this level is picked. */
+  targetKm: number;
+  /** Up to this distance a route counts as this level; null for the last one. */
+  maxKm: number | null;
+}
+
+/** Per bike type: how many minutes a kilometre takes for this athlete, and the distance per effort level. */
+export type EffortScale = Record<RouteType, { minPerKm: number; levels: EffortChoice[] }>;
+
+/**
+ * The form's effort choice, turned into distances. A route's effort is its riding time against
+ * the athlete's own rides (`routeEffort()`), so picking a level means picking a riding time, and
+ * at the athlete's pace for the bike type that is a distance. The same bands as `routeEffort()`,
+ * each with a target inside it: easy at 60% of a typical ride, moderate at 95%, hard halfway to
+ * the longest, very hard 15% beyond it. Without enough rides, the clock-only bands.
+ */
+export const effortScale = (limits: { minKm: number; maxKm: number }): EffortScale => {
+  const activities = getStoredActivities();
+  const yardstick = routeEffort(0, activities);
+  const t = yardstick.typicalMin;
+  const l = yardstick.longestMin;
+  const bands: Array<{ level: RouteEffort['level']; target: number; max: number | null }> = t != null && l != null
+    ? [
+        { level: 'easy', target: Math.max(30, t * 0.6), max: t * 0.75 },
+        { level: 'moderate', target: t * 0.95, max: t * 1.15 },
+        { level: 'hard', target: (Math.min(t * 1.15, l) + l) / 2, max: Math.max(l, t * 1.15) },
+        { level: 'very-hard', target: Math.max(l, t * 1.15) * 1.15, max: null }
+      ]
+    : [
+        { level: 'easy', target: 55, max: 75 },
+        { level: 'moderate', target: 110, max: 150 },
+        { level: 'hard', target: 190, max: 240 },
+        { level: 'very-hard', target: 270, max: null }
+      ];
+  const out = {} as EffortScale;
+  for (const type of Object.keys(ROUTE_TYPES) as RouteType[]) {
+    const speed = pavedSpeedKmh(type, activities);
+    const minPerKm = ridingMinutes(type, 10, null, 10 * PLANNING_CLIMB_M_PER_KM, speed.kmh) / 10;
+    const levels: EffortChoice[] = [];
+    let low = 0;
+    for (const b of bands) {
+      const maxKm = b.max == null ? null : Math.round((b.max / minPerKm) * 10) / 10;
+      const high = Math.min(maxKm ?? Infinity, limits.maxKm);
+      // A band with no room (the longest ride hardly longer than a typical one leaves Hard
+      // empty, a band below the shortest distance allowed) is no choice at all.
+      if (high <= Math.max(low, limits.minKm - 1)) { if (maxKm != null) low = Math.max(low, maxKm); continue; }
+      // The slider moves in steps of 5 km; a target that rounds out of its band, or below the
+      // shortest distance, is put inside it, or picking the level would read as another one.
+      let targetKm = Math.max(limits.minKm, Math.round(b.target / minPerKm / 5) * 5);
+      if (targetKm <= low || targetKm > high) targetKm = Math.max(limits.minKm, Math.min(Math.floor(high), Math.floor(low) + 1));
+      levels.push({ level: b.level, targetKm, maxKm });
+      if (maxKm != null) low = maxKm;
+    }
+    out[type] = { minPerKm: Math.round(minPerKm * 100) / 100, levels };
+  }
+  return out;
+};
+
+// ── Training fit: the route against the coach's next session ─────────────────
+
+/** The session a route is held against: what, how long, and how to name when it is. */
+interface NextSession { type: string; minutes: number | null; when: string; restToday: boolean }
+
+const SESSION_NAMES: Record<string, string> = {
+  LongRide: 'Long Ride', VO2Max: 'VO2 Max', Threshold: 'Threshold', Tempo: 'Tempo', Sprint: 'Sprint'
+};
+
+const sessionMinutes = (structure: WorkoutStructure | null | undefined): number | null => {
+  if (!structure) return null;
+  if (structure.totalMinutes > 0) return structure.totalMinutes;
+  const sec = (structure.steps ?? []).reduce((sum, s) => sum + (Number(s.durationSec) || 0), 0);
+  return sec > 0 ? Math.round(sec / 60) : null;
+};
+
+/** How far ahead the plan is read: the first week is the one with workouts in it. */
+const FIT_LOOKAHEAD_DAYS = 7;
+
+/**
+ * The coach's next session that a ride could be: today's when it is still to ride, else the
+ * first one this week; in free mode the open suggestion. Null without a plan or while paused.
+ * Read here, never written: a route does not change the plan, and the plan only informs this.
+ */
+const nextSession = (): NextSession | null => {
+  if (getSetting('training_paused') === '1') return null;
+  if (getSetting('free_training_mode') === '1') {
+    const s = getCurrentFreeSuggestion();
+    if (!s || (s.status !== 'open' && s.status !== 'synced') || !SESSION_NAMES[s.workoutType]) return null;
+    return { type: s.workoutType, minutes: sessionMinutes(s.structure), when: 'your suggested', restToday: false };
+  }
+  const plan: any[] = getStoredRecommendation()?.weeklyPlan ?? [];
+  const today = localDate();
+  // Calendar days on the date itself: 24 hours from now is another day on a clock change.
+  const addDays = (date: string, n: number) => {
+    const d = new Date(`${date}T12:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  };
+  const last = addDays(today, FIT_LOOKAHEAD_DAYS);
+  const todayEntry = plan.find(e => e?.date === today);
+  const next = plan.find(e => e?.date >= today && e?.date < last && e?.status === 'planned' && SESSION_NAMES[e?.type]);
+  if (!next) return null;
+  const tomorrow = addDays(today, 1);
+  const when = next.date === today ? "today's"
+    : next.date === tomorrow ? "tomorrow's"
+    : `${new Date(`${next.date}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'long' })}'s`;
+  return { type: next.type, minutes: sessionMinutes(next.structure), when, restToday: todayEntry?.type === 'Rest' && todayEntry?.status === 'planned' };
+};
+
+const clock = (min: number): string => `${Math.floor(min / 60)}h${String(Math.round(min % 60)).padStart(2, '0')}`;
+
+/**
+ * The route's riding time against the session's length. A Long Ride may run long (its main
+ * block is open-ended, ended with Lap); an interval session that runs long means riding the
+ * rest easy, which is still a fit of sorts. Too short is too short for both.
+ */
+const trainingFit = (minutes: number | null, session: NextSession | null): RouteTrainingFit | undefined => {
+  if (!session || minutes == null) return undefined;
+  const name = `${session.when} ${SESSION_NAMES[session.type]}`;
+  const prefix = session.restToday ? 'Today is a rest day. ' : '';
+  if (session.minutes == null) return { level: null, text: `${prefix}Next up: ${name}.` };
+  const r = minutes / session.minutes;
+  const long = session.type === 'LongRide';
+  const goodHigh = long ? 1.35 : 1.3;
+  const planned = `${clock(session.minutes)} planned, this route ${clock(minutes)}`;
+  if (r >= 0.85 && r <= goodHigh) return { level: 'good', text: `${prefix}Fits ${name}: ${planned}.` };
+  if (r < 0.85) return { level: r >= 0.7 ? 'close' : 'poor', text: `${prefix}Shorter than ${name}: ${planned}.` };
+  return {
+    level: r <= 1.7 ? 'close' : 'poor',
+    text: long
+      ? `${prefix}Longer than ${name}: ${planned}.`
+      : `${prefix}Longer than ${name}: ${planned}. Ride the intervals, the rest easy.`
+  };
+};
+
 /**
  * A stored route with its riding time and effort as they stand today. Every route that leaves
  * the API goes through this: the time model and the athlete's rides change, the stored row
  * does not have to.
  */
-const estimate = (route: PlannedRoute, activities: StoredRides): PlannedRoute => {
+const estimate = (route: PlannedRoute, activities: StoredRides, session: NextSession | null): PlannedRoute => {
   const speed = pavedSpeedKmh(route.type, activities);
   const durationMin = ridingMinutes(route.type, route.distanceKm, route.surfaces as PlannedRoute['surfaces'], route.elevationUp, speed.kmh);
-  return { ...route, durationMin, durationSource: speed.source, effort: routeEffort(durationMin, activities) };
+  return {
+    ...route, durationMin, durationSource: speed.source, effort: routeEffort(durationMin, activities),
+    trainingFit: trainingFit(durationMin, session),
+    // Only a saved route can be edited, so only a saved one needs its handles.
+    waypoints: route.status === 'saved' ? routeWaypoints(route) : route.waypoints
+  };
 };
 
-export const withEstimates = (route: PlannedRoute): PlannedRoute => estimate(route, getStoredActivities());
+// ── Via points: what a route hangs on ────────────────────────────────────────
 
-/** A whole list at once: the stored rides are read once, not twice per route. */
+/** Two via points closer than this along the line are one (metres). */
+const VIA_MIN_GAP_M = 300;
+/**
+ * Where via points lie further apart than this, a point on the line is added between them
+ * (metres). At 6 km, moving one point in the browser rerouted 9.2 km and the route lost six of
+ * its highlights: a drag should change a few kilometres, not a fifth of the loop.
+ */
+const VIA_MAX_GAP_M = 3000;
+
+/** A point the line passes this much further than the closest pass still counts as the first pass (metres). */
+const VIA_PASS_SLACK_M = 25;
+
+const roundPoint = (p: LatLng): [number, number] => [Math.round(p.lat * 1e6) / 1e6, Math.round(p.lng * 1e6) / 1e6];
+
+/**
+ * Via points placed along the line in the order given, each searched for from where the one
+ * before it lies: a point on the way home along the road out is found on the way home, not on
+ * the way out. Long gaps (start, points, finish) get a point of the line itself.
+ */
+/** Each point's place along the line, in the order given, each searched for from the one before. */
+const locateVias = (line: LineIndex, points: LatLng[]): Array<{ p: LatLng; at: number }> => {
+  const placed: Array<{ p: LatLng; at: number }> = [];
+  let from = 0;
+  for (const p of points) {
+    const at = line.nearestFrom(p, from, VIA_PASS_SLACK_M).at;
+    placed.push({ p, at });
+    from = at;
+  }
+  return placed;
+};
+
+const placeVias = (line: LineIndex, points: LatLng[]): Array<{ p: LatLng; at: number }> => {
+  const total = line.along[line.along.length - 1];
+  const placed = locateVias(line, points);
+  const out: Array<{ p: LatLng; at: number }> = [];
+  let prev = 0;
+  for (const v of [...placed, { p: line.pointAt(total), at: total, end: true }]) {
+    const gap = v.at - prev;
+    const extra = Math.floor(gap / VIA_MAX_GAP_M);
+    for (let k = 1; k <= extra; k++) {
+      const at = prev + (gap * k) / (extra + 1);
+      out.push({ p: line.pointAt(at), at });
+    }
+    if (!('end' in v)) out.push(v);
+    prev = v.at;
+  }
+  return out;
+};
+
+/**
+ * Via points for a newly routed line, from the stops it was routed through: on the line where
+ * it passes them, in riding order, near ones merged, ends left out (they are the start and
+ * finish), long gaps filled.
+ */
+const viaPointsOn = (coords: LatLng[], through: LatLng[]): Array<[number, number]> => {
+  if (coords.length < 2) return [];
+  const line = indexLine(coords);
+  const total = line.along[line.along.length - 1];
+  const ats = through.map(p => line.nearest(p).at).filter(at => at > VIA_MIN_GAP_M && at < total - VIA_MIN_GAP_M).sort((a, b) => a - b);
+  const kept: number[] = [];
+  for (const at of ats) if (kept.length === 0 || at - kept[kept.length - 1] >= VIA_MIN_GAP_M) kept.push(at);
+  return placeVias(line, kept.map(at => line.pointAt(at))).map(v => roundPoint(line.pointAt(v.at)));
+};
+
+/** Via points computed per route, until its line or its points change. */
+const waypointCache = new Map<number, { key: string; value: Array<[number, number]> }>();
+
+/**
+ * A route's via points as they are used. Stored ones are the route's own and the athlete's
+ * drops: kept exactly, in their order, never merged or filtered (a merge once swallowed a
+ * point just dropped, and the next drag rerouted straight across it); only gaps over
+ * VIA_MAX_GAP_M are filled. A route stored without them gets them from its chosen highlights.
+ */
+const routeWaypoints = (route: PlannedRoute): Array<[number, number]> => {
+  const g = route.geometry;
+  const key = `${g.length}:${g[0]}:${g[g.length >> 1]}:${g[g.length - 1]}:${JSON.stringify(route.waypoints ?? null)}`;
+  const cached = waypointCache.get(route.id);
+  if (cached?.key === key) return cached.value;
+  const coords = g.map(([lat, lng]) => ({ lat, lng }));
+  const value = coords.length < 2 ? []
+    : route.waypoints?.length
+      ? (() => {
+        // Where the line passes each point: a handle always sits on the line, also for a point
+        // stored beside it (a drop before drops were put on the road).
+        const line = indexLine(coords);
+        return placeVias(line, route.waypoints.map(([lat, lng]) => ({ lat, lng }))).map(v => roundPoint(line.pointAt(v.at)));
+      })()
+      : viaPointsOn(coords, route.highlights.filter(h => h.chosen));
+  waypointCache.set(route.id, { key, value });
+  return value;
+};
+
+export const withEstimates = (route: PlannedRoute): PlannedRoute => estimate(route, getStoredActivities(), nextSession());
+
+/** A whole list at once: the stored rides and the plan are read once, not per route. */
 export const withEstimatesAll = (routes: PlannedRoute[]): PlannedRoute[] => {
   const activities = getStoredActivities();
-  return routes.map(r => estimate(r, activities));
+  const session = nextSession();
+  return routes.map(r => estimate(r, activities, session));
 };
 
 // ── Preferences ──────────────────────────────────────────────────────────────
@@ -1461,7 +1727,10 @@ export const withEstimatesAll = (routes: PlannedRoute[]): PlannedRoute[] => {
 export const DEFAULT_ROUTE_COUNT = 5;
 
 /** The form's choices, remembered as they are made, not only when routes are generated. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean }
+/** `effort`: the level asked for in the form, or null when the athlete leaves it to the distance. */
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort: RouteEffort['level'] | null }
+
+const EFFORT_LEVELS: ReadonlyArray<RouteEffort['level']> = ['easy', 'moderate', 'hard', 'very-hard'];
 
 export interface RoutePrefs {
   home: RouteStart | null;
@@ -1489,7 +1758,8 @@ export const sanitizeForm = (raw: any): RouteForm | null => {
     type: raw.type,
     distanceKm: Math.round(km),
     count: Number.isFinite(count) ? Math.max(1, Math.min(MAX_ROUTE_COUNT, count)) : DEFAULT_ROUTE_COUNT,
-    adventure: raw?.adventure === true
+    adventure: raw?.adventure === true,
+    effort: EFFORT_LEVELS.includes(raw?.effort) ? raw.effort : null
   };
 };
 
@@ -1547,8 +1817,13 @@ let progress: RouteProgress | null = null;
 let inFlight: Promise<PlannedRoute[]> | null = null;
 
 /** Something the athlete should know about the last generation that is not an error, or null. */
-let notice: string | null = null;
-export const getRouteNotice = (): string | null => notice;
+/**
+ * What the athlete should know about the last generation: a service that did not answer (and
+ * so drew the routes alone), adventure mode with nothing to go by. Shown under the form.
+ */
+let notices: string[] = [];
+export const getRouteNotice = (): string | null => (notices.length ? notices.join(' ') : null);
+const addNotice = (text: string) => { if (!notices.includes(text)) notices.push(text); };
 
 /** What a running generation is doing right now, or null when none is running. */
 export const getRouteProgress = (): RouteProgress | null => progress;
@@ -1571,6 +1846,8 @@ interface Draft {
   quality: number;
   /** Share of the loop the athlete has never ridden, or null when no ridden tracks are known. */
   newShare: number | null;
+  /** What the line was routed through (stops and turn-offs), for the route's via points. */
+  via?: LatLng[];
 }
 
 const makeDraft = (source: Draft['source'], tour: RoutedTour, pool: Highlight[], chosenIds: Set<number>, ownSport: string, known: RiddenIndex | null): Draft => {
@@ -1710,6 +1987,7 @@ const collectGarminLoops = async (req: RouteRequest, pool: Highlight[], ownSport
   if (failed.length > 0) {
     const reason = failed[0].reason;
     logger.warn(`[Routes] Garmin round trips: ${failed.length}/4 directions failed (${reason?.response?.status ?? reason?.message})`);
+    if (failed.length === results.length) addNotice('Garmin\'s own popular loops could not be loaded.');
   }
   const drafts: Draft[] = [];
   for (const r of results) {
@@ -1880,7 +2158,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
   // telling how much of a route is new; `avoid` is the same thing, and only set in adventure
   // mode, where it steers. New tracks are only fetched for adventure mode: the first time that
   // is a call per ride.
-  notice = null;
+  notices = [];
   if (req.adventure) {
     progress = { step: 'history' };
     await syncActivityTracks().catch((err: any) => logger.warn(`[Routes] Ride tracks could not be synced: ${err.message}`));
@@ -1896,7 +2174,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
   // every road the athlete has ridden for years would be called new.
   const measured = getTrackedActivityIds().size > 0 ? known : null;
   if (req.adventure && !known) {
-    notice = 'Adventure mode had nothing to go by: no ridden or saved routes are known around this start, so these are ordinary routes.';
+    addNotice('Adventure mode had nothing to go by: no ridden or saved routes are known around this start, so these are ordinary routes.');
     logger.info('[Routes] Adventure mode without any ridden line near the start');
   } else if (known) {
     logger.info(`[Routes] ${known.lines} ridden or saved line(s) near the start${avoid ? ', steering away from them' : ''}`);
@@ -1910,7 +2188,10 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
   // when it is Komoot that fails, Garmin does.
   const garminAtStart = await garminRoutingAvailable();
   let garmin = garminAtStart;
-  if (!garmin) logger.info('[Routes] No Garmin session: routing on Komoot alone');
+  if (!garmin) {
+    logger.info('[Routes] No Garmin session: routing on Komoot alone');
+    addNotice('Garmin could not be reached, so these routes are drawn by Komoot alone, without Garmin\'s popular roads and loops.');
+  }
   // Komoot is given up on for this generation after two service failures in a row, not one:
   // a single hiccup must not cost the cross-referencing, but an outage retried on every round
   // (three attempts of 25 s each) would stretch one generation to many minutes.
@@ -1933,6 +2214,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
       if ((status === undefined || status === 429 || status >= 500) && ++komootFailures >= 2 && garmin) {
         komootUp = false;
         logger.warn(`[Routes] Komoot routing failed twice in a row (${status ?? komoot.reason?.message}); Garmin draws the rest of this generation alone`);
+        addNotice('Komoot\'s routing stopped answering, so part of these routes is drawn by Garmin alone, without the comparison for highlights and surface.');
       }
     }
     if (garmin && popular.status === 'rejected') {
@@ -1942,6 +2224,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
       } else {
         garmin = false;
         logger.warn(`[Routes] Garmin popularity routing failed (${popular.reason?.response?.status ?? popular.reason?.message}), routing on Komoot alone`);
+        addNotice('Garmin\'s routing stopped answering, so part of these routes is drawn by Komoot alone.');
       }
     }
     // Both lines lose their stubs before they are compared (see cutStubs()).
@@ -1977,6 +2260,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
 
 /** A measured, named loop as the row that stores it. */
 const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: number; source: 'athlete' | 'typical' }): NewPlannedRoute => ({
+  waypoints: viaPointsOn(d.tour.coords, d.via ?? []),
   name: naming.name,
   description: naming.description,
   type: req.type,
@@ -2069,7 +2353,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
           const settled = await settleDistance(req.start, detoured, pool, req.distanceKm, ownSport, route, req.type, avoid);
           const fitted = await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
           const tour = await finish(fitted.tour);
-          built[i] = { draft: makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), tour, fitted };
+          built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours] }, tour, fitted };
         } catch (err: any) {
           logger.warn(`[Routes] Route ${i + 1} could not be routed: ${err.message}`);
         }
@@ -2519,8 +2803,11 @@ const runRework = async (
   const fitted = adjust === 'paved' || plan?.change === 'paved' ? settled
     : await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
   const tour = await finish(fitted.tour);
-  const draft = makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
-    new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured);
+  const draft = {
+    ...makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
+      new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured),
+    via: [...fitted.stops, ...fitted.detours]
+  };
   logger.info(`[Routes] Rework done: ${draft.km.toFixed(1)} km on ${tour.router}, ${draft.highlights.length} highlights (quality ${draft.quality.toFixed(1)}), unpaved ${Math.round(((tour.surfaces.gravel + tour.surfaces.trail) || 0) * 100)}% (was ${Math.round(((original.surfaces?.gravel ?? 0) + (original.surfaces?.trail ?? 0)) * 100)}%)`);
 
   progress = { step: 'naming' };
@@ -2536,16 +2823,27 @@ const runRework = async (
 
 // ── Editing a route by hand ──────────────────────────────────────────────────
 
-/** A hand edit reroutes the line this far to either side of the point that was dragged (metres). */
-const RESHAPE_WINDOW_M = 1500;
-/** The version before the last hand edit, per route, for one step of undo. Lost on restart. */
-const undoLines = new Map<number, RouteLineUpdate>();
+/**
+ * Every version of a route's line this session, for undo and redo: `undo` holds the versions
+ * before the current one (newest last), `redo` the ones undone since. A new edit clears `redo`,
+ * as in any editor. In memory, lost on restart.
+ */
+interface EditHistory { undo: RouteLineUpdate[]; redo: RouteLineUpdate[] }
+const editHistory = new Map<number, EditHistory>();
+/** At most this many steps back per route. */
+const EDIT_HISTORY_MAX = 50;
+
+const historyOf = (id: number): EditHistory => {
+  let h = editHistory.get(id);
+  if (!h) { h = { undo: [], redo: [] }; editHistory.set(id, h); }
+  return h;
+};
 
 const lineOf = (route: PlannedRoute): RouteLineUpdate => ({
   geometry: route.geometry, distanceKm: route.distanceKm, elevationUp: route.elevationUp, elevationDown: route.elevationDown,
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
-  newShare: route.newShare
+  newShare: route.newShare, waypoints: route.waypoints ?? []
 });
 
 /**
@@ -2561,14 +2859,17 @@ const editedNewShare = (route: PlannedRoute, coords: LatLng[]): number | null =>
   return known ? newShareOf(indexLine(coords), known) : route.newShare;
 };
 
-/** Whether a route has a hand edit that can be undone. */
-export const canUndoEdit = (id: number): boolean => undoLines.has(id);
+/** What can be undone and redone for a route. */
+export const editState = (id: number): { canUndo: boolean; canRedo: boolean } => {
+  const h = editHistory.get(id);
+  return { canUndo: !!h?.undo.length, canRedo: !!h?.redo.length };
+};
 
 /**
- * Drop a route's undo step: once the edited line is sent to Garmin (an undo would put back the
+ * Drop a route's history: once the edited line is sent to Garmin (an undo would put back the
  * old course link and orphan the new course) or the route is deleted.
  */
-export const forgetRouteEdit = (id: number): void => { undoLines.delete(id); };
+export const forgetRouteEdit = (id: number): void => { editHistory.delete(id); waypointCache.delete(id); };
 
 /** Komoot's line for the bike type through the points, with Garmin's popularity routing when Komoot fails. */
 const routeStretch = async (type: RouteType, points: LatLng[]): Promise<RoutedTour> => {
@@ -2582,33 +2883,89 @@ const routeStretch = async (type: RouteType, points: LatLng[]): Promise<RoutedTo
 };
 
 /**
- * The athlete grabbed the line at `from` and dropped it at `to`: the stretch around that point
- * (RESHAPE_WINDOW_M to either side) is routed again through `to`, and the rest of the line stays
- * exactly as it was. Their choice wins: no stub is cut and no rule is applied to the new stretch,
- * since riding to a point and back may be just what they want. Distance, climbing, surface and
- * the highlights passed are measured again; the name and description stay. A course in Garmin
- * is now the old version, so the link to it is dropped and the route can be sent again.
+ * A hand edit: the line grabbed at `from` and dropped at `to` (a new via point between the two
+ * around it), or via point `moveIndex` moved to `to`. Only the stretch between the neighbouring
+ * via points is routed again; the rest of the line stays exactly as it was. The dropped point
+ * is the athlete's choice and no rule is applied to it. Distance, climbing, surface and the
+ * highlights passed are measured again; the name and description stay. A course in Garmin is
+ * now the old version, so the link to it is dropped and the route can be sent again.
  */
-const runReshape = async (id: number, from: LatLng, to: LatLng): Promise<PlannedRoute> => {
+export interface RouteEditChange { from?: LatLng; moveIndex?: number; to: LatLng }
+
+/** A U-turn this close to a via point where the new stretch joins the old line is cut (metres). */
+const JOIN_TURN_M = 150;
+
+const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedRoute> => {
   const original = getPlannedRoute(id);
   if (!original) throw new RouteError(404, 'Route not found.');
   const coords = original.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   const line = indexLine(coords);
   const total = line.along[line.along.length - 1];
-  const grab = line.nearest(from);
-  if (grab.metres > 300) throw new RouteError(400, 'Grab the line itself to move it.');
+  const to = change.to;
+
+  // The route hangs on its via points, as in Garmin's course editor: only the stretch between
+  // the two around the change is routed again, and those two stay exactly where they are. The
+  // first version cut the line 1.5 km either side of the grab instead, mid-road, and a drop
+  // "behind" such a cut sent the new stretch back up the road it had come along.
+  // Placed exactly as the handles were (same order, same forward search), so `moveIndex` is
+  // the handle the athlete grabbed, also on a road ridden out and back.
+  // Located, not filled again: a gap that crossed VIA_MAX_GAP_M by rounding would add a point
+  // and shift every index after it.
+  const via = locateVias(line, routeWaypoints(original).map(([lat, lng]) => ({ lat, lng })))
+    .map(v => ({ lat: v.p.lat, lng: v.p.lng, at: v.at }));
+  let prevAt: number;
+  let nextAt: number;
+  let newVia: LatLng[];
+  if (change.moveIndex != null) {
+    const i = change.moveIndex;
+    if (!Number.isInteger(i) || i < 0 || i >= via.length) throw new RouteError(400, 'That point is not on this route.');
+    prevAt = i > 0 ? via[i - 1].at : 0;
+    nextAt = i < via.length - 1 ? via[i + 1].at : total;
+    newVia = via.map((v, k) => (k === i ? to : v));
+  } else {
+    if (!change.from) throw new RouteError(400, 'Grab the line itself to move it.');
+    // The first pass within the slack of the closest, as the map's preview places it: on a road
+    // ridden out and back the two must agree on which pass changes.
+    const grab = line.nearestFrom(change.from, 0, VIA_PASS_SLACK_M);
+    if (grab.metres > 300) throw new RouteError(400, 'Grab the line itself to move it.');
+    const before = via.filter(v => v.at <= grab.at);
+    const after = via.filter(v => v.at > grab.at);
+    prevAt = before.length ? before[before.length - 1].at : 0;
+    nextAt = after.length ? after[0].at : total;
+    newVia = [...before, to, ...after];
+  }
   let iA = 0;
-  while (iA + 1 < coords.length && line.along[iA + 1] <= grab.at - RESHAPE_WINDOW_M) iA++;
+  while (iA + 1 < coords.length && line.along[iA + 1] <= prevAt) iA++;
   let iB = coords.length - 1;
-  while (iB - 1 > iA && line.along[iB - 1] >= grab.at + RESHAPE_WINDOW_M) iB--;
+  while (iB - 1 > iA && line.along[iB - 1] >= nextAt) iB--;
 
   // No `progress` here: it is what a reloaded planner reads as "a generation is running".
   const stretch = await routeStretch(original.type, [coords[iA], to, coords[iB]]);
-  const newCoords = [...coords.slice(0, iA), ...stretch.coords, ...coords.slice(iB + 1)];
+  let newCoords = [...coords.slice(0, iA), ...stretch.coords, ...coords.slice(iB + 1)];
+  // Riding direction: where the new stretch leaves or rejoins the old line, a router can come
+  // back up the road the rider just rode (a U-turn at the via point). Those turns are cut. Not
+  // cut: a turn at the dropped point itself, and one the line already had (a dead end the
+  // athlete dropped a point on earlier looks the same at its join, and is their choice too).
+  const joins = [coords[iA], coords[iB]];
+  const tipOf = (l: LineIndex, st: { fromM: number; toM: number }) => l.pointAt((st.fromM + st.toM) / 2);
+  const oldTips = stubsOf(line).map(st => tipOf(line, st));
+  const newLine = indexLine(newCoords);
+  const turns = stubsOf(newLine).filter(st => {
+    const tip = tipOf(newLine, st);
+    return joins.some(j => distanceKm(j, tip) * 1000 <= JOIN_TURN_M)
+      && distanceKm(to, tip) * 1000 > JOIN_TURN_M
+      && !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
+  });
+  if (turns.length > 0) {
+    const cutLine = indexLine(newCoords);
+    newCoords = newCoords.filter((_, i) => !turns.some(st => cutLine.along[i] > st.fromM && cutLine.along[i] < st.toM));
+    logger.info(`[Routes] Edit: ${turns.length} U-turn(s) at a join cut`);
+  }
 
   const removedKm = (line.along[iB] - line.along[iA]) / 1000;
   const keptKm = Math.max(0, original.distanceKm - removedKm);
-  const stretchKm = stretch.distanceM / 1000;
+  // The stretch as it ended up in the line (joins cut), measured on the line itself.
+  const stretchKm = Math.max(0, lineKm(newCoords) - lineKm(coords) + removedKm);
   const distance = keptKm + stretchKm;
   // Surface: what was kept at the route's old mix, plus the new stretch at its own. The stored
   // route has shares, not a surface per point, so the removed part counts at the average. A
@@ -2623,10 +2980,15 @@ const runReshape = async (id: number, from: LatLng, to: LatLng): Promise<Planned
     }
     surfaces = mixed.unknown > 0.5 ? null : mixed;
   }
-  // Climbing: the removed part and the new stretch measured the same way, on the line as it is
-  // stored (thinned). Komoot's own smoothed figure against a raw sum drifted with every edit.
-  const removed = climbOf(coords.slice(iA, iB + 1));
-  const added = climbOf(simplifyTour(stretch).map(([lat, lng, alt]) => ({ lat, lng, alt })));
+  // Climbing: the old line and the new one measured the same way, as they are stored (thinned),
+  // and the difference applied. Komoot's own smoothed figure against a raw sum drifted with
+  // every edit, and measuring only the new stretch missed what the U-turn cut took off.
+  const geometry = simplifyTour({ ...stretch, coords: newCoords });
+  const removed = climbOf(coords);
+  const added = climbOf(geometry.map(([lat, lng, alt]) => ({ lat, lng, alt })));
+
+  const stretchLine = stretch.coords.length > 1 ? indexLine(stretch.coords) : null;
+  const droppedOnLine = stretchLine ? stretchLine.pointAt(stretchLine.nearest(to).at) : to;
 
   const config = ROUTE_TYPES[original.type];
   const pool = await fetchHighlights(original.start, Math.round(Math.max(distance, original.targetKm ?? distance) * REACH_SHARE * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
@@ -2638,7 +3000,7 @@ const runReshape = async (id: number, from: LatLng, to: LatLng): Promise<Planned
     : original.highlights;
 
   const update: RouteLineUpdate = {
-    geometry: simplifyTour({ ...stretch, coords: newCoords }),
+    geometry,
     distanceKm: Math.round(distance * 10) / 10,
     elevationUp: Math.max(0, Math.round(original.elevationUp - removed.up + added.up)),
     elevationDown: Math.max(0, Math.round(original.elevationDown - removed.down + added.down)),
@@ -2648,9 +3010,15 @@ const runReshape = async (id: number, from: LatLng, to: LatLng): Promise<Planned
     highlightsPer10Km: Math.round((highlights.length / Math.max(distance, 1)) * 100) / 10,
     garminCourseId: null,
     garminSyncedAt: null,
-    newShare: editedNewShare(original, newCoords)
+    newShare: editedNewShare(original, newCoords),
+    // The dropped point as the line passes it: off the road it would hang beside the line as
+    // a handle, as Garmin's editor never shows one.
+    waypoints: newVia.map(v => roundPoint(v === to ? droppedOnLine : v))
   };
-  undoLines.set(id, lineOf(original));
+  const history = historyOf(id);
+  history.undo.push(lineOf(original));
+  if (history.undo.length > EDIT_HISTORY_MAX) history.undo.shift();
+  history.redo = [];
   updateRouteLine(id, update);
   logger.info(`[Routes] Edit of "${original.name}": ${(removedKm).toFixed(1)} km of ${(total / 1000).toFixed(1)} rerouted, ${original.distanceKm} → ${update.distanceKm} km, ${original.highlightCount} → ${update.highlightCount} highlights`);
   const stored = getPlannedRoute(id);
@@ -2658,11 +3026,26 @@ const runReshape = async (id: number, from: LatLng, to: LatLng): Promise<Planned
   return withEstimates(stored);
 };
 
+/** The route a hand edit is being routed for, or null. */
+let reshaping: number | null = null;
+/** Routes being sent to Garmin: not changed meanwhile, or the course and the stored line differ. */
+const sending = new Set<number>();
+export const beginSend = (id: number): void => { sending.add(id); };
+export const endSend = (id: number): void => { sending.delete(id); };
+
+/**
+ * Whether this route is being changed right now: sending it to Garmin or deleting it then would
+ * race the edit, which writes its line and its undo step when it lands.
+ */
+export const isReshaping = (id: number): boolean => reshaping === id;
+
 /** Reshape a route by hand. Shares the single-flight lock: one change to the routes at a time. */
-export const reshapeRoute = (id: number, from: LatLng, to: LatLng): Promise<PlannedRoute> => {
-  if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
-  const run = runReshape(id, from, to);
-  inFlight = run.then(() => [] as PlannedRoute[], () => [] as PlannedRoute[]).finally(() => { inFlight = null; progress = null; });
+export const reshapeRoute = (id: number, change: RouteEditChange): Promise<PlannedRoute> => {
+  if (inFlight) return Promise.reject(new RouteError(409, 'Wait until the routes being made are ready.'));
+  if (sending.has(id)) return Promise.reject(new RouteError(409, 'This route is being sent to Garmin.'));
+  reshaping = id;
+  const run = runReshape(id, change);
+  inFlight = run.then(() => [] as PlannedRoute[], () => [] as PlannedRoute[]).finally(() => { inFlight = null; progress = null; reshaping = null; });
   return run;
 };
 
@@ -2696,12 +3079,50 @@ export const nearbyHighlights = async (id: number): Promise<RouteHighlight[]> =>
     }));
 };
 
-/** Put back the line from before the last hand edit. */
-export const undoRouteEdit = (id: number): PlannedRoute => {
-  const previous = undoLines.get(id);
-  if (!previous) throw new RouteError(404, 'There is no edit to undo.');
-  updateRouteLine(id, previous);
-  undoLines.delete(id);
+/** The largest view highlights are fetched for while editing (radius, metres): Komoot answers per point and radius. */
+const VIEW_MAX_RADIUS_M = 15000;
+
+/**
+ * The Komoot highlights in the part of the map the athlete is looking at while editing (a circle
+ * around the view's centre), minus what the route passes. Dragging the line far from where it
+ * was leaves the 2.5 km band of `nearbyHighlights()`; the athlete still steers by the rings.
+ */
+export const highlightsInView = async (id: number, center: LatLng, radiusM: number): Promise<RouteHighlight[]> => {
+  const route = getPlannedRoute(id);
+  if (!route) throw new RouteError(404, 'Route not found.');
+  const config = ROUTE_TYPES[route.type];
+  const reach = Math.max(1000, Math.min(VIEW_MAX_RADIUS_M, Math.round(radiusM)));
+  const pool = await fetchHighlights(center, reach, config.highlightSports, HIGHLIGHTS_PER_SPORT);
+  markDensity(pool);
+  const passed = new Set(route.highlights.map(h => h.id));
+  return pool
+    .filter(h => !passed.has(h.id) && distanceKm(center, h) * 1000 <= reach)
+    .sort((a, b) => densityWeight(b) - densityWeight(a))
+    .slice(0, NEARBY_MAX)
+    .map(h => ({
+      id: h.id, name: h.name, kind: h.kind, sport: h.sport, lat: h.lat, lng: h.lng, atKm: 0,
+      lengthKm: Math.round(h.lengthM / 100) / 10, imageUrl: h.imageUrl, chosen: false,
+      close: h.close ?? 0, around: h.around ?? 0
+    }));
+};
+
+/**
+ * Step through a route's edits: `undo` puts back the version before the current one, `redo`
+ * the one undone last. The current version moves onto the other stack, so the two mirror.
+ * Refused while a change is being routed: it would land on top of the version undone.
+ */
+export const stepRouteEdit = (id: number, direction: 'undo' | 'redo'): PlannedRoute => {
+  if (inFlight) throw new RouteError(409, reshaping === id ? 'A change is still being routed.' : 'Wait until the routes being made are ready.');
+  if (sending.has(id)) throw new RouteError(409, 'This route is being sent to Garmin.');
+  const current = getPlannedRoute(id);
+  if (!current) throw new RouteError(404, 'Route not found.');
+  const history = editHistory.get(id);
+  const from = direction === 'undo' ? history?.undo : history?.redo;
+  const to = direction === 'undo' ? history?.redo : history?.undo;
+  const version = from?.pop();
+  if (!version || !to) throw new RouteError(404, direction === 'undo' ? 'There is no change to undo.' : 'There is no change to redo.');
+  to.push(lineOf(current));
+  updateRouteLine(id, version);
   const stored = getPlannedRoute(id);
   if (!stored) throw new RouteError(404, 'Route not found.');
   return withEstimates(stored);

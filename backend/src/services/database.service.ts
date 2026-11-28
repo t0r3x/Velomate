@@ -186,6 +186,10 @@ db.exec(`
 if (!hasColumn('planned_route', 'garminShare')) {
   db.exec('ALTER TABLE planned_route ADD COLUMN garminShare REAL');
 }
+// The route's via points (what its line was routed through), for hand editing.
+if (!hasColumn('planned_route', 'waypoints')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN waypoints TEXT');
+}
 if (!hasColumn('planned_route', 'newShare')) {
   db.exec('ALTER TABLE planned_route ADD COLUMN newShare REAL');
 }
@@ -814,6 +818,16 @@ export interface RouteEffort {
   rides: number;
 }
 
+/**
+ * How a route fits the session the coach has planned next: by riding time against the session's
+ * length. Computed when routes are read, never stored, and never sent to the coach.
+ */
+export interface RouteTrainingFit {
+  /** null: there is a session, but no length to compare with. */
+  level: 'good' | 'close' | 'poor' | null;
+  text: string;
+}
+
 export interface PlannedRoute {
   id: number;
   name: string;
@@ -829,6 +843,8 @@ export interface PlannedRoute {
   durationSource: 'athlete' | 'typical' | null;
   /** How hard the route is for this athlete now. Computed when routes are read, never stored. */
   effort?: RouteEffort;
+  /** How it fits the next planned session; absent without a plan (or while training is paused). */
+  trainingFit?: RouteTrainingFit;
   /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
   source: 'ai' | 'garmin' | 'highlights';
   /** Whose routing drew the line: Garmin's popularity routing, Komoot's, or 'mixed' when each stretch was taken from the one that passed more highlights. */
@@ -848,6 +864,13 @@ export interface PlannedRoute {
   savedAt: string | null;
   garminCourseId: string | null;
   garminSyncedAt: string | null;
+  /**
+   * The points the line is routed through, in riding order ([lat, lng], on the line). Hand
+   * editing hangs the route on these, as Garmin's course editor does: a drag reroutes only
+   * between the two around it. Empty on routes made before they were kept; withEstimates()
+   * derives them then.
+   */
+  waypoints: Array<[number, number]>;
 }
 
 export type NewPlannedRoute = Omit<PlannedRoute, 'id' | 'status' | 'generatedAt' | 'savedAt' | 'garminCourseId' | 'garminSyncedAt'>;
@@ -878,6 +901,7 @@ const rowToRoute = (row: any): PlannedRoute | null => {
     router: row.router === 'garmin' || row.router === 'mixed' ? row.router : 'komoot',
     garminShare: Number.isFinite(row.garminShare) ? row.garminShare : (row.router === 'garmin' ? 1 : 0),
     newShare: Number.isFinite(row.newShare) ? row.newShare : null,
+    waypoints: parseJson<Array<[number, number]>>(row.waypoints, []),
     start: { lat: row.startLat, lng: row.startLng, label: row.startLabel ?? null },
     geometry,
     highlights: parseJson<RouteHighlight[]>(row.highlights, []),
@@ -936,7 +960,7 @@ export const getPlannedRoute = (id: number): PlannedRoute | null =>
 const ROUTE_COLUMNS = [
   'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
   'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
-  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare'
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints'
 ];
 
 /** A new route as the row's named parameters. */
@@ -948,7 +972,8 @@ const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
   geometry: JSON.stringify(r.geometry), highlights: JSON.stringify(r.highlights),
   surfaces: r.surfaces ? JSON.stringify(r.surfaces) : null,
   highlightCount: r.highlightCount, highlightsPer10Km: r.highlightsPer10Km, generatedAt,
-  source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare
+  source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare,
+  waypoints: JSON.stringify(r.waypoints ?? [])
 });
 
 const insertSuggested = () => db.prepare(`
@@ -992,6 +1017,8 @@ export interface RouteLineUpdate {
   garminSyncedAt: string | null;
   /** Share of the line never ridden before, measured again on the new line; null when unknown. */
   newShare: number | null;
+  /** The via points the line is routed through, in riding order. */
+  waypoints: Array<[number, number]>;
 }
 
 /**
@@ -1002,12 +1029,13 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
   db.prepare(`UPDATE planned_route SET geometry = @geometry, distanceKm = @distanceKm, elevationUp = @elevationUp,
       elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
       highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
-      newShare = @newShare WHERE id = @id`)
+      newShare = @newShare, waypoints = @waypoints WHERE id = @id`)
     .run({
       id, geometry: JSON.stringify(u.geometry), distanceKm: u.distanceKm, elevationUp: u.elevationUp,
       elevationDown: u.elevationDown, surfaces: u.surfaces ? JSON.stringify(u.surfaces) : null,
       highlights: JSON.stringify(u.highlights), highlightCount: u.highlightCount, highlightsPer10Km: u.highlightsPer10Km,
-      garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare
+      garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare,
+      waypoints: JSON.stringify(u.waypoints)
     }).changes > 0;
 
 /** Keep a suggestion. Returns false when the id does not exist. */

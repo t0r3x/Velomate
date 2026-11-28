@@ -132,6 +132,13 @@
 .rp-seg-btn.is-active { color: var(--text-primary); border-color: var(--primary-color); }
 .rp-seg-btn.is-active i { color: var(--primary-color); }
 .rp-seg-btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+/* Effort choice: four equal buttons; the active one takes its level's colour, as the card pill does. */
+.rp-effort-seg { gap: 0.25rem; }
+.rp-effort-seg .rp-seg-btn { flex: 1 1 auto; padding: 0.5rem 0.3rem; font-size: 0.7rem; white-space: nowrap; }
+.rp-effort-seg .rp-seg-btn.is-active.is-easy { border-color: var(--z2-color); color: var(--z2-color); }
+.rp-effort-seg .rp-seg-btn.is-active.is-moderate { border-color: var(--z3-color); color: var(--z3-color); }
+.rp-effort-seg .rp-seg-btn.is-active.is-hard { border-color: var(--z4-color); color: var(--z4-color); }
+.rp-effort-seg .rp-seg-btn.is-active.is-very-hard { border-color: var(--z5-color); color: var(--z5-color); }
 .rp-seg-num { flex: 0 0 auto; width: 2.2rem; padding: 0.5rem 0; font-family: var(--font-numeric); }
 
 .rp-distance { display: flex; align-items: center; gap: 0.9rem; }
@@ -194,6 +201,32 @@
   cursor: pointer;
 }
 .rp-card-head:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+.rp-card-top { display: flex; align-items: center; gap: 0.5rem; min-height: 1.25rem; }
+.rp-card-top:empty { display: none; }
+/* Effort as a pill in the zone ramp (easy green ... very hard red), as the athlete asked:
+   a coloured rim and word on a faint wash of the same colour. */
+.rp-effort {
+  --effort: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.6rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--effort);
+  background: color-mix(in srgb, var(--effort) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--effort) 55%, transparent);
+  border-radius: var(--radius-pill);
+}
+/* Training fit: the verdict word in colour (good green, partly amber, poor red), the reason after it. */
+.rp-fit { font-weight: 600; margin-right: 0.25rem; }
+.rp-fit.is-good { color: var(--z2-color); }
+.rp-fit.is-close { color: var(--z4-color); }
+.rp-fit.is-poor { color: var(--z5-color); }
+.rp-effort.is-easy { --effort: var(--z2-color); }
+.rp-effort.is-moderate { --effort: var(--z3-color); }
+.rp-effort.is-hard { --effort: var(--z4-color); }
+.rp-effort.is-very-hard { --effort: var(--z5-color); }
 .rp-card-source {
   font-size: 0.66rem;
   font-weight: 600;
@@ -247,8 +280,12 @@
 .rp-hl-list li i { font-size: 0.68rem; text-align: center; color: var(--text-muted); }
 /* The highlights the AI built the route around. */
 .rp-hl-list li.is-chosen { color: var(--text-primary); }
-.rp-hl-list li.is-chosen i { color: var(--primary-color); }
+.rp-hl-list li.is-chosen i { color: #f59e0b; } /* the same amber as their badges on the map */
 
+/* The card's main action (Save / Edit) filled and full width above the others: the athlete
+   asked for it to stand out. An exception to "one filled button per screen", made on purpose. */
+.rp-card-main { display: flex; }
+.rp-card-main .btn { flex: 1; justify-content: center; }
 .rp-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .rp-card-actions .btn { text-decoration: none; }
 .rp-card-delete { margin-left: auto; }
@@ -304,7 +341,31 @@
 .rp-map-btn:hover { color: var(--text-primary); }
 .rp-map-btn.is-active { position: relative; color: var(--text-primary); border-color: var(--primary-color); }
 .rp-map-btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+.rp-map-btn:disabled { opacity: 0.45; cursor: default; }
+.rp-map-btn:disabled:hover { color: var(--text-secondary); }
+/* Undo / redo while editing: top left, away from the layer toggles. */
+.rp-map-history { position: absolute; z-index: 800; top: 0.75rem; left: 0.75rem; }
+.rp-map-history .rp-map-btn { padding: 0.4rem 0.75rem; }
 
+/* A map layer that could not be loaded: under the layer toggles, where it was switched on. */
+.rp-map-warning {
+  position: absolute;
+  z-index: 800;
+  top: 3.1rem;
+  right: 0.75rem;
+  max-width: 18rem;
+  padding: 0.5rem 0.85rem;
+  font-size: 0.76rem;
+  color: var(--text-primary);
+  background: var(--surface-3);
+  border: 1px solid var(--hairline-strong);
+  border-left: 2px solid #f59e0b;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-overlay);
+}
+.rp-map-warning p { margin: 0; }
+.rp-map-warning p + p { margin-top: 0.3rem; }
+.rp-map-warning i { margin-right: 0.3rem; color: #f59e0b; }
 .rp-map-hint {
   position: absolute;
   z-index: 800;
@@ -348,16 +409,36 @@
 .rp-line-casing { fill: none; stroke: var(--rp-casing); stroke-width: 9; stroke-opacity: 0.9; stroke-linecap: round; stroke-linejoin: round; }
 .rp-line-hit { fill: none; stroke: transparent; cursor: pointer; pointer-events: stroke; }
 
-.rp-hl { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 2; stroke-opacity: 1; cursor: pointer; }
-.rp-hl.is-chosen { fill: var(--primary-color); stroke: var(--rp-casing); }
+/* Highlights: one warm colour of their own (amber) with a white rim, so they stand out from the
+   blue route on both maps. Built around: larger, with a star. Passed: a plain dot. The amber is a
+   map overlay colour, like the route's blue, not a status colour of the app. */
+.rp-hl-icon { cursor: pointer; }
+.rp-hl-pin {
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%; box-sizing: border-box;
+  background: #f59e0b; border: 2.5px solid #fff; border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+.rp-hl-pin.is-chosen { border-width: 3px; }
+.rp-hl-pin i { font-size: 10px; color: #3b2300; }
+.rp-hl-icon:hover .rp-hl-pin { transform: scale(1.15); }
 /* Editing: highlights beside the route as rings (white rim, dark see-through fill), readable on
    both maps and unlike the route's own dots; the line can be grabbed; the drag shows a guide. */
-.rp-hl-near { fill: #0f172a; fill-opacity: 0.35; stroke: #f8fafc; stroke-width: 2.5; stroke-opacity: 1; cursor: pointer; }
+/* Editing: highlights beside the route as amber rings, the same colour as the route's own highlights. */
+.rp-hl-near { fill: #0f172a; fill-opacity: 0.45; stroke: #f59e0b; stroke-width: 3; stroke-opacity: 1; cursor: pointer; }
 .rp-line-grab { stroke: transparent; fill: none; cursor: grab; }
 .rp-map.is-editing .rp-line.is-selected { stroke-dasharray: none; }
-.rp-drag-guide { stroke: var(--primary-color); stroke-width: 2; stroke-dasharray: 6 6; fill: none; }
-.rp-drag-icon span { display: block; width: 16px; height: 16px; background: #fff; border: 3px solid var(--primary-color); border-radius: 50%; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); }
-.rp-edit-note .rp-link { margin-left: 0.35rem; }
+.rp-via-icon { cursor: grab; }
+.rp-via-icon span { display: block; width: 16px; height: 16px; box-sizing: border-box; background: #fff; border: 3px solid #111827; border-radius: 50%; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.rp-via-icon:hover span { transform: scale(1.2); }
+/* Dragging: the stretch that will change greyed, an elastic from its two ends through the
+   pointer, the point itself (amber when it will land on a highlight). */
+.rp-drag-guide { stroke: var(--primary-color); stroke-width: 3; stroke-dasharray: 8 6; stroke-linecap: round; fill: none; }
+.rp-drag-old { stroke: #9ca3af; stroke-width: 6; stroke-opacity: 0.9; fill: none; stroke-linecap: round; }
+.rp-drag-icon.is-snapped span { border-color: #f59e0b; transform: scale(1.2); }
+.rp-grab-icon { pointer-events: none; }
+.rp-grab-icon span { display: block; width: 14px; height: 14px; box-sizing: border-box; background: rgba(255, 255, 255, 0.35); border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.6); }
+.rp-drag-icon span { display: block; width: 18px; height: 18px; box-sizing: border-box; background: #fff; border: 3px solid var(--primary-color); border-radius: 50%; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); }
 .rp-hover { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 3; stroke-opacity: 1; }
 
 /* The start: a dark pin with a white flag and a white rim. Dark and white read on the darkened

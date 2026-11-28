@@ -167,6 +167,31 @@
               </div>
             </div>
 
+            <!-- Effort is riding time against the athlete's own rides, so a level is a distance at
+                 their pace: picking one sets the distance (and keeps it right for another bike
+                 type). Any leaves it to the distance. -->
+            <div v-if="effortLevels" class="rp-field">
+              <span class="rp-label" id="rp-effort-label">Effort</span>
+              <div class="rp-seg rp-effort-seg" role="radiogroup" aria-labelledby="rp-effort-label">
+                <button
+                  type="button" role="radio" :aria-checked="store.effort === null"
+                  class="rp-seg-btn" :class="{ 'is-active': store.effort === null }"
+                  title="No preference: the distance decides"
+                  @click="store.chooseEffort(null)"
+                >Any</button>
+                <button
+                  v-for="e in effortLevels" :key="e.level"
+                  type="button" role="radio" :aria-checked="store.effort === e.level"
+                  class="rp-seg-btn" :class="[`is-${e.level}`, { 'is-active': store.effort === e.level }]"
+                  :title="`About ${e.targetKm} km for you`"
+                  @click="store.chooseEffort(e.level)"
+                >{{ EFFORT_LABELS[e.level] }}</button>
+              </div>
+              <p v-if="ridingTime" class="rp-field-hint">
+                About {{ ridingTime }} at your pace<template v-if="effortNow">, {{ EFFORT_LABELS[effortNow].toLowerCase() }} for you</template>
+              </p>
+            </div>
+
             <!-- A slider like the distance: up to ten routes, where four buttons used to stop. -->
             <div class="rp-field">
               <label class="rp-label" for="rp-count">AI routes</label>
@@ -205,7 +230,9 @@
               <i class="fa-solid fa-triangle-exclamation"></i> {{ store.error }}
             </p>
             <p v-else-if="formProblem" class="rp-status">{{ formProblem }}</p>
-            <p v-else-if="store.notice" class="rp-status" role="status">{{ store.notice }}</p>
+            <p v-else-if="store.notice" class="rp-error" role="status">
+              <i class="fa-solid fa-triangle-exclamation"></i> {{ store.notice }}
+            </p>
           </form>
 
           <div class="rp-tabs" role="tablist">
@@ -223,9 +250,9 @@
             <RouteCard
               v-for="route in store.visible" :key="route.id"
               :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
-              :show-type="store.tab === 'saved'" :generating="store.generating"
-              :editing="store.editingId === route.id" :can-undo="store.undoable.has(route.id)"
-              @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()" @undo-edit="undoEdit(route)"
+              :generating="store.generating"
+              :editing="store.editingId === route.id"
+              @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()"
               @select="selectCard(route.id)"
               @save="save(route)" @send="send(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
             />
@@ -247,8 +274,12 @@
           :routes="mapRoutes" :selected-id="store.selectedId" :start="store.start"
           :picking="picking" :type="store.type" :hover="hoverPoint"
           :editing="store.editingId !== null && store.editingId === store.selectedId"
-          :nearby="store.nearby" :busy="store.editingId !== null && store.busy[store.editingId] === 'edit'"
-          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape"
+          :nearby="store.nearby" :busy="store.editingId !== null && !!store.busy[store.editingId]"
+          :rerouting="store.editingId !== null && store.busy[store.editingId] === 'edit'"
+          :nearby-failed="store.nearbyFailed"
+          :can-undo="store.editingId !== null && !store.generating && store.canUndo(store.editingId)"
+          :can-redo="store.editingId !== null && !store.generating && store.canRedo(store.editingId)"
+          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape" @step-edit="stepEditing" @view="store.loadNearbyInView"
         />
         <div v-if="store.selected" class="rp-profile-bar">
           <div class="rp-profile-head">
@@ -278,8 +309,9 @@ import { useActivitiesStore } from '@/stores/activities.store'
 import { useToast }       from '@/composables/useToast'
 import { useConfirm }     from '@/composables/useConfirm'
 import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
-import { ROUTE_TYPES, formatKm, progressText } from '@/utils/routes'
+import { EFFORT_LABELS, ROUTE_TYPES, formatDuration, formatKm, progressText } from '@/utils/routes'
 import type { PlannedRoute, RoutePlace, RouteAdjustment } from '@/types'
+import type { RouteEditChange } from '@/api/client'
 import '@/assets/routes.css'
 
 const router = useRouter()
@@ -449,10 +481,10 @@ function selectOnMap(id: number) {
   selectCard(id)
 }
 
-async function reshape(change: { from: { lat: number; lng: number }; to: { lat: number; lng: number } }) {
+async function reshape(change: RouteEditChange) {
   const id = store.editingId
   if (id === null) return
-  const result = await store.reshape(id, change.from, change.to)
+  const result = await store.reshape(id, change)
   if (result.ok && result.wasInGarmin) {
     toast('info', 'Route changed', 'The course in Garmin Connect is still the old version. Send it again to replace it there.', 8000)
   } else if (!result.ok && result.error) {
@@ -460,10 +492,37 @@ async function reshape(change: { from: { lat: number; lng: number }; to: { lat: 
   }
 }
 
-async function undoEdit(route: PlannedRoute) {
-  const result = await store.undoEdit(route.id)
-  if (result.ok) toast('success', 'Change undone', route.name)
-  else if (result.error) toast('error', 'Not undone', result.error)
+async function stepEdit(route: PlannedRoute, direction: 'undo' | 'redo') {
+  const result = await store.stepEdit(route.id, direction)
+  if (!result.ok && result.error) toast('error', direction === 'undo' ? 'Not undone' : 'Not redone', result.error)
+}
+
+/** Undo or redo on the route being edited (the map's buttons, and the keys). */
+function stepEditing(direction: 'undo' | 'redo') {
+  const route = store.saved.find(r => r.id === store.editingId)
+  if (route) void stepEdit(route, direction)
+}
+
+/**
+ * Ctrl+Z / Ctrl+Y (and Ctrl+Shift+Z, Cmd on a Mac) while a route is being edited, as in any
+ * editor. Not while typing in a field: there they belong to the field.
+ */
+function onEditKey(e: KeyboardEvent) {
+  const id = store.editingId
+  // Only the route being edited on screen: after a generation another one is shown.
+  if (id === null || id !== store.selectedId || !(e.ctrlKey || e.metaKey) || e.altKey) return
+  const target = e.target as HTMLElement | null
+  if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return
+  // Not under an open dialog: the change would happen out of sight.
+  if (document.querySelector('[aria-modal="true"]')) return
+  const key = e.key.toLowerCase()
+  const direction = key === 'z' ? (e.shiftKey ? 'redo' : 'undo') : key === 'y' ? 'redo' : null
+  if (!direction) return
+  e.preventDefault()
+  if (store.busy[id] || store.generating) return
+  if (direction === 'undo' ? !store.canUndo(id) : !store.canRedo(id)) return
+  const route = store.saved.find(r => r.id === id)
+  if (route) void stepEdit(route, direction)
 }
 
 async function remove(route: PlannedRoute) {
@@ -494,6 +553,19 @@ const mapRoutes = computed(() =>
   store.tab === 'saved' ? (store.selected ? [store.selected] : []) : store.visible
 )
 
+// ── Effort as a choice ──
+const effortLevels = computed(() => store.effortScale?.[store.type]?.levels ?? null)
+/** The level the distance on the form falls in. */
+const effortNow = computed(() => {
+  const km = Number(store.distanceKm)
+  return effortLevels.value?.find(e => e.maxKm == null || km <= e.maxKm)?.level ?? null
+})
+const ridingTime = computed(() => {
+  const scale = store.effortScale?.[store.type]
+  const km = Number(store.distanceKm)
+  return scale && Number.isFinite(km) && km > 0 ? formatDuration(Math.round(km * scale.minPerKm)) : null
+})
+
 const authStore       = useAuthStore()
 const activitiesStore = useActivitiesStore()
 
@@ -503,8 +575,10 @@ onMounted(() => {
   // Opened directly (a reload on this view), the header above has nothing to show yet: its
   // sync time, heart rate and power all come from what the dashboard normally loads.
   if (!activitiesStore.analysis) void activitiesStore.loadFromDb()
+  window.addEventListener('keydown', onEditKey)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onEditKey)
   authStore.stopPolling()
   if (searchTimer) clearTimeout(searchTimer)
 })

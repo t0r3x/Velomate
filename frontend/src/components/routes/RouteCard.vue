@@ -4,10 +4,13 @@
        buttons), so the header inside it is what takes focus and Enter. -->
   <article class="rp-card" :class="{ 'is-selected': selected }">
     <button type="button" class="rp-card-head" :aria-expanded="selected" @click="emit('select')">
-      <span class="rp-card-source">
-        {{ sourceLabel(route) }}
-        <template v-if="showType"> · {{ routeTypeLabel(route.type) }}</template>
-        <template v-if="route.effort"> · <span class="rp-effort" :class="`is-${route.effort.level}`">{{ EFFORT_LABELS[route.effort.level] }}</span></template>
+      <!-- How hard it is, as a pill, and the bike type beside it. "AI route" said nothing (they
+           all are), so only Garmin's own loops are named. -->
+      <span class="rp-card-top">
+        <span v-if="route.effort" class="rp-effort" :class="`is-${route.effort.level}`">{{ EFFORT_LABELS[route.effort.level] }}</span>
+        <span class="rp-card-source">
+          {{ routeTypeLabel(route.type) }}<template v-if="route.source === 'garmin'"> · {{ sourceLabel(route) }}</template>
+        </span>
       </span>
       <span class="rp-card-name">{{ route.name }}</span>
       <span class="rp-card-stats">
@@ -34,6 +37,14 @@
       <p v-if="route.description" class="rp-card-desc">{{ route.description }}</p>
 
       <dl class="rp-facts">
+        <!-- First: what the athlete's plan asks of a ride, and whether this route is it. -->
+        <div v-if="route.trainingFit" class="rp-fit-row">
+          <dt>Training</dt>
+          <dd>
+            <span v-if="route.trainingFit.level" class="rp-fit" :class="`is-${route.trainingFit.level}`">{{ FIT_LABELS[route.trainingFit.level] }}</span>
+            {{ route.trainingFit.text }}
+          </dd>
+        </div>
         <div>
           <dt>Highlights</dt>
           <dd>{{ route.highlightsPer10Km.toFixed(1) }} per 10 km</dd>
@@ -53,10 +64,6 @@
         <div v-if="route.effort">
           <dt>Effort</dt>
           <dd>{{ EFFORT_LABELS[route.effort.level] }}: {{ effortText(route) }}</dd>
-        </div>
-        <div>
-          <dt>Riding time</dt>
-          <dd>{{ route.durationSource === 'athlete' ? 'at your own pace, slower on unpaved and climbs' : 'at a typical pace, slower on unpaved and climbs' }}</dd>
         </div>
         <div>
           <dt>Line</dt>
@@ -81,27 +88,29 @@
       </div>
       <p v-else class="rp-card-note">No Komoot highlights on this line.</p>
 
-      <div class="rp-card-actions">
+      <!-- The main action on its own row, filled: Save for a suggestion, Edit for a saved route
+           (a saved route is edited by hand on the map; a suggestion is reworked by the planner). -->
+      <div class="rp-card-main">
         <button
           v-if="route.status === 'suggested'"
-          type="button" class="btn btn-secondary btn-sm" :disabled="!!busy" @click="emit('save')"
+          type="button" class="btn btn-primary btn-sm" :disabled="!!busy" @click="emit('save')"
         >
           <i v-if="busy === 'save'" class="fa-solid fa-spinner fa-spin"></i>
           Save
         </button>
-        <a class="btn btn-secondary btn-sm" :href="routeGpxUrl(route.id)" download>GPX</a>
-        <!-- A saved route is edited by hand on the map; a suggestion is reworked by the planner. -->
         <button
-          v-if="route.status === 'saved'"
-          type="button" class="btn btn-secondary btn-sm" :class="{ 'is-active': editing }"
+          v-else
+          type="button" class="btn btn-primary btn-sm" :class="{ 'is-active': editing }"
           :disabled="busy === 'delete' || busy === 'send' || generating" :aria-pressed="editing"
           @click="editing ? emit('stop-edit') : emit('edit')"
         >
           <i v-if="busy === 'edit'" class="fa-solid fa-spinner fa-spin"></i>
           {{ editing ? 'Done' : 'Edit' }}
         </button>
+      </div>
+      <div class="rp-card-actions">
         <button
-          v-else
+          v-if="route.status === 'suggested'"
           type="button" class="btn btn-secondary btn-sm" :disabled="!!busy || generating" @click="adjusting = true"
         >
           <i v-if="busy === 'rework'" class="fa-solid fa-spinner fa-spin"></i>
@@ -119,18 +128,17 @@
           class="btn btn-secondary btn-sm"
           :href="`https://connect.garmin.com/app/course/${route.garminCourseId}`" target="_blank" rel="noopener"
         >Open in Garmin</a>
+        <a class="btn btn-secondary btn-sm" :href="routeGpxUrl(route.id)" download>GPX</a>
+        <!-- Only a saved route can be deleted: suggestions are replaced by the next batch anyway,
+             and a removed one no longer counts as "already used" for the next. -->
         <button
+          v-if="route.status === 'saved'"
           type="button" class="btn-icon-sm rp-card-delete" :disabled="!!busy"
-          :aria-label="route.status === 'saved' ? 'Delete route' : 'Remove suggestion'" @click="emit('remove')"
+          aria-label="Delete route" @click="emit('remove')"
         >
           <i class="fa-solid" :class="busy === 'delete' ? 'fa-spinner fa-spin' : 'fa-trash'"></i>
         </button>
       </div>
-      <p v-if="editing" class="rp-card-note rp-edit-note">
-        <i class="fa-solid fa-hand"></i>
-        Drag the line on the map to another road. Drop it on a ring to ride past that highlight.
-        <button v-if="canUndo" type="button" class="rp-link" :disabled="!!busy" @click="emit('undo-edit')">Undo last change</button>
-      </p>
       <ReworkDialog
         :open="adjusting" :route-name="route.name" :saved="route.status === 'saved'"
         @pick="pick" @close="adjusting = false"
@@ -147,7 +155,7 @@ import { computed, ref } from 'vue'
 import type { PlannedRoute, RouteAdjustment } from '@/types'
 import ReworkDialog from './ReworkDialog.vue'
 import { routeGpxUrl } from '@/api/client'
-import { EFFORT_LABELS, effortText, formatDuration, formatKm, routeTypeLabel, routerText, sourceLabel, surfaceText } from '@/utils/routes'
+import { EFFORT_LABELS, FIT_LABELS, effortText, formatDuration, formatKm, routeTypeLabel, routerText, sourceLabel, surfaceText } from '@/utils/routes'
 
 const props = defineProps<{
   route: PlannedRoute
@@ -155,16 +163,12 @@ const props = defineProps<{
   busy?: 'save' | 'send' | 'delete' | 'rework' | 'edit'
   /** This saved route is being edited on the map. */
   editing?: boolean
-  /** Its last hand edit can be undone. */
-  canUndo?: boolean
   /** A generation or another rework is running: one at a time. */
   generating?: boolean
-  /** Saved routes mix bike types, a batch of suggestions never does. */
-  showType?: boolean
 }>()
 const emit = defineEmits<{
   select: []; save: []; send: []; remove: []; rework: [adjust: RouteAdjustment, wish?: string]
-  edit: []; 'stop-edit': []; 'undo-edit': []
+  edit: []; 'stop-edit': []
 }>()
 
 const adjusting = ref(false)

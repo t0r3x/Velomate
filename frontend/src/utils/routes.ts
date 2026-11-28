@@ -51,6 +51,10 @@ export const surfaceText = (route: PlannedRoute): string | null => {
   return parts.length > 0 ? parts.join(', ') : null
 }
 
+export const FIT_LABELS: Record<'good' | 'close' | 'poor', string> = {
+  good: 'Good fit', close: 'Partly', poor: 'Poor fit'
+}
+
 export const EFFORT_LABELS: Record<NonNullable<PlannedRoute['effort']>['level'], string> = {
   easy: 'Easy', moderate: 'Moderate', hard: 'Hard', 'very-hard': 'Very hard'
 }

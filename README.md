@@ -43,6 +43,7 @@ Feedback, bug reports, and contributions are always welcome!
 - **HR zone analysis**: calculates your personal zones from LTHR and max HR, with Garmin data as a starting point, and warns when your zones look set too low
 - **Power meter support**: rides with power show normalized power, intensity (IF) and your best 20 minutes. Your FTP is taken from Garmin and kept up to date, or set it yourself; Velomate suggests one from your best efforts and warns when it looks too low. Heart rate stays the basis, so bikes without a power meter work exactly as before, and workouts keep heart rate targets that work on every bike
 - **Garmin workout sync**: uploads structured workouts straight to your Garmin calendar
+- **Route planner**: loops to discover from any start, for road, gravel or MTB, built around Komoot Highlights and cross-checked against Garmin's popularity routing. Edit them by dragging, see how each fits your next planned session, and send them to Garmin as a course (see [Route planner](#route-planner))
 - **Training pause/resume**: pause the plan (illness, travel, ...), with automatic pausing after a long stretch without rides
 - **Status at a glance**: the header shows your last Garmin sync, which AI model is coaching you, your heart rate settings and, if you have a power meter, your FTP, and flags anything that needs attention
 - **Built-in explanations**: a "?" on every card explains what you are looking at, from the score bands to how form is calculated
@@ -72,6 +73,29 @@ Velomate isn't a fixed training program you follow, it's built so the AI acts as
 - **Or skip the schedule entirely**: switch to free training mode and it drops the two-week plan for a single next-workout suggestion you ride whenever suits you, syncing it to Garmin only once you're ready
 
 In short: you set the direction and the boundaries, the AI works out the day-to-day path there, and re-plans every time your real training tells it something new.
+
+---
+
+## Route planner
+
+Popular is not the same as worth riding. Garmin's popularity routing finds the efficient road everyone takes; Komoot's Highlights show where people actually enjoyed riding. The route planner combines the two, so you get loops that pass the places worth seeing, on the surface your bike is made for.
+
+- **Built around clusters of highlights**: a single highlight in the middle of nowhere counts for little, several within 500 m of each other (a heath, a forest, a river bank) count for a lot. The AI picks which highlights each loop visits; code orders them, routes them and fits the distance
+- **Every stretch routed twice**: Garmin's popularity routing and Komoot's routing are compared stretch by stretch, and the one that passes more highlights (and, for gravel, more unpaved road) wins. Popularity only breaks a tie
+- **Gravel means unpaved**: gravel and MTB routes are judged on their unpaved share everywhere, and drawn again on rougher roads when they come out too paved
+- **No riding back the way you came**: in-and-back stubs to a highlight beside the road are cut, and the same road is never ridden twice, except leaving and returning home. A parallel path 100 m away is fine
+- **Adventure mode**: steers away from roads you have already ridden (from your Garmin tracks) and shows how much of each route is new to you
+- **Rework a route**: more unpaved, more paved, more highlights, shorter, longer, or a wish in your own words ("via the heath instead of along the canal")
+- **Edit by dragging**, like Garmin's course editor: the route hangs on via points, and dragging the line or a point only redraws the stretch between its neighbours. Nearby highlights show as rings to steer by, with undo and redo (Ctrl+Z / Ctrl+Y)
+- **Riding time and effort for you**: the time is based on your own pace, slower on unpaved and climbs, and each route is rated easy to very hard against your rides of the last 90 days
+- **Fits your training**: each route shows how it fits your next planned session ("Fits Saturday's Long Ride: 2h00 planned, this route 1h56"). The planner reads the plan, it never changes it
+- **Send to Garmin or download a GPX**, with the highlights as waypoints
+
+<p align="center">
+  <img width="968" src="docs/route-planner.png" alt="The route planner: a gravel loop around the Utrechtse Heuvelrug with its highlights, training fit and elevation profile" />
+</p>
+
+> The routing and highlight data come from Garmin's and Komoot's own (undocumented) web services. Only coordinates are sent to Komoot; the AI gets highlight names and distances, never your start location.
 
 ---
 

@@ -2,9 +2,10 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
-  postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postUndoRouteEdit, getNearbyHighlights, apiErrorText
+  postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
+  type RouteEditChange
 } from '@/api/client'
-import type { PlannedRoute, RouteAdjustment, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
+import type { EffortScale, PlannedRoute, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
 
 /**
  * The route planner: the request form, the current batch of suggestions, the saved routes and
@@ -31,6 +32,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const saved       = ref<PlannedRoute[]>([])
   const prefs       = ref<RoutePrefs>({ home: null, last: null })
   const limits      = ref<RouteLimits>(DEFAULT_LIMITS)
+  /** Distance per effort level for each bike type, from the athlete's own rides. */
+  const effortScale = ref<EffortScale | null>(null)
   const loaded      = ref(false)
 
   // The request form. Lives here, not in the component, so it survives leaving the view.
@@ -41,6 +44,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const wishes     = ref('')
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   const adventure  = ref(false)
+  /** The effort asked for, or null (Any): the distance alone decides. */
+  const effort     = ref<RouteEffort['level'] | null>(null)
 
   const generating = ref(false)
   const progress   = ref<RouteProgress | null>(null)
@@ -68,6 +73,8 @@ export const useRoutesStore = defineStore('routes', () => {
       saved.value       = data.saved
       prefs.value       = data.prefs
       limits.value      = data.limits ?? DEFAULT_LIMITS
+      effortScale.value = data.effortScale ?? null
+      history.value     = data.editHistory ?? {}
       if (!loaded.value) {
         // First load: open the form the way it was left (saved as it changes, generated or
         // not), the last start, home otherwise.
@@ -75,6 +82,7 @@ export const useRoutesStore = defineStore('routes', () => {
         const form = data.prefs.form ?? (last ? { type: last.type, distanceKm: last.distanceKm, count: last.count, adventure: last.adventure === true } : null)
         start.value = last?.start ?? data.prefs.home ?? null
         if (form) { type.value = form.type; distanceKm.value = form.distanceKm; count.value = form.count; adventure.value = form.adventure }
+        effort.value = data.prefs.form?.effort ?? null
         if (data.suggestions.length === 0 && data.saved.length > 0) tab.value = 'saved'
       }
       // A generation started before a reload is still running on the backend.
@@ -90,13 +98,40 @@ export const useRoutesStore = defineStore('routes', () => {
   // Remember the form as it changes. Only after the first load, or the defaults would be
   // saved over what was remembered before it arrived.
   let formTimer: ReturnType<typeof setTimeout> | null = null
-  watch([type, distanceKm, count, adventure], () => {
+  // ── Effort as a choice ──
+  // A level is a riding time, and at the athlete's pace for the bike type a distance. Picking one
+  // sets the distance; another bike type moves the distance to that level's for the type; a
+  // distance set by hand outside the level's band puts the choice back to Any.
+  const levelsFor = (t: RouteType) => effortScale.value?.[t]?.levels ?? null
+
+  function chooseEffort(level: RouteEffort['level'] | null) {
+    effort.value = level
+    const target = level ? levelsFor(type.value)?.find(l => l.level === level)?.targetKm : null
+    if (target != null) distanceKm.value = target
+  }
+
+  watch(type, t => {
+    if (!effort.value) return
+    const target = levelsFor(t)?.find(l => l.level === effort.value)?.targetKm
+    if (target != null) distanceKm.value = target
+  })
+
+  watch(distanceKm, km => {
+    const levels = levelsFor(type.value)
+    if (!effort.value || !levels) return
+    const i = levels.findIndex(l => l.level === effort.value)
+    const low = i > 0 ? levels[i - 1].maxKm ?? 0 : 0
+    const high = levels[i]?.maxKm ?? Infinity
+    if (!(Number(km) > low && Number(km) <= high)) effort.value = null
+  })
+
+  watch([type, distanceKm, count, adventure, effort], () => {
     if (!loaded.value) return
     if (formTimer) clearTimeout(formTimer)
     formTimer = setTimeout(() => {
       const km = Number(distanceKm.value)
       if (!Number.isFinite(km) || km < limits.value.minKm || km > limits.value.maxKm) return
-      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value })
+      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value })
         .then(r => { prefs.value = r.prefs })
         .catch(err => console.warn('[Routes] form not saved:', err))
     }, FORM_SAVE_DELAY_MS)
@@ -123,6 +158,9 @@ export const useRoutesStore = defineStore('routes', () => {
 
   async function generate(): Promise<ActionResult> {
     if (!start.value || generating.value) return { ok: false }
+    // The suggestions take over the screen: an edit of a saved route ends, or its keys would
+    // keep acting on a route that is no longer shown.
+    stopEdit()
     generating.value = true
     error.value = null
     notice.value = null
@@ -183,17 +221,33 @@ export const useRoutesStore = defineStore('routes', () => {
   const editingId = ref<number | null>(null)
   /** Highlights near it that it does not pass: the athlete's landmarks for dragging. */
   const nearby = ref<RouteHighlight[]>([])
-  /** Routes with a hand edit that can be undone (one step, this session). */
-  const undoable = ref<Set<number>>(new Set())
+  /** What can be undone and redone per route (this session's edits). */
+  const history = ref<Record<number, { canUndo: boolean; canRedo: boolean }>>({})
+  const canUndo = (id: number) => !!history.value[id]?.canUndo
+  const canRedo = (id: number) => !!history.value[id]?.canRedo
 
+  /** Komoot's highlights could not be loaded while editing: the map says so. */
+  const nearbyFailed = ref(false)
+  /** Map views whose highlights are loaded while editing (centre and radius, km). */
+  let covered: Array<{ lat: number; lng: number; radiusKm: number }> = []
+
+  /**
+   * Start editing a route, or (same route, after an undo or redo) refresh the rings along its
+   * line. The rings loaded for views stay: only what the line now passes leaves them.
+   */
   async function startEdit(id: number) {
+    if (editingId.value !== id) {
+      nearby.value = []
+      covered = []
+      nearbyFailed.value = false
+    }
     editingId.value = id
     selectedId.value = id
-    nearby.value = []
     try {
       const { highlights } = await getNearbyHighlights(id)
-      if (editingId.value === id) nearby.value = highlights
+      if (editingId.value === id) { mergeNearby(id, highlights); nearbyFailed.value = false }
     } catch (err) {
+      if (editingId.value === id) nearbyFailed.value = true
       console.warn('[Routes] nearby highlights not loaded:', err)
     }
   }
@@ -201,6 +255,47 @@ export const useRoutesStore = defineStore('routes', () => {
   function stopEdit() {
     editingId.value = null
     nearby.value = []
+    covered = []
+    nearbyFailed.value = false
+  }
+
+  /** Add highlights to the rings, leaving out what the route passes now. */
+  function mergeNearby(id: number, highlights: RouteHighlight[]) {
+    const route = saved.value.find(r => r.id === id)
+    const passed = new Set(route?.highlights.map(h => h.id) ?? [])
+    const byId = new Map(nearby.value.filter(h => !passed.has(h.id)).map(h => [h.id, h]))
+    for (const h of highlights) if (!passed.has(h.id) && !byId.has(h.id)) byId.set(h.id, h)
+    nearby.value = [...byId.values()].slice(0, NEARBY_CAP)
+  }
+
+  /** At most this many rings at once: beyond it the map is a carpet of them. */
+  const NEARBY_CAP = 600
+  /** Komoot is asked for at most this radius (km); a wider view is covered from its centre. */
+  const VIEW_RADIUS_MAX_KM = 15
+
+  /**
+   * The highlights in the part of the map being looked at while editing, added to the rings, so
+   * a route dragged away from where it was still has landmarks around it. A view inside one
+   * already loaded is not asked again.
+   */
+  async function loadNearbyInView(view: { lat: number; lng: number; radiusKm: number }) {
+    const id = editingId.value
+    if (id === null) return
+    const radiusKm = Math.min(view.radiusKm, VIEW_RADIUS_MAX_KM)
+    const kmBetween = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => {
+      const r = Math.PI / 180
+      return 6371 * Math.hypot((b.lng - a.lng) * r * Math.cos(((a.lat + b.lat) / 2) * r), (b.lat - a.lat) * r)
+    }
+    if (covered.some(c => kmBetween(c, view) + radiusKm <= c.radiusKm)) return
+    covered.push({ lat: view.lat, lng: view.lng, radiusKm })
+    try {
+      const { highlights } = await getNearbyHighlights(id, { lat: view.lat, lng: view.lng, radiusKm })
+      if (editingId.value === id) { mergeNearby(id, highlights); nearbyFailed.value = false }
+    } catch (err) {
+      covered = covered.filter(c => c.lat !== view.lat || c.lng !== view.lng)
+      if (editingId.value === id) nearbyFailed.value = true
+      console.warn('[Routes] highlights in view not loaded:', err)
+    }
   }
 
   function putSaved(route: PlannedRoute) {
@@ -208,15 +303,13 @@ export const useRoutesStore = defineStore('routes', () => {
   }
 
   /** The line grabbed at `from` and dropped at `to`. */
-  const reshape = async (id: number, from: { lat: number; lng: number }, to: { lat: number; lng: number }) => {
+  const reshape = async (id: number, change: RouteEditChange) => {
     let wasInGarmin = false
     const result = await withBusy(id, 'edit', async () => {
-      const data = await postReshapeRoute(id, from, to)
+      const data = await postReshapeRoute(id, change)
       putSaved(data.route)
       wasInGarmin = data.wasInGarmin
-      const next = new Set(undoable.value)
-      if (data.canUndo) next.add(id); else next.delete(id)
-      undoable.value = next
+      history.value = { ...history.value, [id]: { canUndo: data.canUndo, canRedo: data.canRedo } }
       // What the new line passes is no longer "nearby".
       const passed = new Set(data.route.highlights.map(h => h.id))
       nearby.value = nearby.value.filter(h => !passed.has(h.id))
@@ -224,21 +317,20 @@ export const useRoutesStore = defineStore('routes', () => {
     return { ...result, wasInGarmin }
   }
 
-  const undoEdit = (id: number) => withBusy(id, 'edit', async () => {
-    const data = await postUndoRouteEdit(id)
+  /** Undo or redo a hand edit. */
+  const stepEdit = (id: number, direction: 'undo' | 'redo') => withBusy(id, 'edit', async () => {
+    const data = await postStepRouteEdit(id, direction)
     putSaved(data.route)
-    const next = new Set(undoable.value)
-    next.delete(id)
-    undoable.value = next
+    history.value = { ...history.value, [id]: { canUndo: data.canUndo, canRedo: data.canRedo } }
     if (editingId.value === id) void startEdit(id)
-  }, 'The edit could not be undone.')
+  }, direction === 'undo' ? 'The change could not be undone.' : 'The change could not be redone.')
 
-  /** A route's undo step is gone (sent to Garmin, or deleted): the backend dropped it too. */
+  /** A route's history is gone (sent to Garmin, or deleted): the backend dropped it too. */
   function forgetUndo(id: number) {
-    if (!undoable.value.has(id)) return
-    const next = new Set(undoable.value)
-    next.delete(id)
-    undoable.value = next
+    if (!(id in history.value)) return
+    const next = { ...history.value }
+    delete next[id]
+    history.value = next
   }
 
   /** What the AI made of the last custom wish, for the toast. */
@@ -252,6 +344,7 @@ export const useRoutesStore = defineStore('routes', () => {
   const rework = (id: number, adjust: RouteAdjustment, wish?: string) => withBusy(id, 'rework', async () => {
     reworkSummary.value = null
     reworkUnchanged.value = false
+    stopEdit()
     generating.value = true
     progress.value = { step: 'routing', done: 0, total: 1 }
     const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
@@ -313,11 +406,11 @@ export const useRoutesStore = defineStore('routes', () => {
   }
 
   return {
-    suggestions, saved, prefs, limits, loaded,
-    start, type, distanceKm, count, wishes, adventure,
+    suggestions, saved, prefs, limits, loaded, effortScale,
+    start, type, distanceKm, count, wishes, adventure, effort, chooseEffort,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
-    editingId, nearby, undoable, startEdit, stopEdit, reshape, undoEdit,
+    editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, stepEdit, loadNearbyInView,
     load, generate, save, rework, remove, sendToGarmin, setHome, setTab
   }
 })

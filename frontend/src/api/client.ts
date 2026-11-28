@@ -303,17 +303,30 @@ export const postReworkRoute = (id: number, adjust: RouteAdjustment, adventure: 
     body: JSON.stringify({ adjust, adventure, wish })
   })
 
-export const postReshapeRoute = (id: number, from: { lat: number; lng: number }, to: { lat: number; lng: number }) =>
-  request<{ route: PlannedRoute; canUndo: boolean; wasInGarmin: boolean }>(`/api/routes/${id}/reshape`, {
+/** A hand edit: the line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. */
+export interface RouteEditChange {
+  from?: { lat: number; lng: number }
+  moveIndex?: number
+  to: { lat: number; lng: number }
+}
+
+export const postReshapeRoute = (id: number, change: RouteEditChange) =>
+  request<{ route: PlannedRoute; canUndo: boolean; canRedo: boolean; wasInGarmin: boolean }>(`/api/routes/${id}/reshape`, {
     method: 'POST',
-    body: JSON.stringify({ from, to })
+    body: JSON.stringify(change)
   })
 
-export const postUndoRouteEdit = (id: number) =>
-  request<{ route: PlannedRoute; canUndo: boolean }>(`/api/routes/${id}/undo-edit`, { method: 'POST' })
+/** Undo or redo a hand edit. */
+export const postStepRouteEdit = (id: number, direction: 'undo' | 'redo') =>
+  request<{ route: PlannedRoute; canUndo: boolean; canRedo: boolean }>(`/api/routes/${id}/${direction}-edit`, { method: 'POST' })
 
-export const getNearbyHighlights = (id: number) =>
-  request<{ highlights: RouteHighlight[] }>(`/api/routes/${id}/nearby`)
+/** Highlights a route does not pass: along it, or in a view (centre and radius) while editing. */
+export const getNearbyHighlights = (id: number, view?: { lat: number; lng: number; radiusKm: number }) =>
+  request<{ highlights: RouteHighlight[] }>(
+    view
+      ? `/api/routes/${id}/nearby?lat=${view.lat.toFixed(5)}&lng=${view.lng.toFixed(5)}&radiusKm=${view.radiusKm.toFixed(2)}`
+      : `/api/routes/${id}/nearby`
+  )
 
 export const deleteRoute = (id: number) =>
   request<{ success: true }>(`/api/routes/${id}`, { method: 'DELETE' })
