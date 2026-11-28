@@ -92,7 +92,7 @@ Popular is not the same as worth riding. Garmin's popularity routing finds the e
 - **Send to Garmin or download a GPX**, with the highlights as waypoints
 
 <p align="center">
-  <img width="968" src="docs/route-planner.png" alt="The route planner: a gravel loop around the Utrechtse Heuvelrug with its highlights, training fit and elevation profile" />
+  <img width="968" height="732" alt="route-planner" src="https://github.com/user-attachments/assets/2e78ef05-9d81-476b-901d-3e4a995ee475" />
 </p>
 
 > The routing and highlight data come from Garmin's and Komoot's own (undocumented) web services. Only coordinates are sent to Komoot; the AI gets highlight names and distances, never your start location.
