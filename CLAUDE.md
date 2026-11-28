@@ -334,7 +334,7 @@ mirrors the same two functions purely to give an actionable message before the r
 | `ftp_watts` / `ftp_source` | FTP in use and where it came from: `'garmin'` (follows Garmin on every sync) or `'manual'`. Absent = not set. See "Power meter" |
 | `garmin_ftp` | The FTP Garmin last reported, kept even when the athlete overrode it, so the form can offer it |
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | The athlete's age, stored as a birth date (`age.service.ts`). Same pattern as FTP: follows Garmin's `userData.birthDate` (`'garmin'`) until the athlete types an age (`'manual'`, stored as 1 Jan of this year − age); an empty field or Garmin's own age follows Garmin again. Prompt: an `ATHLETE: N years old` line (empty when unknown) and the AGE bullet in `calibration.md`: from ~50 two days without Threshold/VO2Max/Sprint between such sessions, never fewer quality sessions, never zones or readiness |
-| `route_prefs` | Route planner: JSON `{ home, last }`. `home` is the start the planner opens at, `last` the last request (start, distance, type, count, adventure). Re-validated on read (`getRoutePrefs()`) |
+| `route_prefs` | Route planner: JSON `{ home, last, form }`. `home` is the start the planner opens at, `last` the last request (start, distance, type, count, adventure), `form` the form's choices as last left (type, distance, count, adventure), saved as they change (`POST /api/routes/form`, debounced) so the planner opens the way it was left; 5 AI routes until the athlete chooses. Re-validated on read (`getRoutePrefs()`) |
 
 ---
 
@@ -421,13 +421,20 @@ POST   /api/routes/generate                 ← { start: {lat,lng,label}, distan
                                                  adventure? }
                                                → answers when the batch is stored: { suggestions[], prefs, notice }.
                                                409 while one is running, 422 when the area has too few highlights
+POST   /api/routes/form                     ← { type, distanceKm, count, adventure } → remembered form choices
 POST   /api/routes/home                     ← { home: {lat,lng,label} | null }
 GET    /api/routes/places?q=&lat=&lng=      ← place search (Photon), nearest to lat/lng first
 GET    /api/routes/place-name?lat=&lng=     ← a name for a point picked on the map
 POST   /api/routes/:id/save                 ← keep a suggestion (status 'saved')
-POST   /api/routes/:id/rework               ← { adjust: 'unpaved'|'paved'|'highlights'|'shorter'|'longer', adventure? }
-                                               → { route }: a suggestion is replaced in place, a saved route
-                                               stays and the new version joins the suggestions
+POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highlights|shorter|longer|custom, adventure?, wish? }
+                                               → { route, summary, unchanged } (summary: what the AI made of a custom
+                                               wish; unchanged: the wish was one it cannot act on, route left as is).
+                                               A suggestion is replaced in place, a saved route stays and the new
+                                               version joins the suggestions
+POST   /api/routes/:id/reshape              ← saved routes: { from: {lat,lng}, to: {lat,lng} } → { route, canUndo, wasInGarmin }
+POST   /api/routes/:id/undo-edit            ← puts back the line from before the last reshape (one step, this session;
+                                               dropped once the route is sent to Garmin or deleted)
+GET    /api/routes/:id/nearby               ← { highlights[] } within 2.5 km of the route that it does not pass
 DELETE /api/routes/:id                      ← remove a suggestion or a saved route (a Garmin course stays in Garmin)
 GET    /api/routes/:id/gpx                  ← the route as a GPX download, highlights as waypoints
 POST   /api/routes/:id/send-to-garmin       ← saves it as a private Garmin course; also marks it saved.
@@ -1218,6 +1225,16 @@ lost half the highlights; now 63.0 for 63 with more). The first version rebuilt 
 chosen highlights alone and turned a 52 km loop into a different 31 km one. A suggestion is replaced in
 place; a saved route stays and the new version joins the suggestions. One naming call per rework.
 
+**Custom rework** (`adjust: 'custom'`, `wish` ≤ 200 chars, the last block of the Rework dialog): the AI reads the
+wish (`prompts/routes/rework-system.md`, `interpretWish()`) and answers only in the knobs the planner has: a
+`change` (unpaved / paved / highlights / none), a `distanceKm`, highlight ids to `include` and to `avoid`, and a
+one-sentence `summary` the toast shows, which says plainly what it cannot do (traffic, for one). Code checks every
+id and number. Avoided highlights leave the pool, anchors near them go; included ones become stops, and a wish
+that adds places or changes the distance is refitted like a generated loop (`fitLoop()`), with the anchor path
+as a second opinion when that rides road twice. Tested: "via de Regte Heide in plaats van langs het kanaal",
+"rond de 40 km en meer bos". The prompt tells the AI to avoid every highlight of the area a "via X instead of Y"
+wish leaves: the first answer avoided two and the route rode both areas.
+
 **Distance is settled last** (`settleDistance()`): a finished loop outside 95-108% of the asked distance is held
 by anchors on its own line plus every highlight stop and scaled about the start (`fitAnchors()`, aiming within
 5%: stopping inside the fitting's 10% left road routes at 51-58 km for 60, all short); the new line is only
@@ -1237,6 +1254,23 @@ and routes again (a "more unpaved" rework had 4.1 km twice before that).
 and clustering, stubs (in and back within 20 m), road twice by the rule above, dots more than 60 m off the line,
 and reach / roundness / wiggle against the athlete's own tracks. On 28 Nov 2026 a gravel batch from home measured
 0 stubs, 0 road twice, 0 dots off the line, 44-53 km for 50, 30-56% unpaved, wiggle 1.29-1.45 (athlete 1.30-1.48).
+
+**Editing a saved route by hand** ("Edit" on a saved route's card; suggestions have "Rework" instead): the map
+goes into edit mode, the line can be grabbed anywhere and dropped on another road (`RouteMap.vue` `startDrag()`,
+a dashed guide while dragging), and a drop within 22 px of a ring snaps to that highlight. The rings are the
+Komoot highlights within 2.5 km that the route does not pass (`GET /api/routes/:id/nearby`, densest first, at
+most 150): the athlete steers by them. `POST /api/routes/:id/reshape { from, to }` reroutes 1.5 km either side
+of the grab point through the drop point (Komoot's profile for the type, Garmin as fallback) and keeps the rest
+of the line exactly; no stub is cut and no rule applied, the athlete's choice wins. Distance, climbing, surface
+(kept part at the old mix plus the new stretch) and the highlights passed are measured again; name and
+description stay; a Garmin course link is dropped (that course is now the old version, and the toast says so).
+One step of undo per route (`POST /api/routes/:id/undo-edit`, in memory, lost on restart, dropped when the
+route is sent to Garmin: undoing then would put back the old course link and orphan the new course). The view stays put
+while editing.
+
+**Map controls**: Map / Cycling, then Highlights (dots and rings, can be in the way), Km (marks every 5 km,
+10 beyond 60 km, on by default) and Popularity. The start is a dark pin with a white flag: as a blue dot it read
+as one more route point.
 
 **Effort** (`routeEffort()`, on read with the riding time): the route's riding time against the athlete's
 rides of the last 90 days: easy ≤ 0.75 × their median ride, moderate ≤ 1.15 ×, hard up to their longest,

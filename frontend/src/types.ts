@@ -358,9 +358,13 @@ export interface PlannedRoute {
   garminSyncedAt: string | null
 }
 
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean }
+
 export interface RoutePrefs {
   home: RoutePlace | null
   last: { start: RoutePlace; distanceKm: number; type: RouteType; count: number; adventure?: boolean } | null
+  /** The form as it was last left, generated or not. */
+  form?: RouteForm | null
 }
 
 export interface RouteProgress {

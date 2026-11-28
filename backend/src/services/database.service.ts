@@ -978,6 +978,38 @@ export const rewriteSuggestedRoute = (id: number, route: NewPlannedRoute): boole
   db.prepare(`UPDATE planned_route SET ${ROUTE_COLUMNS.map(c => `${c} = @${c}`).join(', ')} WHERE id = @id AND status = 'suggested'`)
     .run({ ...routeParams(route, new Date().toISOString()), id }).changes > 0;
 
+/** What changes when the athlete reshapes a route by hand: the line and everything measured on it. */
+export interface RouteLineUpdate {
+  geometry: Array<[number, number, number]>;
+  distanceKm: number;
+  elevationUp: number;
+  elevationDown: number;
+  surfaces: Record<string, number> | null;
+  highlights: RouteHighlight[];
+  highlightCount: number;
+  highlightsPer10Km: number;
+  garminCourseId: string | null;
+  garminSyncedAt: string | null;
+  /** Share of the line never ridden before, measured again on the new line; null when unknown. */
+  newShare: number | null;
+}
+
+/**
+ * A route's line replaced in place, saved or not (a hand edit, or undoing one). The Garmin course
+ * fields are written as given: an edited line is no longer the course in Garmin.
+ */
+export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
+  db.prepare(`UPDATE planned_route SET geometry = @geometry, distanceKm = @distanceKm, elevationUp = @elevationUp,
+      elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
+      highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
+      newShare = @newShare WHERE id = @id`)
+    .run({
+      id, geometry: JSON.stringify(u.geometry), distanceKm: u.distanceKm, elevationUp: u.elevationUp,
+      elevationDown: u.elevationDown, surfaces: u.surfaces ? JSON.stringify(u.surfaces) : null,
+      highlights: JSON.stringify(u.highlights), highlightCount: u.highlightCount, highlightsPer10Km: u.highlightsPer10Km,
+      garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare
+    }).changes > 0;
+
 /** Keep a suggestion. Returns false when the id does not exist. */
 export const savePlannedRoute = (id: number): boolean =>
   db.prepare(`UPDATE planned_route SET status = 'saved', savedAt = COALESCE(savedAt, ?) WHERE id = ?`)

@@ -13,8 +13,8 @@ WHAT YOU CAN CHANGE
   - "none": none of these.
 - distanceKm: a new length in km when the wish asks for one ("about 40 km", "a bit longer"), else null. "A bit" is about a fifth.
 - include: ids from HIGHLIGHTS the route should go through, when the wish names a place or an area ("via the Regte Heide", "past a lake"). Use only ids from HIGHLIGHTS; at most 6. Choose by name and position; when the wish names an area, pick its highlights that lie close together.
-- avoid: ids from the CURRENT ROUTE or HIGHLIGHTS the route should no longer pass ("not through the town", "skip the canal").
-- summary: one sentence, in English, telling the rider what will be done, in plain words. When part of the wish is something the planner cannot do (for instance avoiding busy roads, or anything about the weather), say so honestly in the same sentence.
+- avoid: ids from the CURRENT ROUTE or HIGHLIGHTS the route should no longer pass ("not through the town", "skip the canal"). When the wish moves the route to another area ("via X instead of Y"), list every highlight of the CURRENT ROUTE that belongs to the part it leaves, not just one or two: whatever stays in the route still has to be ridden to, and a route that keeps both areas rides the long way between them.
+- summary: one sentence, in English, telling the rider what will be done, in plain words. Only when the wish itself asks for something the planner cannot do (for instance avoiding busy roads: it does not know traffic), say so honestly in the same sentence; do not mention limits the wish did not touch.
 
 Keep the route recognisable: change what the wish asks and nothing else. An empty include and avoid, change "none" and distanceKm null is a valid answer when the wish cannot be translated; the summary then says why.
 

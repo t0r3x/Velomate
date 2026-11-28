@@ -5,7 +5,9 @@ import {
 } from './services/database.service';
 import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
-  buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS, withEstimatesAll,
+  sanitizeForm, setRouteForm,
+  buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
+  reshapeRoute, undoRouteEdit, canUndoEdit, forgetRouteEdit, nearbyHighlights, withEstimatesAll,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
@@ -73,10 +75,57 @@ routePlannerRouter.post('/api/routes/:id/rework', async (req: Request, res: Resp
   if (!ROUTE_ADJUSTMENTS.includes(adjust)) return res.status(400).json({ error: 'Unknown adjustment.' });
   const wish = typeof req.body?.wish === 'string' && req.body.wish.trim() ? req.body.wish.trim().slice(0, MAX_REWORK_NOTE_CHARS) : null;
   try {
-    const { route, summary } = await reworkRoute(id, adjust as RouteAdjustment, req.body?.adventure === true, wish);
-    res.json({ route, summary });
+    const { route, summary, unchanged } = await reworkRoute(id, adjust as RouteAdjustment, req.body?.adventure === true, wish);
+    res.json({ route, summary, unchanged: unchanged === true });
   } catch (err: any) {
     fail(res, err, 'The route could not be reworked.');
+  }
+});
+
+/** The form's choices as the athlete changes them, so the planner opens the way it was left. */
+routePlannerRouter.post('/api/routes/form', (req: Request, res: Response) => {
+  const form = sanitizeForm(req.body);
+  if (!form) return res.status(400).json({ error: 'Those choices are not valid.' });
+  res.json({ prefs: setRouteForm(form) });
+});
+
+/**
+ * A hand edit of a saved route: the line grabbed at `from` and dropped at `to`. Answers with the
+ * route as it is now and whether the edit can be undone.
+ */
+routePlannerRouter.post('/api/routes/:id/reshape', async (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  if (route.status !== 'saved') return res.status(400).json({ error: 'Save the route first, then edit it.' });
+  const from = parseCoord(req.body?.from?.lat, req.body?.from?.lng);
+  const to = parseCoord(req.body?.to?.lat, req.body?.to?.lng);
+  if (!from || !to) return res.status(400).json({ error: 'Invalid coordinates.' });
+  try {
+    const edited = await reshapeRoute(route.id, from, to);
+    res.json({ route: edited, canUndo: canUndoEdit(route.id), wasInGarmin: !!route.garminCourseId });
+  } catch (err: any) {
+    fail(res, err, 'The route could not be changed.');
+  }
+});
+
+/** Highlights near a route that it does not pass, shown while editing it. */
+routePlannerRouter.get('/api/routes/:id/nearby', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(404).json({ error: 'Route not found.' });
+  try {
+    res.json({ highlights: await nearbyHighlights(id) });
+  } catch (err: any) {
+    fail(res, err, 'Highlights nearby could not be loaded.');
+  }
+});
+
+routePlannerRouter.post('/api/routes/:id/undo-edit', (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  try {
+    res.json({ route: undoRouteEdit(route.id), canUndo: false });
+  } catch (err: any) {
+    fail(res, err, 'The edit could not be undone.');
   }
 });
 
@@ -114,6 +163,7 @@ routePlannerRouter.delete('/api/routes/:id', (req: Request, res: Response) => {
   const route = routeFromParam(req, res);
   if (!route) return;
   deletePlannedRoute(route.id);
+  forgetRouteEdit(route.id);
   res.json({ success: true });
 });
 
@@ -141,6 +191,8 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
     // A course in Garmin belongs to a route worth keeping: sending one saves it too.
     savePlannedRoute(route.id);
     markPlannedRouteSynced(route.id, courseId);
+    // The course is this line now: undoing the edit would put back the old course link.
+    forgetRouteEdit(route.id);
     const sent = getPlannedRoute(route.id);
     res.json({ route: sent && withEstimates(sent), alreadySent: false });
   } catch (err: any) {

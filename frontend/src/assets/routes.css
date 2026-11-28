@@ -350,16 +350,51 @@
 
 .rp-hl { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 2; stroke-opacity: 1; cursor: pointer; }
 .rp-hl.is-chosen { fill: var(--primary-color); stroke: var(--rp-casing); }
+/* Editing: highlights beside the route as rings (white rim, dark see-through fill), readable on
+   both maps and unlike the route's own dots; the line can be grabbed; the drag shows a guide. */
+.rp-hl-near { fill: #0f172a; fill-opacity: 0.35; stroke: #f8fafc; stroke-width: 2.5; stroke-opacity: 1; cursor: pointer; }
+.rp-line-grab { stroke: transparent; fill: none; cursor: grab; }
+.rp-map.is-editing .rp-line.is-selected { stroke-dasharray: none; }
+.rp-drag-guide { stroke: var(--primary-color); stroke-width: 2; stroke-dasharray: 6 6; fill: none; }
+.rp-drag-icon span { display: block; width: 16px; height: 16px; background: #fff; border: 3px solid var(--primary-color); border-radius: 50%; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); }
+.rp-edit-note .rp-link { margin-left: 0.35rem; }
 .rp-hover { fill: var(--rp-casing); fill-opacity: 1; stroke: var(--primary-color); stroke-width: 3; stroke-opacity: 1; }
 
-.rp-start-icon span {
-  display: block;
-  width: 22px;
-  height: 22px;
-  background: var(--primary-color);
+/* The start: a dark pin with a white flag and a white rim. Dark and white read on the darkened
+   standard map and on the light cycling map alike, and neither is the route's blue. */
+.rp-start-pin {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  background: #111827;
   border: 3px solid #fff;
-  border-radius: 50%;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.rp-start-pin i { transform: rotate(45deg); color: #fff; font-size: 13px; }
+
+/* Kilometre marks: a small label on the line, readable on either map. */
+.rp-km-icon { pointer-events: none; }
+.rp-km {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 16px;
+  padding: 0 4px;
+  font-family: var(--font-numeric);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  color: #111827;
+  background: #fff;
+  border: 1px solid rgba(17, 24, 39, 0.5);
+  border-radius: var(--radius-pill);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 .rp-arrow-icon { display: flex; align-items: center; justify-content: center; font-size: 8px; color: var(--rp-casing); pointer-events: none; }
 

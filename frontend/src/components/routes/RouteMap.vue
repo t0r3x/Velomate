@@ -2,7 +2,7 @@
   <!-- The planner's map. Leaflet owns everything inside .rp-map-canvas; Vue only renders the
        controls on top of it. Colours come from CSS (class names on the paths), never from
        Leaflet options: a path option becomes an SVG attribute, where var() does not work. -->
-  <div class="rp-map" :class="{ 'is-picking': picking, 'on-light': !mapIsDark }">
+  <div class="rp-map" :class="{ 'is-picking': picking, 'is-editing': editing, 'on-light': !mapIsDark }">
     <div ref="canvas" class="rp-map-canvas"></div>
 
     <div class="rp-map-controls">
@@ -15,6 +15,16 @@
         >{{ b.label }}</button>
       </div>
       <button
+        type="button" class="rp-map-btn" :class="{ 'is-active': showHighlights }" :aria-pressed="showHighlights"
+        title="Komoot highlights on and beside the selected route"
+        @click="showHighlights = !showHighlights"
+      >Highlights</button>
+      <button
+        type="button" class="rp-map-btn" :class="{ 'is-active': kmMarks }" :aria-pressed="kmMarks"
+        title="Kilometre marks along the selected route"
+        @click="kmMarks = !kmMarks"
+      >Km</button>
+      <button
         type="button" class="rp-map-btn" :class="{ 'is-active': heatmap }" :aria-pressed="heatmap"
         title="Where Garmin riders of this bike type ride most"
         @click="heatmap = !heatmap"
@@ -22,6 +32,8 @@
     </div>
 
     <div v-if="picking" class="rp-map-hint">Click the map to set the start</div>
+    <div v-else-if="busy" class="rp-map-hint"><i class="fa-solid fa-spinner fa-spin"></i> Rerouting</div>
+    <div v-else-if="editing" class="rp-map-hint">Drag the line to another road · drop it on a ring to pass that highlight</div>
   </div>
 </template>
 
@@ -43,12 +55,20 @@ const props = defineProps<{
   type: RouteType
   /** A point of the selected route to mark (the elevation profile's hover). */
   hover: { lat: number; lng: number } | null
+  /** The selected route is a saved one being edited: its line can be dragged. */
+  editing?: boolean
+  /** Highlights near the route being edited, shown as rings to steer by. */
+  nearby?: RouteHighlight[]
+  /** An edit is being routed. */
+  busy?: boolean
 }>()
 
 const emit = defineEmits<{
   select: [id: number]
   /** The athlete chose a start on the map: a click while picking, a right-click, or a drag of the marker. */
   pick: [point: { lat: number; lng: number }]
+  /** The line was grabbed at `from` and dropped at `to`. */
+  reshape: [change: { from: { lat: number; lng: number }; to: { lat: number; lng: number } }]
 }>()
 
 type BaseId = 'standard' | 'cycling'
@@ -60,6 +80,10 @@ const BASES: Array<{ id: BaseId; label: string }> = [
 const canvas  = ref<HTMLElement | null>(null)
 const base    = ref<BaseId>('standard')
 const heatmap = ref(false)
+/** Kilometre marks along the selected route: on until switched off, as the athlete asked. */
+const kmMarks = ref(true)
+/** Highlight dots and the rings beside the route; they can be in the way. */
+const showHighlights = ref(true)
 /** Whether the tiles on screen are dark: the overlay colours (routes.css) follow the map. */
 const mapIsDark = ref(true)
 
@@ -121,11 +145,13 @@ function applyHeatmap() {
   }).addTo(map)
 }
 
+// A pin with a flag, not one more dot: as a blue dot it read as just another point on the
+// route, the same colour as the line and the highlights. The tip sits on the start.
 const startIcon = L.divIcon({
   className: 'rp-start-icon',
-  html: '<span></span>',
-  iconSize: [22, 22],
-  iconAnchor: [11, 11]
+  html: '<span class="rp-start-pin"><i class="fa-solid fa-flag"></i></span>',
+  iconSize: [34, 42],
+  iconAnchor: [17, 40]
 })
 
 function applyStart() {
@@ -150,6 +176,39 @@ function applyStart() {
   if (props.routes.length === 0 && (map.getZoom() < 11 || !map.getBounds().pad(-0.2).contains(at))) {
     map.setView(at, Math.max(map.getZoom(), 12))
   }
+}
+
+/**
+ * Kilometre marks along a route: every 5 km up to 60 km, every 10 km beyond, so a long route
+ * does not turn into a row of labels. Measured on the stored line.
+ */
+function kmMarksFor(route: PlannedRoute): L.Marker[] {
+  const g = route.geometry
+  const step = route.distanceKm > 60 ? 10 : 5
+  const rad = Math.PI / 180
+  const out: L.Marker[] = []
+  let along = 0
+  let next = step
+  for (let i = 1; i < g.length; i++) {
+    const [lat1, lng1] = g[i - 1]
+    const [lat2, lng2] = g[i]
+    const h = Math.sin(((lat2 - lat1) * rad) / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(((lng2 - lng1) * rad) / 2) ** 2
+    const seg = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)))
+    while (seg > 0 && along + seg >= next && next < route.distanceKm - step / 3) {
+      const t = (next - along) / seg
+      const at: L.LatLngTuple = [lat1 + t * (lat2 - lat1), lng1 + t * (lng2 - lng1)]
+      const label = document.createElement('span')
+      label.className = 'rp-km'
+      label.textContent = String(next)
+      out.push(L.marker(at, {
+        interactive: false, keyboard: false,
+        icon: L.divIcon({ className: 'rp-km-icon', html: label, iconSize: [24, 16], iconAnchor: [12, 8] })
+      }))
+      next += step
+    }
+    along += seg
+  }
+  return out
 }
 
 /** A few arrowheads along the line: a loop reads differently clockwise and anticlockwise. */
@@ -184,7 +243,7 @@ function tipText(text: string): HTMLElement {
 }
 
 /** Popup content is built as DOM nodes: highlight names come from Komoot and are not markup. */
-function highlightPopup(h: RouteHighlight): HTMLElement {
+function highlightPopup(h: RouteHighlight, beside = false): HTMLElement {
   const el = document.createElement('div')
   el.className = 'rp-popup'
   if (h.imageUrl) {
@@ -201,7 +260,10 @@ function highlightPopup(h: RouteHighlight): HTMLElement {
   el.appendChild(name)
   const meta = document.createElement('div')
   meta.className = 'rp-popup-meta'
-  meta.textContent = `${h.kind === 'segment' ? `Segment, ${h.lengthKm.toFixed(1)} km` : 'Point'} at km ${h.atKm.toFixed(1)}`
+  const what = h.kind === 'segment' ? `Segment, ${h.lengthKm.toFixed(1)} km` : 'Point'
+  meta.textContent = beside
+    ? `${what}, not on the route${h.close ? `; ${h.close} other${h.close === 1 ? '' : 's'} within 500 m` : ''}`
+    : `${what} at km ${h.atKm.toFixed(1)}`
   el.appendChild(meta)
   const link = document.createElement('a')
   link.href = `https://www.komoot.com/highlight/${h.id}`
@@ -234,15 +296,35 @@ function drawRoutes() {
     L.polyline(line, { className: 'rp-line-casing', interactive: false }).addTo(routeLayer)
     L.polyline(line, { className: 'rp-line is-selected', interactive: false }).addTo(routeLayer)
     arrowsFor(selected).forEach(m => m.addTo(routeLayer))
+    if (kmMarks.value) kmMarksFor(selected).forEach(m => m.addTo(routeLayer))
+    // Editing: a wide grab line on top, pressed and dragged to move the route.
+    if (props.editing) {
+      L.polyline(line, { className: 'rp-line-grab', weight: 18 })
+        .on('mousedown', e => startDrag(e as L.LeafletMouseEvent))
+        .addTo(routeLayer)
+    }
 
-    for (const h of selected.highlights) {
+    // Rings for the highlights beside the route while editing, under the route's own dots.
+    if (props.editing && showHighlights.value) {
+      for (const h of props.nearby ?? []) {
+        L.circleMarker([h.lat, h.lng], { radius: (h.close ?? 0) >= 2 ? 7 : 5, className: 'rp-hl-near' })
+          .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
+          .bindPopup(() => highlightPopup(h, true), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
+          .addTo(highlightLayer)
+      }
+    }
+
+    for (const h of showHighlights.value ? selected.highlights : []) {
       L.circleMarker([h.lat, h.lng], { radius: h.chosen ? 6 : 4.5, className: h.chosen ? 'rp-hl is-chosen' : 'rp-hl' })
         .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
         .bindPopup(() => highlightPopup(h), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
         .addTo(highlightLayer)
     }
 
+    // While editing, the view stays where the athlete is working: a new line after each drag
+    // would otherwise zoom out to the whole route.
     const key = `${selected.id}:${selected.geometry.length}`
+    if (props.editing && fittedTo?.startsWith(`${selected.id}:`)) fittedTo = key
     if (fittedTo !== key) {
       fittedTo = key
       map.fitBounds(L.latLngBounds(line), { padding: [48, 48] })
@@ -250,6 +332,60 @@ function drawRoutes() {
   } else {
     fittedTo = null
   }
+}
+
+// ── Dragging the line (editing a saved route) ──
+
+const dragIcon = L.divIcon({ className: 'rp-drag-icon', html: '<span></span>', iconSize: [16, 16], iconAnchor: [8, 8] })
+/** A drop within this many pixels of a ring lands on that highlight. */
+const SNAP_PX = 22
+/** Shorter than this a drag was a click, and nothing changes. */
+const MIN_DRAG_PX = 8
+
+function startDrag(e: L.LeafletMouseEvent) {
+  if (!map || props.busy) return
+  // stop() on a Leaflet event only stops it reaching the map; the DOM mousedown's default
+  // (starting a text selection across the page while dragging) needs the original event.
+  L.DomEvent.stop(e)
+  L.DomEvent.preventDefault(e.originalEvent)
+  const m = map
+  m.dragging.disable()
+  const from = e.latlng
+  const ghost = L.marker(from, { icon: dragIcon, interactive: false, keyboard: false }).addTo(m)
+  const guide = L.polyline([from, from], { className: 'rp-drag-guide', interactive: false }).addTo(m)
+  let done = false
+  const move = (ev: L.LeafletMouseEvent) => {
+    ghost.setLatLng(ev.latlng)
+    guide.setLatLngs([from, ev.latlng])
+  }
+  const finish = (to: L.LatLng | null) => {
+    if (done) return
+    done = true
+    m.off('mousemove', move)
+    m.off('mouseup', up)
+    document.removeEventListener('mouseup', outside)
+    m.dragging.enable()
+    ghost.remove()
+    guide.remove()
+    if (!to) return
+    // Snap to a ring: the athlete steers by the highlights.
+    const p = m.latLngToContainerPoint(to)
+    let snap: RouteHighlight | null = null
+    let best = SNAP_PX
+    for (const h of showHighlights.value ? props.nearby ?? [] : []) {
+      const d = m.latLngToContainerPoint([h.lat, h.lng]).distanceTo(p)
+      if (d < best) { best = d; snap = h }
+    }
+    const target = snap ? L.latLng(snap.lat, snap.lng) : to
+    if (m.latLngToContainerPoint(from).distanceTo(m.latLngToContainerPoint(target)) < MIN_DRAG_PX) return
+    emit('reshape', { from: { lat: from.lat, lng: from.lng }, to: { lat: target.lat, lng: target.lng } })
+  }
+  const up = (ev: L.LeafletMouseEvent) => finish(ev.latlng)
+  // Let go outside the map: the drag is cancelled.
+  const outside = () => setTimeout(() => finish(null), 0)
+  m.on('mousemove', move)
+  m.on('mouseup', up)
+  document.addEventListener('mouseup', outside)
 }
 
 function applyHover() {
@@ -300,6 +436,6 @@ onBeforeUnmount(() => {
 watch(base, applyBase)
 watch([heatmap, () => props.type], applyHeatmap)
 watch(() => props.start, applyStart, { deep: true })
-watch([() => props.routes, () => props.selectedId], drawRoutes)
+watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.nearby], drawRoutes)
 watch(() => props.hover, applyHover)
 </script>

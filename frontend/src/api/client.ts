@@ -22,7 +22,7 @@ import type {
   RoutePrefs,
   RouteProgress,
   RouteRequest,
-  RoutesResponse, RouteAdjustment } from '@/types'
+  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight } from '@/types'
 
 class ApiError extends Error {
   constructor(
@@ -279,6 +279,9 @@ export const postGenerateRoutes = (body: RouteRequest) =>
     body: JSON.stringify(body)
   })
 
+export const postRouteForm = (form: RouteForm) =>
+  request<{ prefs: RoutePrefs }>('/api/routes/form', { method: 'POST', body: JSON.stringify(form) })
+
 export const postRouteHome = (home: RoutePlace | null) =>
   request<{ prefs: RoutePrefs }>('/api/routes/home', { method: 'POST', body: JSON.stringify({ home }) })
 
@@ -295,10 +298,22 @@ export const postSaveRoute = (id: number) =>
   request<{ route: PlannedRoute }>(`/api/routes/${id}/save`, { method: 'POST' })
 
 export const postReworkRoute = (id: number, adjust: RouteAdjustment, adventure: boolean, wish?: string) =>
-  request<{ route: PlannedRoute; summary: string | null }>(`/api/routes/${id}/rework`, {
+  request<{ route: PlannedRoute; summary: string | null; unchanged?: boolean }>(`/api/routes/${id}/rework`, {
     method: 'POST',
     body: JSON.stringify({ adjust, adventure, wish })
   })
+
+export const postReshapeRoute = (id: number, from: { lat: number; lng: number }, to: { lat: number; lng: number }) =>
+  request<{ route: PlannedRoute; canUndo: boolean; wasInGarmin: boolean }>(`/api/routes/${id}/reshape`, {
+    method: 'POST',
+    body: JSON.stringify({ from, to })
+  })
+
+export const postUndoRouteEdit = (id: number) =>
+  request<{ route: PlannedRoute; canUndo: boolean }>(`/api/routes/${id}/undo-edit`, { method: 'POST' })
+
+export const getNearbyHighlights = (id: number) =>
+  request<{ highlights: RouteHighlight[] }>(`/api/routes/${id}/nearby`)
 
 export const deleteRoute = (id: number) =>
   request<{ success: true }>(`/api/routes/${id}`, { method: 'DELETE' })

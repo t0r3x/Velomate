@@ -224,7 +224,9 @@
               v-for="route in store.visible" :key="route.id"
               :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
               :show-type="store.tab === 'saved'" :generating="store.generating"
-              @select="store.selectedId = route.id"
+              :editing="store.editingId === route.id" :can-undo="store.undoable.has(route.id)"
+              @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()" @undo-edit="undoEdit(route)"
+              @select="selectCard(route.id)"
               @save="save(route)" @send="send(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
             />
             <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
@@ -244,7 +246,9 @@
         <RouteMap
           :routes="mapRoutes" :selected-id="store.selectedId" :start="store.start"
           :picking="picking" :type="store.type" :hover="hoverPoint"
-          @select="store.selectedId = $event" @pick="pickOnMap"
+          :editing="store.editingId !== null && store.editingId === store.selectedId"
+          :nearby="store.nearby" :busy="store.editingId !== null && store.busy[store.editingId] === 'edit'"
+          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape"
         />
         <div v-if="store.selected" class="rp-profile-bar">
           <div class="rp-profile-head">
@@ -429,8 +433,37 @@ const REWORK_DONE: Record<RouteAdjustment, string> = {
 async function rework(route: PlannedRoute, adjust: RouteAdjustment, wish?: string) {
   const result = await store.rework(route.id, adjust, wish)
   // For a custom wish the AI's own sentence says what was done, and what could not be.
-  if (result.ok) toast('success', 'Route reworked', store.reworkSummary ?? REWORK_DONE[adjust], store.reworkSummary ? 8000 : undefined)
+  if (result.ok && store.reworkUnchanged) toast('info', 'Route unchanged', store.reworkSummary ?? 'The planner could not act on that wish.', 8000)
+  else if (result.ok) toast('success', 'Route reworked', store.reworkSummary ?? REWORK_DONE[adjust], store.reworkSummary ? 8000 : undefined)
   else if (result.error) toast('error', 'Not reworked', result.error)
+}
+
+// ── Editing a saved route ──────────────────────────────────────────────────────
+
+/** Another route chosen ends the edit of this one. */
+function selectCard(id: number) {
+  if (store.editingId !== null && store.editingId !== id) store.stopEdit()
+  store.selectedId = id
+}
+function selectOnMap(id: number) {
+  selectCard(id)
+}
+
+async function reshape(change: { from: { lat: number; lng: number }; to: { lat: number; lng: number } }) {
+  const id = store.editingId
+  if (id === null) return
+  const result = await store.reshape(id, change.from, change.to)
+  if (result.ok && result.wasInGarmin) {
+    toast('info', 'Route changed', 'The course in Garmin Connect is still the old version. Send it again to replace it there.', 8000)
+  } else if (!result.ok && result.error) {
+    toast('error', 'Not changed', result.error)
+  }
+}
+
+async function undoEdit(route: PlannedRoute) {
+  const result = await store.undoEdit(route.id)
+  if (result.ok) toast('success', 'Change undone', route.name)
+  else if (result.error) toast('error', 'Not undone', result.error)
 }
 
 async function remove(route: PlannedRoute) {

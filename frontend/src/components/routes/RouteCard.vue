@@ -90,7 +90,18 @@
           Save
         </button>
         <a class="btn btn-secondary btn-sm" :href="routeGpxUrl(route.id)" download>GPX</a>
+        <!-- A saved route is edited by hand on the map; a suggestion is reworked by the planner. -->
         <button
+          v-if="route.status === 'saved'"
+          type="button" class="btn btn-secondary btn-sm" :class="{ 'is-active': editing }"
+          :disabled="busy === 'delete' || busy === 'send' || generating" :aria-pressed="editing"
+          @click="editing ? emit('stop-edit') : emit('edit')"
+        >
+          <i v-if="busy === 'edit'" class="fa-solid fa-spinner fa-spin"></i>
+          {{ editing ? 'Done' : 'Edit' }}
+        </button>
+        <button
+          v-else
           type="button" class="btn btn-secondary btn-sm" :disabled="!!busy || generating" @click="adjusting = true"
         >
           <i v-if="busy === 'rework'" class="fa-solid fa-spinner fa-spin"></i>
@@ -115,6 +126,11 @@
           <i class="fa-solid" :class="busy === 'delete' ? 'fa-spinner fa-spin' : 'fa-trash'"></i>
         </button>
       </div>
+      <p v-if="editing" class="rp-card-note rp-edit-note">
+        <i class="fa-solid fa-hand"></i>
+        Drag the line on the map to another road. Drop it on a ring to ride past that highlight.
+        <button v-if="canUndo" type="button" class="rp-link" :disabled="!!busy" @click="emit('undo-edit')">Undo last change</button>
+      </p>
       <ReworkDialog
         :open="adjusting" :route-name="route.name" :saved="route.status === 'saved'"
         @pick="pick" @close="adjusting = false"
@@ -136,13 +152,20 @@ import { EFFORT_LABELS, effortText, formatDuration, formatKm, routeTypeLabel, ro
 const props = defineProps<{
   route: PlannedRoute
   selected: boolean
-  busy?: 'save' | 'send' | 'delete' | 'rework'
+  busy?: 'save' | 'send' | 'delete' | 'rework' | 'edit'
+  /** This saved route is being edited on the map. */
+  editing?: boolean
+  /** Its last hand edit can be undone. */
+  canUndo?: boolean
   /** A generation or another rework is running: one at a time. */
   generating?: boolean
   /** Saved routes mix bike types, a batch of suggestions never does. */
   showType?: boolean
 }>()
-const emit = defineEmits<{ select: []; save: []; send: []; remove: []; rework: [adjust: RouteAdjustment, wish?: string] }>()
+const emit = defineEmits<{
+  select: []; save: []; send: []; remove: []; rework: [adjust: RouteAdjustment, wish?: string]
+  edit: []; 'stop-edit': []; 'undo-edit': []
+}>()
 
 const adjusting = ref(false)
 function pick(adjust: RouteAdjustment, wish?: string) {
