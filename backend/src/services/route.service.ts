@@ -1,6 +1,7 @@
 import {
-  getStoredActivities, getPlannedRoutes, replaceSuggestedRoutes, getSetting, setSetting, getTrackedActivityIds,
-  NewPlannedRoute, PlannedRoute, RouteHighlight, RouteType
+  getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute,
+  getSetting, setSetting, getTrackedActivityIds,
+  NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType
 } from './database.service';
 import { fetchHighlights, routeThrough, Highlight, LatLng, RoutedTour } from './komoot.service';
 import {
@@ -87,23 +88,74 @@ const SPORT_WORDS: Record<string, string> = {
 
 export const MIN_DISTANCE_KM = 10;
 export const MAX_DISTANCE_KM = 250;
-export const MAX_ROUTE_COUNT = 4;
+/**
+ * Up to ten at the athlete's request (it was four). Each route is several rounds of routing
+ * on both engines, three loops at a time, so ten take a few minutes; the form says so.
+ */
+export const MAX_ROUTE_COUNT = 10;
 export const MAX_WISHES_CHARS = 300;
 
 /** Highlights are read out to this share of the target distance from the start. */
-const REACH_SHARE = 0.32;
+const REACH_SHARE = 0.28;
 /**
  * Straight-line distance from the start to the far end of a loop, as a share of its length.
  * A loop out to two points this far apart by 60-90 degrees, on roads a third longer than the
  * straight lines, comes out at the target. At 0.28 the AI's sets ran half as long again and
  * the fitting below had to drop most of what it chose.
  */
-const TURNAROUND_SHARE = 0.23;
+const TURNAROUND_SHARE = 0.19;
 const HIGHLIGHTS_PER_SPORT = 300;
 const SECTOR_NAMES = ['NORTH', 'NORTH-EAST', 'EAST', 'SOUTH-EAST', 'SOUTH', 'SOUTH-WEST', 'WEST', 'NORTH-WEST'];
 /** Per compass direction: this many by Komoot's order, plus this many from the far band. */
 const SECTOR_TOP = 6;
 const SECTOR_FAR = 3;
+/**
+ * A cluster in the athlete's sense: highlights within this of each other (km). Their own
+ * example is the Regte Heide near Goirle, several highlights "vaak binnen 500 m van elkaar".
+ * The first version counted within 1.5 km, and around Tilburg two thirds of all highlights
+ * had three or more such neighbours, so it told a cluster from a scattering hardly at all.
+ */
+const CLUSTER_CORE_KM = 0.5;
+
+/**
+ * What one highlight says about the road, by how many others lie around it. The athlete's own
+ * rule for reading Komoot: "hoe meer highlights in hetzelfde gebied, hoe enthousiaster mensen
+ * zijn; een enkele highlight zonder punten in de buurt is niet veel waard". A neighbour within
+ * 500 m counts fully, one further out up to 1.5 km a tenth. A lone highlight weighs a quarter,
+ * two close neighbours make a full one, a real cluster up to one and a half. At a quarter for
+ * the outer ring, a highlight with nobody within 500 m but twelve within 1.5 km weighed 1.22,
+ * next to 1.42 for one in the middle of the Regte Heide: the 500 m the athlete named hardly
+ * mattered. At a tenth it is 0.81 against 1.33. Used wherever a
+ * line is judged (the stretch comparison, the detours, the ranking), so a road through an area
+ * riders keep recommending pieces of beats one past scattered single points.
+ */
+const densityWeight = (h: { close?: number; around?: number }): number => {
+  const close = h.close ?? 0;
+  const score = close + 0.1 * Math.max(0, (h.around ?? 0) - close);
+  return 0.25 + 1.25 * (1 - Math.exp(-score / 2));
+};
+
+/**
+ * Counts, for every highlight in the pool, the others within CLUSTER_CORE_KM and within
+ * CLUSTER_RADIUS_KM. Counted by name: the same castle recommended by road and touring riders
+ * is one place, not a cluster.
+ */
+const markDensity = (pool: Highlight[]): void => {
+  const named = pool.map(h => ({ h, name: normaliseName(h.name) }));
+  for (const { h, name } of named) {
+    const close = new Set<string>();
+    const around = new Set<string>();
+    for (const o of named) {
+      if (o.h === h || o.name === name || Math.abs(o.h.lat - h.lat) > 0.02) continue;
+      const km = distanceKm(o.h, h);
+      if (km <= CLUSTER_RADIUS_KM) around.add(o.name);
+      if (km <= CLUSTER_CORE_KM) close.add(o.name);
+    }
+    h.close = close.size;
+    h.around = around.size;
+  }
+};
+
 /** Plus this many per direction that sit among the most other highlights. */
 const SECTOR_DENSE = 2;
 /** "Around" a highlight, for counting how many others lie near it (km). */
@@ -113,7 +165,7 @@ const CLUSTER_RADIUS_KM = 1.5;
  * The loop is first fitted to a little under the asked distance, which leaves room for the
  * detours that are added afterwards.
  */
-const FIT_AIM = 0.96;
+const FIT_AIM = 0.88;
 /** Accept a routed loop within this share of the distance it is fitted to. */
 const DISTANCE_TOLERANCE = 0.10;
 const MAX_ROUTING_CALLS = 6;
@@ -128,9 +180,14 @@ const GARMIN_LOOPS_SHOWN = 2;
 /** Two routes sharing more than this much of their line are one route shown twice. */
 const SAME_ROUTE_OVERLAP = 0.65;
 
-/** A highlight counts as passed when the route comes this close to it (metres). */
-const PASS_POINT_M = 120;
-const PASS_SEGMENT_MID_M = 80;
+/**
+ * A highlight counts as passed when the route comes this close to it (metres). Was 120 / 80:
+ * the athlete saw route dots beside the line, and the furthest was "Paadje door stukje bos"
+ * at 107 m, i.e. a path the route does not take, counted and drawn as if it did. Within 60 m
+ * a castle or a viewpoint really is at the roadside, and its dot sits on the line on the map.
+ */
+const PASS_POINT_M = 60;
+const PASS_SEGMENT_MID_M = 50;
 const PASS_SEGMENT_END_M = 200;
 
 /**
@@ -152,11 +209,12 @@ const EXTRA_KM_COST = 0.1;
  * The athlete's first gravel request came back as two of Garmin's popular loops, mostly over
  * asphalt: popular with gravel riders is not the same as gravel.
  */
-const UNPAVED_KM_VALUE: Record<RouteType, number> = { road: -1.5, gravel: 0.35, mtb: 0.35 };
+const UNPAVED_KM_VALUE: Record<RouteType, number> = { road: -1.5, gravel: 0.8, mtb: 0.6 };
 /** One of Garmin's own loops is only shown when at least this share of it is unpaved. */
 const MIN_UNPAVED_SHARE: Record<RouteType, number> = { road: 0, gravel: 0.25, mtb: 0.35 };
 /** The unpaved share at which a route counts as fully what the bike type is for, in the ranking. */
-const WANTED_UNPAVED_SHARE: Record<RouteType, number> = { road: 0, gravel: 0.4, mtb: 0.6 };
+/** Gravel: the athlete's own last three gravel rides were 43%, 49% and 55% unpaved by Garmin's count. */
+const WANTED_UNPAVED_SHARE: Record<RouteType, number> = { road: 0, gravel: 0.5, mtb: 0.7 };
 /** At most this many of Garmin's loops get the extra calls that tell their surface. */
 const GARMIN_LOOPS_CHECKED = 6;
 
@@ -177,10 +235,85 @@ const SWITCH_COST = 0.05;
 
 /** Detours: highlights this far off the fitted line are worth turning off for (metres). */
 const DETOUR_REACH_M = 1500;
-const DETOUR_MAX = 6;
+/** Turn-offs are where a loop gets the twists a ridden one has (the athlete's: 5.5-7 turns per 10 km). */
+const DETOUR_MAX = 8;
 /** With detours the loop may grow to this share of the asked distance (estimate, then hard limit). */
-const DETOUR_PLAN_SHARE = 1.07;
+const DETOUR_PLAN_SHARE = 1.04;
 const DETOUR_LIMIT_SHARE = 1.10;
+
+/** What the athlete can ask of one finished route ("this one, but more unpaved"). */
+export const ROUTE_ADJUSTMENTS = ['unpaved', 'paved', 'highlights', 'shorter', 'longer', 'custom'] as const;
+/** The longest wish a custom rework takes, in characters. */
+export const MAX_REWORK_NOTE_CHARS = 200;
+export type RouteAdjustment = typeof ROUTE_ADJUSTMENTS[number];
+
+/**
+ * The knobs a line is built with. A generation uses the bike type's own; reworking one route
+ * turns some of them, and everything downstream (the stretch comparison, the detours, the
+ * fitting) follows without knowing why.
+ */
+interface Tilt {
+  /** Komoot's routing profile. On one test line: racebike 6% unpaved, touringbicycle and mtb_easy 14%, mtb 82%. */
+  komootSport: string;
+  /**
+   * A second, rougher Komoot profile drawn next to it, or null. For gravel: Komoot's gravel
+   * profile routes much like its touring one, and the athlete's first gravel routes came out
+   * 60-85% paved ("je rijdt toch gravel om niet grootste deel paved te hebben?"). The mountain
+   * bike line is the one that finds the sand and forest tracks; the comparison decides per
+   * stretch whether it is worth it.
+   */
+  komootRough: string | null;
+  /** Garmin's popularity routing for this kind of riding. */
+  garminType: RouteType;
+  /** What an unpaved kilometre is worth against a highlight (UNPAVED_KM_VALUE for the bike type). */
+  unpavedKm: number;
+  detourShare: number;
+  detourMax: number;
+  /** How far off the line a highlight may lie to be turned off for (metres). */
+  detourReachM: number;
+  /** The base loop is fitted to this share of the distance; the detours fill the rest. */
+  fitAim: number;
+  distanceScale: number;
+}
+
+const baseTilt = (type: RouteType): Tilt => ({
+  komootSport: ROUTE_TYPES[type].komootSport, komootRough: type === 'gravel' ? 'mtb' : null,
+  garminType: type, unpavedKm: UNPAVED_KM_VALUE[type],
+  detourShare: DETOUR_PLAN_SHARE, detourMax: DETOUR_MAX, detourReachM: DETOUR_REACH_M, fitAim: FIT_AIM, distanceScale: 1
+});
+
+/**
+ * One adjustment as knobs. "More unpaved" moves both engines one profile rougher and values an
+ * unpaved kilometre higher; "more paved" the other way. Komoot's touring and gravel profiles
+ * route alike, so a gravel route asked for more paved goes to touring with a negative value
+ * on unpaved, which is what tips the comparison.
+ */
+const tiltFor = (type: RouteType, adjust: RouteAdjustment): Tilt => {
+  const base = baseTilt(type);
+  switch (adjust) {
+    case 'unpaved':
+      return type === 'road'
+        ? { ...base, komootSport: 'touringbicycle', komootRough: 'mtb_easy', garminType: 'gravel', unpavedKm: 0.3 }
+        : { ...base, komootSport: 'mtb', komootRough: null, garminType: 'mtb', unpavedKm: 1.5 };
+    case 'paved':
+      if (type === 'road') return { ...base, unpavedKm: -4 };
+      return type === 'gravel'
+        ? { ...base, komootSport: 'touringbicycle', komootRough: null, garminType: 'road', unpavedKm: -0.5 }
+        : { ...base, komootSport: 'mtb_easy', komootRough: null, garminType: 'gravel', unpavedKm: 0 };
+    case 'highlights':
+      // The base line a sixth shorter and the turn-offs reaching further, so the extra highlights
+      // come from detours and the distance stays what it was. With only a larger detour budget
+      // a real rework went from 17 highlights to 18.
+      return { ...base, fitAim: 0.84, detourShare: 1.06, detourMax: 12, detourReachM: 2500 };
+    case 'shorter':
+      return { ...base, distanceScale: 0.8 };
+    case 'longer':
+      return { ...base, distanceScale: 1.25 };
+    case 'custom':
+      // Decided by interpretWish() once the AI has read the rider's words.
+      return base;
+  }
+};
 /**
  * Riding out and back over the same road. A stop at the end of more than this (metres) is
  * taken out of the loop again: a real run rode six kilometres to a sculpture and the same six
@@ -190,7 +323,16 @@ const SPUR_MAX_M = 400;
 /** A longer road ridden twice is accepted when what lies at its end is at least this many times as long. */
 const SPUR_WORTH_RATIO = 4;
 /** In choosing between fitted loops, a kilometre ridden twice counts like this many kilometres off the distance. */
-const RETRACE_COST = 0.5;
+const RETRACE_COST = 2;
+
+/**
+ * The athlete's rule, in their words: going somewhere and back is fine, "gewoon niet terug over
+ * dezelfde weg". So what counts is road ridden twice, and only beyond SAME_ROAD_OK_M at a time
+ * (crossing a junction, a bridge both ways) and outside the first and last HOME_ROAD_KM, where
+ * leaving home and coming back by the same street is how most rides start and end.
+ */
+const SAME_ROAD_OK_M = 500;
+const HOME_ROAD_KM = 2;
 
 /** Stored lines are thinned to this tolerance: invisible on a map, a fraction of the points. */
 const SIMPLIFY_TOLERANCE_M = 4;
@@ -297,7 +439,9 @@ interface Candidate extends Highlight {
   sector: number;
   /** Recommended by riders of the requested bike type. */
   own: boolean;
-  /** How many other highlights lie within CLUSTER_RADIUS_KM of this one. */
+  /** Gravel and mountain bike only: by its name or its recommenders, probably unpaved riding (looksUnpaved()). */
+  rough: boolean;
+  /** How many other highlights lie within CLUSTER_CORE_KM (500 m) of this one. */
   nearby: number;
   /** Adventure mode: how many past rides (or saved routes) came past it. 0 otherwise. */
   ridden: number;
@@ -314,6 +458,30 @@ const normaliseName = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g
  * dense ones are added because a place with many highlights around it is where a route gets
  * good, whatever its own rank.
  */
+/**
+ * Words in a highlight's name that mean the riding there is unpaved, in Dutch and English.
+ * Komoot only tells a highlight's surface with an extra request per highlight; the names say
+ * it often enough ("Zandpad", "onverhard doorsteekje", "Gravelpad Rielse Heide"). Paved words
+ * like "fietspad" or "kanaaldijk" are deliberately not here: most of those are asphalt.
+ */
+const UNPAVED_WORDS = /gravel|grind|zand|onverhard|unpaved|bospad|bosweg|boswachterij|forest (path|trail|track)|trail|singletrack|single track|heide|heath|duin|dune|graspad|grass|dirt|mtb|mountainbike|bospaadje|paadje|dirt road|sandy|sand/i;
+
+/**
+ * Whether a highlight is probably unpaved riding: by its name, or because gravel or mountain
+ * bike riders recommended it. Only asked for gravel and mountain bike routes. The athlete's own
+ * last three gravel rides were 43-55% unpaved by Garmin's count; the planner's came out 16-50%,
+ * because the stops the AI chose lay along canals and through villages, and between such stops
+ * no routing profile finds much gravel.
+ */
+const looksUnpaved = (h: Highlight): boolean => UNPAVED_WORDS.test(h.name) || h.sport === 'mtb' || h.sport === 'mtb_easy';
+
+/** One highlight as something a loop can be built through. */
+const asCandidate = (h: Highlight, start: LatLng, ownSport: string, avoid: RiddenIndex | null): Candidate => ({
+  ...h, distKm: distanceKm(start, h), sector: sectorOf(bearingDeg(start, h)), own: h.sport === ownSport,
+  nearby: h.close ?? 0, ridden: avoid ? avoid.times(h, 3) : 0,
+  rough: ownSport !== 'racebike' && looksUnpaved(h)
+});
+
 const pickCandidates = (pool: Highlight[], start: LatLng, targetKm: number, type: RouteType, avoid: RiddenIndex | null): Candidate[] => {
   const reachKm = targetKm * REACH_SHARE;
   const farFromKm = targetKm * TURNAROUND_SHARE * 0.7;
@@ -322,10 +490,14 @@ const pickCandidates = (pool: Highlight[], start: LatLng, targetKm: number, type
   const seen: Candidate[] = [];
   const inReach = pool
     // A highlight sits beside the road as often as on it, hence the wider reach.
-    .map(h => ({ ...h, distKm: distanceKm(start, h), sector: sectorOf(bearingDeg(start, h)), own: h.sport === ownSport, nearby: 0, ridden: avoid ? avoid.times(h, 3) : 0 }))
+    .map(h => asCandidate(h, start, ownSport, avoid))
     .filter(h => h.distKm >= 0.3 && h.distKm <= reachKm && h.lengthM / 1000 <= targetKm * 0.35)
     // In adventure mode the places never ridden past come first, whatever Komoot's order says.
-    .sort((a, b) => Number(a.ridden > 0) - Number(b.ridden > 0) || Number(b.own) - Number(a.own) || a.rank - b.rank)
+    // Gravel and mtb: probably-unpaved highlights first in every direction. What the AI is shown
+    // is what it can choose from, and a fallback model (the athlete's quota for the chosen one
+    // ran out) built two gravel routes out of 3 around canals and the Efteling, 20-29% unpaved,
+    // with an "unpaved" marker it ignored. `rough` is false for road, so road is unchanged.
+    .sort((a, b) => Number(a.ridden > 0) - Number(b.ridden > 0) || Number(b.rough) - Number(a.rough) || Number(b.own) - Number(a.own) || a.rank - b.rank)
     // The same stretch is often recommended twice under the same name.
     .filter(h => {
       const name = normaliseName(h.name);
@@ -333,10 +505,6 @@ const pickCandidates = (pool: Highlight[], start: LatLng, targetKm: number, type
       seen.push(h);
       return true;
     });
-  // Counted after the doubles are gone, or one castle listed twice would be its own cluster.
-  for (const h of inReach) {
-    h.nearby = inReach.filter(o => o !== h && distanceKm(o, h) <= CLUSTER_RADIUS_KM).length;
-  }
 
   const picked: Candidate[] = [];
   for (let sector = 0; sector < 8; sector++) {
@@ -344,7 +512,7 @@ const pickCandidates = (pool: Highlight[], start: LatLng, targetKm: number, type
     const top = here.slice(0, SECTOR_TOP);
     const far = here.filter(h => h.distKm >= farFromKm && !top.includes(h)).slice(0, SECTOR_FAR);
     const dense = here
-      .filter(h => h.nearby >= 3 && !top.includes(h) && !far.includes(h))
+      .filter(h => h.nearby >= 2 && !top.includes(h) && !far.includes(h))
       .sort((a, b) => b.nearby - a.nearby)
       .slice(0, SECTOR_DENSE);
     picked.push(...top, ...far, ...dense);
@@ -357,14 +525,14 @@ const describeKind = (h: { kind: string; lengthM?: number; lengthKm?: number }):
   return h.kind === 'segment' ? `segment ${km.toFixed(1)} km` : 'point';
 };
 
-const formatCandidates = (candidates: Candidate[], adventure: boolean): string =>
+const formatCandidates = (candidates: Candidate[], adventure: boolean, surfaceHint: boolean): string =>
   SECTOR_NAMES.map((name, sector) => {
-    const here = candidates.filter(c => c.sector === sector).sort((a, b) => Number(b.own) - Number(a.own) || a.rank - b.rank);
+    const here = candidates.filter(c => c.sector === sector).sort((a, b) => Number(b.rough) - Number(a.rough) || Number(b.own) - Number(a.own) || a.rank - b.rank);
     if (here.length === 0) return '';
     // The id is a bare number on purpose. Written as "[id 123]", the smallest model copied
     // the brackets into its answer ("highlightIds": [[id 123], ...]), which is not JSON, and
     // the athlete got no highlight routes at all.
-    const lines = here.map(c => `${c.id} | ${c.name.replace(/\s+/g, ' ')} | ${describeKind(c)} | ${SPORT_WORDS[c.sport] ?? c.sport} | ${c.distKm.toFixed(1)} km | ${c.nearby} nearby${adventure ? (c.ridden > 0 ? ` | ridden ${c.ridden}x` : ' | new') : ''}`);
+    const lines = here.map(c => `${c.id} | ${c.name.replace(/\s+/g, ' ')} | ${describeKind(c)} | ${SPORT_WORDS[c.sport] ?? c.sport} | ${c.distKm.toFixed(1)} km | ${c.nearby} close${surfaceHint && c.rough ? ' | unpaved' : ''}${adventure ? (c.ridden > 0 ? ` | ridden ${c.ridden}x` : ' | new') : ''}`);
     return `${name}:\n${lines.join('\n')}`;
   }).filter(Boolean).join('\n\n');
 
@@ -404,29 +572,12 @@ const orderLoop = <T extends LatLng>(start: LatLng, stops: T[]): T[] => {
   return tour.slice(1) as T[];
 };
 
-/**
- * How round the loop through these stops is: 1 for a circle, 0 for a line out and back, from
- * the area the loop encloses against its length. A narrow loop is the cause of most riding
- * twice over one road: its way out and its way home are a few kilometres apart, and both
- * routers put them on the same one.
- */
-const roundness = (start: LatLng, stops: Candidate[]): number => {
-  const project = projector(start);
-  const ring = [start, ...orderLoop(start, stops)].map(project);
-  let area = 0;
-  let length = 0;
-  for (let i = 0; i < ring.length; i++) {
-    const [ax, ay] = ring[i];
-    const [bx, by] = ring[(i + 1) % ring.length];
-    area += ax * by - bx * ay;
-    length += Math.hypot(bx - ax, by - ay);
-  }
-  return length > 0 ? (4 * Math.PI * Math.abs(area / 2)) / (length * length) : 0;
-};
-/** Below this a loop counts as narrow, and the fitting works at widening it. */
-const ROUND_ENOUGH = 0.5;
-/** A loop that is not round at all counts as this share of the target distance off. */
-const NARROW_COST = 0.25;
+// No penalty on narrow loops. There was one (a minimum roundness for the stops), against riding
+// twice over one road, and it made circles: the athlete's own gravel rides measure 0.10-0.32
+// round, the planner's came out 0.23-0.38. And a narrow loop is often exactly the good one:
+// out along a highlight path and back along a parallel one 100 m away. What the athlete
+// objects to is the same road twice and turning on the spot, and both are measured directly
+// (doubledKm(), cutStubs()).
 
 /** Straight-line length of the shortest loop through the stops. */
 const loopKm = (start: LatLng, stops: Candidate[]): number => {
@@ -492,9 +643,8 @@ const fitLoop = async (
   // that set out north, east and south-west all ended up on the same heath.
   const home = new Set(chosen.flatMap(c => [c.sector, (c.sector + 1) % 8, (c.sector + 7) % 8]));
 
-  /** How far a set is from what is wanted, in kilometres: off the distance, plus being narrow. */
-  const offBy = (set: Candidate[]): number =>
-    Math.abs(factor * loopKm(start, set) - targetKm) + targetKm * NARROW_COST * Math.max(0, ROUND_ENOUGH - roundness(start, set));
+  /** How far a set is from the distance, in kilometres, by the straight-line estimate. */
+  const offBy = (set: Candidate[]): number => Math.abs(factor * loopKm(start, set) - targetKm);
 
   const adjust = (): boolean => {
     const estimate = factor * loopKm(start, stops);
@@ -512,7 +662,7 @@ const fitLoop = async (
     // A few hundredths of the target per rank step, less for a stop among many highlights:
     // a tie-break between stops that fit the distance equally well, never the deciding term.
     const rankPenalty = (c: Candidate) =>
-      Math.max(0, targetKm * (0.0003 * c.rank * (c.own ? 1 : 2) - 0.004 * Math.min(c.nearby, 6) + 0.008 * Math.min(c.ridden, 3)));
+      Math.max(0, targetKm * (0.0003 * c.rank * (c.own ? 1 : 2) - 0.008 * Math.min(c.nearby, 4) + 0.008 * Math.min(c.ridden, 3) - (c.rough ? 0.02 : 0)));
     const free = candidates.filter(c => !banned.has(c.id) && !stops.some(s => s.id === c.id));
     const nearHome = free.filter(c => home.has(c.sector));
     const unused = nearHome.length > 0 ? nearHome : free;
@@ -551,7 +701,10 @@ const fitLoop = async (
     const km = tour.distanceM / 1000;
     const miss = Math.abs(km - targetKm);
     const retraced = retracing(tour, points);
-    const cost = miss + RETRACE_COST * retraced.twiceKm;
+    // A loop with a dead end in it is only kept when no round produced one without: weighed
+    // as kilometres it lost to a loop that missed the distance by more, and a real route
+    // came back with 1 km into a sand track and back after that stop had been taken out.
+    const cost = miss + RETRACE_COST * retraced.twiceKm + (retraced.blamed.size > 0 ? targetKm : 0);
     if (!closest || cost < closest.cost) closest = { tour, stops: ordered, detours: [], cost };
 
     // The straight-line loop goes out and back to such a stop too, so the factor still holds.
@@ -602,7 +755,9 @@ const passedHighlights = (line: LineIndex, pool: Highlight[], chosenIds: Set<num
       atM: mid.at,
       lengthKm: Math.round(h.lengthM / 100) / 10,
       imageUrl: h.imageUrl,
-      chosen: chosenIds.has(h.id)
+      chosen: chosenIds.has(h.id),
+      close: h.close ?? 0,
+      around: h.around ?? 0
     });
   }
 
@@ -651,8 +806,115 @@ const newShareOf = (line: LineIndex, ridden: RiddenIndex): number => {
 };
 
 /** What passing one highlight is worth when two lines are compared (see SEGMENT_VALUE). */
-const highlightValue = (h: { kind: string; sport: string }, ownSport: string): number =>
-  (h.kind === 'segment' ? SEGMENT_VALUE : 1) * (h.sport === ownSport ? 1 : OTHER_SPORT_VALUE);
+const highlightValue = (h: { kind: string; sport: string; close?: number; around?: number }, ownSport: string): number =>
+  (h.kind === 'segment' ? SEGMENT_VALUE : 1) * (h.sport === ownSport ? 1 : OTHER_SPORT_VALUE) * densityWeight(h);
+
+// ── Stubs: riding into a lane and straight back out ─────────────────────────
+
+/**
+ * A routed line has to pass through every stop exactly. A point highlight often lies beside the
+ * road (a viewpoint, a marker on a path the route does not follow), and both engines then ride
+ * into the lane to it, turn, and come back the same way. The athlete saw five of those in one
+ * 49 km loop, 180-330 m each, all at a chosen point highlight: "af en toe en weg in en dan
+ * weer terug". They are cut from every line as it comes out of a router, before anything is
+ * measured, so the comparison, the fitting and the detours all see the line as it will be
+ * ridden. The highlight at the tip then usually no longer counts as passed, which is the truth.
+ *
+ * Under STUB_MIN_M each way it is the width of a junction, invisible on the map. Long ones are
+ * cut too, up to STUB_MAX_M each way: the cap was 1 km at first, leaving longer dead ends to
+ * retracing(), and one of 1.5 km each way still reached the athlete ("er zit een hele grote heen
+ * en weer in"); cut only at the very end, it then took 3 km off a route already fitted to its
+ * distance. Never more than STUB_MAX_SHARE of a line, so a loop that is mostly one road out
+ * and back is left for retracing() and the ranking to deal with.
+ */
+const STUB_MIN_M = 40;
+const STUB_MAX_M = 5000;
+const STUB_MAX_SHARE = 0.25;
+/** Two points count as the same place on the road within this (metres): the two lanes, GPS rounding. */
+const STUB_SAME_M = 20;
+const STUB_STEP_M = 10;
+
+/** Every stub in a line, as the stretch [fromM, toM] that goes in and comes back out. */
+const stubsOf = (line: LineIndex, maxM = STUB_MAX_M): Array<{ fromM: number; toM: number }> => {
+  const total = line.along[line.along.length - 1];
+  const n = Math.floor(total / STUB_STEP_M);
+  const at = (i: number) => line.pointAt(i * STUB_STEP_M);
+  const maxSteps = Math.ceil(maxM / STUB_STEP_M) + 1;
+  const stubs: Array<{ fromM: number; toM: number }> = [];
+  let t = 3;
+  while (t < n - 3) {
+    // Walk away from t in both directions for as long as the two walks stay on the same spot.
+    let d = 3;
+    while (t - d >= 0 && t + d <= n && d <= maxSteps && distanceKm(at(t - d), at(t + d)) * 1000 <= STUB_SAME_M) d++;
+    const lengthM = (d - 1) * STUB_STEP_M;
+    if (d > 3 && lengthM >= STUB_MIN_M && lengthM <= maxM) {
+      stubs.push({ fromM: (t - d + 1) * STUB_STEP_M, toM: (t + d - 1) * STUB_STEP_M });
+      t += d;
+    } else {
+      t++;
+    }
+  }
+  return stubs;
+};
+
+const climbOf = (coords: RoutedTour['coords']): { up: number; down: number } => {
+  let up = 0, down = 0;
+  for (let i = 1; i < coords.length; i++) {
+    const d = coords[i].alt - coords[i - 1].alt;
+    if (d > 0) up += d; else down -= d;
+  }
+  return { up, down };
+};
+
+/**
+ * The line without its stubs. Distance, climbing and riding time shrink by what was cut, in
+ * proportion, so each engine's own way of measuring is kept; the surface shares are recounted
+ * when the line carries its surface per point.
+ */
+const cutStubs = (tour: RoutedTour, maxM = STUB_MAX_M): RoutedTour => {
+  // Again on the result, a few times: a lane with a spur of its own is cut from the inside
+  // out, and the outer part only shows as a stub once the inner one is gone. A single pass
+  // left 140 m into a sculpture garden and back in a finished route.
+  // STUB_MAX_SHARE holds for all passes together, not per pass: four passes of a quarter each
+  // could otherwise cut most of a line that is mostly one road out and back.
+  const floorKm = lineKm(tour.coords) * (1 - STUB_MAX_SHARE);
+  let current = tour;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = cutStubsOnce(current, maxM);
+    if (next === current || lineKm(next.coords) < floorKm) break;
+    current = next;
+  }
+  return current;
+};
+
+const cutStubsOnce = (tour: RoutedTour, maxM: number): RoutedTour => {
+  if (tour.coords.length < 10) return tour;
+  const line = indexLine(tour.coords);
+  const stubs = stubsOf(line, maxM);
+  if (stubs.length === 0) return tour;
+  const total = line.along[line.along.length - 1];
+  // A loop that is mostly one road out and back would lose most of itself.
+  if (stubs.reduce((sum, st) => sum + st.toM - st.fromM, 0) > total * STUB_MAX_SHARE) return tour;
+
+  const keep = (i: number) => !stubs.some(st => line.along[i] > st.fromM && line.along[i] < st.toM);
+  const coords = tour.coords.filter((_, i) => keep(i));
+  const surfaceAt = tour.surfaceAt?.filter((_, i) => keep(i));
+  const share = lineKm(coords) / Math.max(lineKm(tour.coords), 0.001);
+  const before = climbOf(tour.coords);
+  const after = climbOf(coords);
+  const cut: RoutedTour = {
+    ...tour,
+    coords,
+    surfaceAt,
+    distanceM: tour.distanceM * share,
+    durationS: tour.durationS * share,
+    elevationUp: before.up > 0 ? tour.elevationUp * (after.up / before.up) : tour.elevationUp,
+    elevationDown: before.down > 0 ? tour.elevationDown * (after.down / before.down) : tour.elevationDown
+  };
+  if (surfaceAt) cut.surfaces = surfaceShares(cut);
+  logger.info(`[Routes] ${tour.router}: ${stubs.length} in-and-back stub(s) cut, ${Math.round(stubs.reduce((sum, st) => sum + st.toM - st.fromM, 0))} m`);
+  return cut;
+};
 
 // ── Cross-referencing Garmin's line with Komoot's ────────────────────────────
 
@@ -699,11 +961,14 @@ const waypointIndices = (coords: LatLng[], points: LatLng[]): number[] => {
  * riders had recommended.
  */
 const crossReference = (
-  garmin: RoutedTour, komoot: RoutedTour, points: LatLng[], pool: Highlight[], type: RouteType, avoid: RiddenIndex | null
+  garmin: RoutedTour | null, komoots: RoutedTour[], points: LatLng[], pool: Highlight[], type: RouteType, avoid: RiddenIndex | null,
+  unpavedKmValue = UNPAVED_KM_VALUE[type]
 ): RoutedTour => {
   const ownSport = ROUTE_TYPES[type].highlightSports[0];
   const legs = points.length - 1;
-  const variants = [garmin, komoot].map(tour => {
+  const tours = [...(garmin ? [garmin] : []), ...komoots];
+  const isGarmin = (v: number) => garmin !== null && v === 0;
+  const variants = tours.map(tour => {
     const line = indexLine(tour.coords);
     const at = waypointIndices(tour.coords, points);
     const passed = passedHighlights(line, pool, new Set(), ownSport);
@@ -721,42 +986,48 @@ const crossReference = (
       unpavedKm += unpaved;
       value.push(
         passed.filter(h => h.atM >= from && h.atM < to).reduce((sum, h) => sum + highlightValue(h, ownSport), 0)
-        + UNPAVED_KM_VALUE[type] * unpaved
+        + unpavedKmValue * unpaved
         - (avoid ? FAMILIAR_KM_COST * familiarKm(line, avoid, from, line.along[at[k + 1]]) : 0)
       );
     }
     return { tour, at, km, value, total: passed.length, unpavedKm };
   });
-  const [g, k] = variants;
+  const n = variants.length;
 
   const score = (v: number, leg: number): number => {
-    const shorter = Math.min(g.km[leg], k.km[leg]);
-    return variants[v].value[leg] - EXTRA_KM_COST * (variants[v].km[leg] - shorter) + (v === 0 ? POPULAR_BONUS : 0);
+    const shorter = Math.min(...variants.map(x => x.km[leg]));
+    return variants[v].value[leg] - EXTRA_KM_COST * (variants[v].km[leg] - shorter) + (isGarmin(v) ? POPULAR_BONUS : 0);
   };
-  // best[leg][v]: the best total up to and including this stretch when it is drawn by v.
-  const best: number[][] = [[score(0, 0), score(1, 0)]];
-  const cameFrom: number[][] = [[0, 1]];
+  // best[leg][v]: the best total up to and including this stretch when it is drawn by v. Two
+  // lines can only be swapped at a stop where they meet.
+  const best: number[][] = [variants.map((_, v) => score(v, 0))];
+  const cameFrom: number[][] = [variants.map((_, v) => v)];
   for (let leg = 1; leg < legs; leg++) {
-    const gap = distanceKm(g.tour.coords[g.at[leg]], k.tour.coords[k.at[leg]]) * 1000;
-    best.push([0, 0]);
-    cameFrom.push([0, 1]);
-    for (const v of [0, 1]) {
-      const stay = best[leg - 1][v];
-      const swap = gap <= SWITCH_GAP_M ? best[leg - 1][1 - v] - SWITCH_COST : -Infinity;
-      cameFrom[leg][v] = swap > stay ? 1 - v : v;
-      best[leg][v] = Math.max(stay, swap) + score(v, leg);
+    best.push(new Array(n).fill(-Infinity));
+    cameFrom.push(variants.map((_, v) => v));
+    for (let v = 0; v < n; v++) {
+      for (let u = 0; u < n; u++) {
+        const meets = u === v || distanceKm(variants[u].tour.coords[variants[u].at[leg]], variants[v].tour.coords[variants[v].at[leg]]) * 1000 <= SWITCH_GAP_M;
+        if (!meets) continue;
+        const total = best[leg - 1][u] - (u === v ? 0 : SWITCH_COST);
+        if (total > best[leg][v]) { best[leg][v] = total; cameFrom[leg][v] = u; }
+      }
+      best[leg][v] += score(v, leg);
     }
   }
   const choice: number[] = new Array(legs);
-  choice[legs - 1] = best[legs - 1][1] > best[legs - 1][0] ? 1 : 0;
+  choice[legs - 1] = best[legs - 1].indexOf(Math.max(...best[legs - 1]));
   for (let leg = legs - 1; leg > 0; leg--) choice[leg - 1] = cameFrom[leg][choice[leg]];
 
-  const garminKm = choice.reduce((sum, v, leg) => sum + (v === 0 ? g.km[leg] : 0), 0);
-  const komootKm = choice.reduce((sum, v, leg) => sum + (v === 1 ? k.km[leg] : 0), 0);
-  const describe = (v: typeof g) => `${(v.tour.distanceM / 1000).toFixed(1)} km / ${v.total} highlights / ${v.tour.surfaceAt ? `${v.unpavedKm.toFixed(1)} km unpaved` : 'surface unknown'}`;
-  logger.info(`[Routes] Cross-reference: Garmin ${describe(g)}, Komoot ${describe(k)}, stretches ${choice.map(v => (v === 0 ? 'G' : 'K')).join('')}`);
-  if (komootKm === 0) return { ...garmin, garminShare: 1 };
-  if (garminKm === 0) return { ...komoot, garminShare: 0 };
+  const kmBy = variants.map((x, v) => choice.reduce((sum, c, leg) => sum + (c === v ? x.km[leg] : 0), 0));
+  const totalKm = kmBy.reduce((a, b) => a + b, 0);
+  const garminKm = garmin ? kmBy[0] : 0;
+  const names = variants.map((x, v) => (isGarmin(v) ? 'Garmin' : `Komoot ${x.tour.profile ?? ''}`.trim()));
+  const describe = (x: typeof variants[number]) => `${(x.tour.distanceM / 1000).toFixed(1)} km / ${x.total} highlights / ${x.tour.surfaceAt ? `${x.unpavedKm.toFixed(1)} km unpaved` : 'surface unknown'}`;
+  logger.info(`[Routes] Cross-reference: ${variants.map((x, v) => `${names[v]} ${describe(x)}`).join(', ')}, stretches ${choice.map(c => (isGarmin(c) ? 'G' : c === (garmin ? 1 : 0) ? 'K' : 'R')).join('')}`);
+
+  const used = [...new Set(choice)];
+  if (used.length === 1) return { ...variants[used[0]].tour, garminShare: isGarmin(used[0]) ? 1 : 0 };
 
   const coords: RoutedTour['coords'] = [];
   const surfaceAt: NonNullable<RoutedTour['surfaceAt']> = [];
@@ -769,24 +1040,33 @@ const crossReference = (
       surfaceAt.push(v.tour.surfaceAt?.[i] ?? 'unknown');
     }
   }
-  return {
+  const withGarmin = garminKm > 0;
+  const climb = climbOf(coords);
+  // Where one line's stretch arrives at a stop along the road the next stretch leaves by, the
+  // joined line turns on the spot: a stub no engine drew.
+  return cutStubs({
     distanceM: lineKm(coords) * 1000,
     durationS: 0,
-    // Garmin's stretches carry no altitude yet: the mixed line is finished like a Garmin one.
-    elevationUp: 0, elevationDown: 0,
+    // Garmin's stretches carry no altitude yet: a line with any is finished like a Garmin one.
+    // Komoot's carry theirs, so a line of Komoot stretches alone is measured as it stands.
+    elevationUp: withGarmin ? 0 : climb.up, elevationDown: withGarmin ? 0 : climb.down,
     coords,
     surfaceAt,
-    surfaces: garmin.surfaces,
-    router: 'mixed',
-    garminShare: Math.round((garminKm / (garminKm + komootKm)) * 100) / 100,
-    komootVariant: komoot
-  };
+    surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 },
+    router: withGarmin ? 'mixed' : 'komoot',
+    garminShare: Math.round((garminKm / Math.max(totalKm, 0.001)) * 100) / 100,
+    komootVariant: komoots[0]
+  });
 };
 
 // ── Detours: bending a fitted loop through highlights just off its line ──────
 
 /** A road the line rides twice: the first pass, and what lies between it and the second. */
-interface Stick { fromM: number; toM: number; enclosedFromM: number; enclosedToM: number }
+interface Stick {
+  fromM: number; toM: number; enclosedFromM: number; enclosedToM: number;
+  /** Where the second pass comes back out at the start of the first: the end of the whole excursion. */
+  backToM: number;
+}
 
 /**
  * Every stretch a line rides twice, found by walking it in 50 m steps and looking for a later
@@ -829,7 +1109,7 @@ const sticksOf = (coords: LatLng[]): Stick[] => {
   let last = -1;
   const close = () => {
     if (first >= 0 && last - first >= 4) {
-      sticks.push({ fromM: first * STEP, toM: last * STEP, enclosedFromM: last * STEP, enclosedToM: Math.min(partner[first], partner[last]) * STEP });
+      sticks.push({ fromM: first * STEP, toM: last * STEP, enclosedFromM: last * STEP, enclosedToM: Math.min(partner[first], partner[last]) * STEP, backToM: Math.max(partner[first], partner[last]) * STEP });
     }
     first = -1;
   };
@@ -846,9 +1126,26 @@ const sticksOf = (coords: LatLng[]): Stick[] => {
   return sticks;
 };
 
+/** Kilometres of a line ridden twice by the athlete's rule (see SAME_ROAD_OK_M). */
+const doubledKm = (coords: LatLng[]): number => {
+  const sticks = sticksOf(coords);
+  if (sticks.length === 0) return 0;
+  const line = indexLine(coords);
+  const total = line.along[line.along.length - 1];
+  const home = HOME_ROAD_KM * 1000;
+  return sticks.reduce((sum, st) => {
+    const length = st.toM - st.fromM;
+    if (length < SAME_ROAD_OK_M) return sum;
+    // The way out of the start and back in: the first pass begins near the start and the
+    // second ends near the finish. Only what reaches beyond HOME_ROAD_KM counts.
+    if (st.fromM < home && st.backToM > total - home) return sum + Math.max(0, st.toM - home) / 1000;
+    return sum + length / 1000;
+  }, 0);
+};
+
 /**
  * What a routed loop rides twice, and which stops are to blame. A stop is to blame when it
- * lies beyond a road ridden out and back that is longer than SPUR_MAX_M and not short for
+ * lies on or beyond a road ridden out and back that is longer than SPUR_MAX_M and not short for
  * what it leads to: 400 m to a single viewpoint is, 3 km to a 15 km round through the dunes
  * is not. The road out of the start and back in is nobody's fault and blames no one.
  */
@@ -862,11 +1159,13 @@ const retracing = (tour: RoutedTour, points: Waypoint[]): { twiceKm: number; bla
     const length = stick.toM - stick.fromM;
     const enclosed = Math.max(0, stick.enclosedToM - stick.enclosedFromM);
     if (length < SPUR_MAX_M || enclosed > total / 2 || enclosed > SPUR_WORTH_RATIO * length) continue;
+    // Every stop the excursion was made for, not only one at its far end: a real route rode
+    // 1.2 km into a dead end and back with two stops along the way and none at the turn.
     points.forEach((p, i) => {
-      if (p.stopId !== undefined && at[i] >= stick.enclosedFromM - 100 && at[i] <= stick.enclosedToM + 100) blamed.add(p.stopId);
+      if (p.stopId !== undefined && at[i] >= stick.fromM - 100 && at[i] <= stick.backToM + 100) blamed.add(p.stopId);
     });
   }
-  return { twiceKm: sticks.reduce((sum, st) => sum + (st.toM - st.fromM), 0) / 1000, blamed };
+  return { twiceKm: doubledKm(tour.coords), blamed };
 };
 
 interface Detour {
@@ -889,36 +1188,44 @@ interface Detour {
  * loop is kept when the detours do not make it better.
  */
 const addDetours = async (
-  start: LatLng, fitted: FittedLoop, pool: Highlight[], targetKm: number, type: RouteType, route: Router, avoid: RiddenIndex | null
+  start: LatLng, fitted: FittedLoop, pool: Highlight[], targetKm: number, type: RouteType, route: Router, avoid: RiddenIndex | null,
+  tilt: Tilt = baseTilt(type)
 ): Promise<FittedLoop> => {
   const ownSport = ROUTE_TYPES[type].highlightSports[0];
   // What a line is worth: its highlights, and its surface by the bike type's own measure, so
   // a road loop is not bent down a sand track for one more highlight.
   const worth = (tour: RoutedTour, passed: Passed[]) =>
-    passed.reduce((sum, h) => sum + highlightValue(h, ownSport), 0) + UNPAVED_KM_VALUE[type] * unpavedKmOf(tour)
+    passed.reduce((sum, h) => sum + highlightValue(h, ownSport), 0) + tilt.unpavedKm * unpavedKmOf(tour)
     - (avoid ? FAMILIAR_KM_COST * familiarKm(indexLine(tour.coords), avoid) : 0);
   const baseKm = fitted.tour.distanceM / 1000;
-  const budgetKm = targetKm * DETOUR_PLAN_SHARE - baseKm;
+  const budgetKm = targetKm * tilt.detourShare - baseKm;
   if (budgetKm < 1) return fitted;
 
   const waypoints = toWaypoints(start, fitted.stops);
   const line = indexLine(fitted.tour.coords);
-  const chosenIds = new Set(fitted.stops.map(s => s.id));
+  // A second round (settleDistance(), "more highlights") starts from a loop that already has
+  // turn-offs: they stay stops, or the new line would be routed without them.
+  const chosenIds = new Set([...fitted.stops, ...fitted.detours].map(s => s.id));
   const passed = passedHighlights(line, pool, chosenIds, ownSport);
   const passedIds = new Set(passed.map(h => h.id));
   const passedNames = new Set(passed.map(h => normaliseName(h.name)));
   const baseValue = worth(fitted.tour, passed);
+  const baseDoubled = doubledKm(fitted.tour.coords);
 
   const off = pool
-    .filter(h => !passedIds.has(h.id) && !passedNames.has(normaliseName(h.name)) && line.mayBeWithin(h, DETOUR_REACH_M))
+    .filter(h => !passedIds.has(h.id) && !passedNames.has(normaliseName(h.name)) && line.mayBeWithin(h, tilt.detourReachM))
     .filter(h => distanceKm(start, h) > 0.3 && h.lengthM / 1000 <= targetKm * 0.15)
     .map(h => ({ h, near: line.nearest(h) }))
-    .filter(o => o.near.metres <= DETOUR_REACH_M);
+    .filter(o => o.near.metres <= tilt.detourReachM);
   const options: Detour[] = off.map(({ h, near }) => {
     const around = off.filter(o => o.h !== h && distanceKm(o.h, h) <= 0.6).length;
     return {
       h, atM: near.at,
-      value: (highlightValue(h, ownSport) + 0.5 * Math.min(around, 3)) * (avoid && avoid.times(h, 3) > 0 ? KNOWN_STOP_VALUE : 1),
+      value: (highlightValue(h, ownSport) + 0.5 * Math.min(around, 3))
+        * (avoid && avoid.times(h, 3) > 0 ? KNOWN_STOP_VALUE : 1)
+        // Where unpaved is wanted (gravel, mtb, a "more unpaved" rework), a turn-off to sand or
+        // forest track is worth more than one to a church; not on a "more paved" rework.
+        * (tilt.unpavedKm > 0 && looksUnpaved(h) ? 1.5 : 1),
       // Out to it and back to the line, on roads a third longer than the straight line.
       costKm: Math.max(0.2, (2 * near.metres * 1.3) / 1000)
     };
@@ -927,7 +1234,7 @@ const addDetours = async (
   let picked: Detour[] = [];
   let spent = 0;
   for (const option of options) {
-    if (picked.length >= DETOUR_MAX) break;
+    if (picked.length >= tilt.detourMax) break;
     if (spent + option.costKm > budgetKm) continue;
     // One stop takes the route into a cluster; its neighbours are then passed on the way.
     if (picked.some(p => distanceKm(p.h, option.h) <= 0.6)) continue;
@@ -938,16 +1245,21 @@ const addDetours = async (
 
   /** The fitted loop's own stops with the detours slotted in where their turn-off lies. */
   const at = waypointIndices(fitted.tour.coords, waypoints);
-  const withDetours = (detours: Detour[]): Waypoint[] => {
-    const stops: Array<{ atM: number; points: Waypoint[] }> = waypoints.slice(1, -1).map((p, i) => ({ atM: line.along[at[i + 1]], points: [p] }));
-    for (const d of detours) {
-      const mid = { lat: d.h.lat, lng: d.h.lng };
-      let through: LatLng[] = [mid];
-      if (d.h.kind === 'segment' && d.h.lengthM >= 600) {
-        through = line.nearest(d.h.start).at <= line.nearest(d.h.end).at ? [d.h.start, mid, d.h.end] : [d.h.end, mid, d.h.start];
-      }
-      stops.push({ atM: d.atM, points: through.map(p => ({ lat: p.lat, lng: p.lng, stopId: d.h.id })) });
+  const throughOf = (h: Highlight): Waypoint[] => {
+    const mid = { lat: h.lat, lng: h.lng };
+    let through: LatLng[] = [mid];
+    if (h.kind === 'segment' && h.lengthM >= 600) {
+      through = line.nearest(h.start).at <= line.nearest(h.end).at ? [h.start, mid, h.end] : [h.end, mid, h.start];
     }
+    return through.map(p => ({ lat: p.lat, lng: p.lng, stopId: h.id }));
+  };
+  const earlier = fitted.detours.map(h => ({ atM: line.nearest(h).at, points: throughOf(h) }));
+  const withDetours = (detours: Detour[]): Waypoint[] => {
+    const stops: Array<{ atM: number; points: Waypoint[] }> = [
+      ...waypoints.slice(1, -1).map((p, i) => ({ atM: line.along[at[i + 1]], points: [p] })),
+      ...earlier
+    ];
+    for (const d of detours) stops.push({ atM: d.atM, points: throughOf(d.h) });
     stops.sort((a, b) => a.atM - b.atM);
     const points: Waypoint[] = [waypoints[0]];
     for (const stop of stops) {
@@ -972,17 +1284,25 @@ const addDetours = async (
     const km = tour.distanceM / 1000;
     const blamed = retracing(tour, points).blamed;
     const spurs = picked.filter(d => blamed.has(d.h.id));
-    const tooLong = km > targetKm * DETOUR_LIMIT_SHARE;
+    const tooLong = km > targetKm * Math.max(DETOUR_LIMIT_SHARE, tilt.detourShare + 0.03);
+    // A turn-off that brings the rider back over the road they came by breaks the rule the
+    // detours must keep most of all: half of them go and the rest is tried again.
+    const doubled = doubledKm(tour.coords);
+    if (spurs.length === 0 && !tooLong && doubled > baseDoubled + 0.1) {
+      logger.info(`[Routes] Detours: ${(doubled - baseDoubled).toFixed(1)} km more of the same road twice, ${Math.floor(picked.length / 2)} of ${picked.length} kept`);
+      picked = picked.slice(0, Math.floor(picked.length / 2));
+      continue;
+    }
     if (spurs.length === 0 && !tooLong) {
       if (worth(tour, passedHighlights(indexLine(tour.coords), pool, chosenIds, ownSport)) <= baseValue) break;
       logger.info(`[Routes] Detours: ${picked.length} added (${picked.map(d => d.h.name.replace(/\s+/g, ' ').slice(0, 30)).join(', ')}), ${baseKm.toFixed(1)} → ${km.toFixed(1)} km`);
-      return { tour, stops: fitted.stops, detours: picked.map(d => d.h) };
+      return { tour, stops: fitted.stops, detours: [...fitted.detours, ...picked.map(d => d.h)] };
     }
     picked = picked.filter(d => !spurs.includes(d));
     if (tooLong && spurs.length === 0) {
       // The estimate was too kind. Shed the share of the detours that the overshoot is of
       // what they added, the ones that give least per kilometre first.
-      const shed = Math.max(1, Math.ceil(picked.length * (km - targetKm * DETOUR_PLAN_SHARE) / Math.max(km - baseKm, 0.1)));
+      const shed = Math.max(1, Math.ceil(picked.length * (km - targetKm * tilt.detourShare) / Math.max(km - baseKm, 0.1)));
       picked = picked.slice(0, Math.max(0, picked.length - shed));
     }
     logger.info(`[Routes] Detours: ${spurs.length} out-and-back dropped${tooLong ? `, ${km.toFixed(1)} km was too long` : ''}, ${picked.length} left`);
@@ -1025,20 +1345,113 @@ const simplifyTour = (tour: RoutedTour): Array<[number, number, number]> => {
 // ── Riding time ──────────────────────────────────────────────────────────────
 
 /**
- * The athlete's own average speed on this kind of ride (km/h), from the stored rides, or null
- * with fewer than three. A typical speed would tell someone who rides road at 31 km/h that a
- * 90 km loop takes over three and a half hours.
+ * Riding time. Not the distance over one average speed: the athlete's own rides show that
+ * surface matters ("unpaved doe je echt langer over"). Their road rides average 24.5-25.5 km/h;
+ * their gravel rides, about half unpaved by Garmin's count, 22-23 km/h. That puts their speed
+ * on unpaved at about 0.84 of the paved one, which is the factor used here; cobbles are rattled
+ * over a little faster, technical trail on a mountain bike slower. Climbing adds a minute per
+ * CLIMB_M_PER_MIN metres: in a flat country a small term, in the hills not.
  */
-const athleteSpeedKmh = (type: RouteType): number | null => {
+const SURFACE_PACE: Record<RouteType, { cobbles: number; gravel: number; trail: number }> = {
+  road:   { cobbles: 0.85, gravel: 0.8, trail: 0.7 },
+  gravel: { cobbles: 0.88, gravel: 0.84, trail: 0.84 },
+  mtb:    { cobbles: 0.9, gravel: 0.85, trail: 0.75 }
+};
+/** The unpaved share a ride of this type has when its own is not known; gravel is the athlete's measured 43-55%. */
+const TYPICAL_RIDE_UNPAVED: Record<RouteType, number> = { road: 0, gravel: 0.5, mtb: 0.6 };
+/** Speed on asphalt when the athlete has too few rides of the type (km/h). */
+const TYPICAL_PAVED_KMH: Record<RouteType, number> = { road: 25, gravel: 24, mtb: 20 };
+const CLIMB_M_PER_MIN = 15;
+
+/** How much longer a kilometre takes, on average, at these surface shares (1 = all paved). */
+const slowdown = (type: RouteType, s: { paved: number; cobbles: number; gravel: number; trail: number; unknown: number }): number => {
+  const pace = SURFACE_PACE[type];
+  const total = s.paved + s.cobbles + s.gravel + s.trail + s.unknown || 1;
+  return (s.paved + s.unknown + s.cobbles / pace.cobbles + s.gravel / pace.gravel + s.trail / pace.trail) / total;
+};
+
+/**
+ * The athlete's speed on asphalt for this kind of ride (km/h), from their stored rides of the
+ * type (3+): each ride's distance is first turned into paved-equivalent kilometres at the
+ * type's typical unpaved share, so a gravel ride's slow sand does not pass for slow legs.
+ */
+type StoredRides = ReturnType<typeof getStoredActivities>;
+
+const pavedSpeedKmh = (type: RouteType, activities: StoredRides = getStoredActivities()): { kmh: number; source: 'athlete' | 'typical' } => {
   const types = ROUTE_TYPES[type].activityTypes;
-  const rides = getStoredActivities().filter(a =>
+  const rides = activities.filter(a =>
     types.includes(String(a.type ?? '')) && a.distanceKm >= 10 && a.durationMinutes >= 20
   );
-  if (rides.length < 3) return null;
-  const km = rides.reduce((s, a) => s + a.distanceKm, 0);
-  const hours = rides.reduce((s, a) => s + a.durationMinutes, 0) / 60;
-  const speed = km / hours;
-  return speed >= 8 && speed <= 50 ? speed : null;
+  if (rides.length >= 3) {
+    const u = TYPICAL_RIDE_UNPAVED[type];
+    const factor = slowdown(type, { paved: 1 - u, cobbles: 0, gravel: 0, trail: u, unknown: 0 });
+    const km = rides.reduce((s, a) => s + a.distanceKm, 0) * factor;
+    const hours = rides.reduce((s, a) => s + a.durationMinutes, 0) / 60;
+    const speed = km / hours;
+    if (speed >= 8 && speed <= 50) return { kmh: speed, source: 'athlete' };
+  }
+  return { kmh: TYPICAL_PAVED_KMH[type], source: 'typical' };
+};
+
+/** Minutes for a route of this length, surface and climbing. */
+const ridingMinutes = (type: RouteType, km: number, surfaces: PlannedRoute['surfaces'], climbM: number, pavedKmh: number): number => {
+  const shares = surfaces
+    ? { paved: surfaces.paved ?? 0, cobbles: surfaces.cobbles ?? 0, gravel: surfaces.gravel ?? 0, trail: surfaces.trail ?? 0, unknown: surfaces.unknown ?? 0 }
+    // Unknown surface: the type's usual mix rather than all asphalt.
+    : { paved: 1 - TYPICAL_RIDE_UNPAVED[type], cobbles: 0, gravel: 0, trail: TYPICAL_RIDE_UNPAVED[type], unknown: 0 };
+  return Math.round((km / pavedKmh) * slowdown(type, shares) * 60 + Math.max(0, climbM) / CLIMB_M_PER_MIN);
+};
+
+/** How many days back "lately" reaches for the effort comparison, and the fewest rides it needs. */
+const EFFORT_DAYS = 90;
+const EFFORT_MIN_RIDES = 3;
+
+/**
+ * How hard a route is for this athlete now: its riding time (surface and climbing included)
+ * against their own rides lately. Easy is well under their typical ride, moderate around it,
+ * hard longer than usual but within the longest they have done lately, very hard beyond that.
+ * Their recent rides are the honest yardstick for fitness here: what someone has been riding is
+ * what they can ride, and the time already carries the surface and the climbing. Computed when
+ * routes are read, so it follows the athlete rather than the day the route was made.
+ */
+const routeEffort = (minutes: number | null, activities: StoredRides = getStoredActivities()): RouteEffort => {
+  const since = new Date(Date.now() - EFFORT_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const recent = activities
+    .filter(a => String(a.startTime ?? '') >= since && a.durationMinutes >= 20 && !/virtual|indoor/i.test(String(a.type ?? '')))
+    .map(a => Number(a.durationMinutes))
+    .sort((x, y) => x - y);
+  if (minutes == null) return { level: 'moderate', typicalMin: null, longestMin: null, rides: 0 };
+  if (recent.length < EFFORT_MIN_RIDES) {
+    // No yardstick: by the clock alone.
+    const level = minutes <= 75 ? 'easy' : minutes <= 150 ? 'moderate' : minutes <= 240 ? 'hard' : 'very-hard';
+    return { level, typicalMin: null, longestMin: null, rides: recent.length };
+  }
+  const typical = recent[Math.floor(recent.length / 2)];
+  const longest = recent[recent.length - 1];
+  const level = minutes <= typical * 0.75 ? 'easy'
+    : minutes <= typical * 1.15 ? 'moderate'
+    : minutes <= longest ? 'hard'
+    : 'very-hard';
+  return { level, typicalMin: typical, longestMin: longest, rides: recent.length };
+};
+
+/**
+ * A stored route with its riding time and effort as they stand today. Every route that leaves
+ * the API goes through this: the time model and the athlete's rides change, the stored row
+ * does not have to.
+ */
+const estimate = (route: PlannedRoute, activities: StoredRides): PlannedRoute => {
+  const speed = pavedSpeedKmh(route.type, activities);
+  const durationMin = ridingMinutes(route.type, route.distanceKm, route.surfaces as PlannedRoute['surfaces'], route.elevationUp, speed.kmh);
+  return { ...route, durationMin, durationSource: speed.source, effort: routeEffort(durationMin, activities) };
+};
+
+export const withEstimates = (route: PlannedRoute): PlannedRoute => estimate(route, getStoredActivities());
+
+/** A whole list at once: the stored rides are read once, not twice per route. */
+export const withEstimatesAll = (routes: PlannedRoute[]): PlannedRoute[] => {
+  const activities = getStoredActivities();
+  return routes.map(r => estimate(r, activities));
 };
 
 // ── Preferences ──────────────────────────────────────────────────────────────
@@ -1112,6 +1525,7 @@ export const getRouteNotice = (): string | null => notice;
 export const getRouteProgress = (): RouteProgress | null => progress;
 
 const SELECT_SYSTEM_INSTRUCTION = loadPrompt('routes/system');
+const REWORK_SYSTEM_INSTRUCTION = loadPrompt('routes/rework-system');
 const DESCRIBE_SYSTEM_INSTRUCTION = loadPrompt('routes/describe-system');
 
 /** A finished, measured loop, before it has a name. */
@@ -1124,6 +1538,8 @@ interface Draft {
   per10Km: number;
   /** Kilometres of road the loop rides twice. */
   twiceKm: number;
+  /** The highlights passed, each weighted by how many others lie around it (densityWeight()), per 10 km. */
+  quality: number;
   /** Share of the loop the athlete has never ridden, or null when no ridden tracks are known. */
   newShare: number | null;
 }
@@ -1132,9 +1548,11 @@ const makeDraft = (source: Draft['source'], tour: RoutedTour, pool: Highlight[],
   const line = indexLine(tour.coords);
   const highlights = highlightsAlong(line, pool, chosenIds, ownSport);
   const km = tour.distanceM / 1000;
-  const twiceKm = sticksOf(tour.coords).reduce((sum, st) => sum + (st.toM - st.fromM), 0) / 1000;
+  const twiceKm = doubledKm(tour.coords);
+  const weighted = highlights.reduce((sum, h) => sum + densityWeight(h), 0);
   return {
     source, tour, line, highlights, km, per10Km: Math.round((highlights.length / Math.max(km, 1)) * 100) / 10, twiceKm,
+    quality: (weighted / Math.max(km, 1)) * 10,
     newShare: known ? newShareOf(line, known) : null
   };
 };
@@ -1223,11 +1641,19 @@ const surfaceFit = (tour: RoutedTour, type: RouteType): number => {
 };
 
 /**
- * How many loops are fitted at the same time. Each costs up to nine rounds of routing calls,
- * one after the other; three loops in a row took over a minute. Two at a time halves the wait
- * without sending either service more than a handful of requests at once.
+ * The AI is asked for one route more than the athlete wants, and the weakest by the ranking is
+ * left out: routes from one batch differ a lot (16% and 50% unpaved side by side), and a spare
+ * makes a weak one less likely to be shown. It costs one more loop of routing, not an AI call.
  */
-const FIT_CONCURRENCY = 2;
+const EXTRA_ROUTES = 1;
+
+/**
+ * How many loops are fitted at the same time. Each costs up to nine rounds of routing calls,
+ * one after the other; three loops in a row took over a minute. Three at a time (one more
+ * loop is built than asked, see EXTRA_ROUTES) keeps the wait down; each routing round sends
+ * Garmin and Komoot a request or two, so that is still a handful at once per service.
+ */
+const FIT_CONCURRENCY = 3;
 
 /** How long each model in the chain may take over choosing highlights: someone is watching. */
 const SELECT_STEP_MS = 30_000;
@@ -1259,7 +1685,8 @@ const collectGarminLoops = async (req: RouteRequest, pool: Highlight[], ownSport
   const drafts: Draft[] = [];
   for (const r of results) {
     if (r.status !== 'fulfilled') continue;
-    for (const tour of r.value) {
+    for (const raw of r.value) {
+      const tour = cutStubs(raw);
       if (Math.abs(tour.distanceM / 1000 - req.distanceKm) / req.distanceKm > ROUND_TRIP_TOLERANCE) continue;
       drafts.push(makeDraft('garmin', tour, pool, new Set(), ownSport, known));
     }
@@ -1399,11 +1826,14 @@ const nameDrafts = async (drafts: Draft[], req: RouteRequest): Promise<Naming[]>
   }
 };
 
-const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
+/**
+ * Everything a line is built from: the highlights around the start with their density, where
+ * the athlete has ridden, the candidates, and the router that draws and cross-references a
+ * loop. Shared by a full generation and by reworking one route.
+ */
+const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = null) => {
   const config = ROUTE_TYPES[req.type];
   const ownSport = config.highlightSports[0];
-  const startedAt = Date.now();
-
   progress = { step: 'highlights' };
   const reachM = Math.round(req.distanceKm * REACH_SHARE * 1000);
   let pool: Highlight[];
@@ -1412,6 +1842,10 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   } catch {
     throw new RouteError(502, 'Komoot could not be reached for highlights. Try again in a moment.');
   }
+  markDensity(pool);
+  const lone = pool.filter(h => (h.around ?? 0) === 0).length;
+  const clustered = pool.filter(h => (h.close ?? 0) >= 2).length;
+  logger.info(`[Routes] Highlight density: ${lone} alone within 1.5 km, ${clustered} with 2 or more others within 500 m, of ${pool.length}`);
 
   // Where the athlete has been: their recorded rides and their saved routes. `known` is for
   // telling how much of a route is new; `avoid` is the same thing, and only set in adventure
@@ -1422,7 +1856,11 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     progress = { step: 'history' };
     await syncActivityTracks().catch((err: any) => logger.warn(`[Routes] Ride tracks could not be synced: ${err.message}`));
   }
-  const savedLines = getPlannedRoutes('saved').map(r => r.geometry.map(([lat, lng]): [number, number] => [lat, lng]));
+  // A saved route being reworked is not ground the athlete knows: its new version follows its
+  // line on purpose, and would otherwise read as "already ridden" and be steered off it.
+  const savedLines = getPlannedRoutes('saved')
+    .filter(r => r.id !== reworkOf)
+    .map(r => r.geometry.map(([lat, lng]): [number, number] => [lat, lng]));
   const known = buildRiddenIndex(req.start, req.distanceKm * REACH_SHARE + 5, savedLines);
   const avoid = req.adventure ? known : null;
   // "New to you" is only a fact once ride tracks are stored. From the saved routes alone,
@@ -1441,19 +1879,23 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   // Every loop is routed by both engines at once and cross-referenced stretch by stretch.
   // Without a Garmin session, or from its first failure on, Komoot draws the lines alone;
   // when it is Komoot that fails, Garmin does.
-  let garmin = await garminRoutingAvailable();
-  if (!garmin) logger.info('[Routes] No Garmin session: routing on Komoot, no Garmin loops');
+  const garminAtStart = await garminRoutingAvailable();
+  let garmin = garminAtStart;
+  if (!garmin) logger.info('[Routes] No Garmin session: routing on Komoot alone');
   // Komoot is given up on for this generation after two service failures in a row, not one:
   // a single hiccup must not cost the cross-referencing, but an outage retried on every round
   // (three attempts of 25 s each) would stretch one generation to many minutes.
   let komootUp = true;
   let komootFailures = 0;
-  const route: Router = async points => {
-    const [popular, komoot] = await Promise.allSettled([
+  /** A router with these knobs. All of them share what the generation learned about the services. */
+  const routerFor = (tilt: Tilt): Router => async points => {
+    const [popular, komoot, rough] = await Promise.allSettled([
       // With its surface, so the bike type can weigh Garmin's stretches like Komoot's.
-      garmin ? garminRouteThrough(req.type, points).then(withGarminSurface) : Promise.reject(new Error('no Garmin session')),
-      komootUp ? routeThrough(config.komootSport, points) : Promise.reject(new Error('Komoot routing is not answering'))
+      garmin ? garminRouteThrough(tilt.garminType, points).then(withGarminSurface) : Promise.reject(new Error('no Garmin session')),
+      komootUp ? routeThrough(tilt.komootSport, points) : Promise.reject(new Error('Komoot routing is not answering')),
+      komootUp && tilt.komootRough ? routeThrough(tilt.komootRough, points) : Promise.reject(new Error('no rough profile'))
     ]);
+    const roughLine = rough.status === 'fulfilled' ? [cutStubs({ ...rough.value, profile: tilt.komootRough! })] : [];
     if (komoot.status === 'fulfilled') {
       komootFailures = 0;
     } else if (komootUp) {
@@ -1473,29 +1915,67 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         logger.warn(`[Routes] Garmin popularity routing failed (${popular.reason?.response?.status ?? popular.reason?.message}), routing on Komoot alone`);
       }
     }
-    if (popular.status === 'fulfilled' && komoot.status === 'fulfilled') {
-      return crossReference(popular.value, komoot.value, points, pool, req.type, avoid);
-    }
-    if (popular.status === 'fulfilled') {
+    // Both lines lose their stubs before they are compared (see cutStubs()).
+    const komootLines = [
+      ...(komoot.status === 'fulfilled' ? [cutStubs({ ...komoot.value, profile: tilt.komootSport })] : []),
+      ...roughLine
+    ];
+    const garminLine = popular.status === 'fulfilled' ? cutStubs(popular.value) : null;
+    if (garminLine && komootLines.length === 0) {
       logger.warn(`[Routes] Komoot routing failed (${(komoot as PromiseRejectedResult).reason?.message}), using Garmin's line as it is`);
-      return { ...popular.value, garminShare: 1 };
+      return { ...garminLine, garminShare: 1 };
     }
-    if (komoot.status === 'fulfilled') return { ...komoot.value, garminShare: 0 };
-    throw komoot.reason;
+    if (komootLines.length === 0) throw (komoot as PromiseRejectedResult).reason;
+    if (!garminLine && komootLines.length === 1) return { ...komootLines[0], garminShare: 0 };
+    return crossReference(garminLine, komootLines, points, pool, req.type, avoid, tilt.unpavedKm);
   };
+  const route = routerFor(tilt);
   // Altitude and surface for a line Garmin drew all or part of. A mixed line that Garmin
   // cannot finish would be flat on Garmin's stretches only, so Komoot's own route through
   // the same points takes its place.
-  const finish = async (tour: RoutedTour): Promise<RoutedTour> => {
-    if (tour.router === 'komoot') return tour;
+  const finish = async (raw: RoutedTour): Promise<RoutedTour> => {
+    // Last pass: a dead end the joins of a detour round made is cut too.
+    const tour = cutStubs(raw);
+    if (tour.router === 'komoot') return tour.surfaceAt && tour.surfaces.unknown >= 1 ? { ...tour, surfaces: surfaceShares(tour) } : tour;
     const finished = await finishGarminTour(tour);
     if (tour.router !== 'mixed') return finished;
-    if (finished === tour && tour.komootVariant) return { ...tour.komootVariant, garminShare: 0 };
+    if (finished === tour && tour.komootVariant) return { ...cutStubs(tour.komootVariant), garminShare: 0 };
     return { ...finished, surfaces: surfaceShares(finished) };
   };
 
+  return { config, ownSport, reachM, pool, known, avoid, measured, candidates, garminAtStart, route, routerFor, finish };
+};
+
+/** A measured, named loop as the row that stores it. */
+const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: number; source: 'athlete' | 'typical' }): NewPlannedRoute => ({
+  name: naming.name,
+  description: naming.description,
+  type: req.type,
+  source: d.source,
+  router: d.tour.router,
+  garminShare: d.tour.garminShare ?? (d.tour.router === 'garmin' ? 1 : 0),
+  newShare: d.newShare,
+  targetKm: req.distanceKm,
+  distanceKm: Math.round(d.km * 10) / 10,
+  elevationUp: Math.round(d.tour.elevationUp),
+  elevationDown: Math.round(d.tour.elevationDown),
+  durationMin: ridingMinutes(req.type, d.km, d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces, d.tour.elevationUp, speed.kmh),
+  durationSource: speed.source,
+  start: req.start,
+  geometry: simplifyTour(d.tour),
+  highlights: d.highlights,
+  surfaces: d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces,
+  highlightCount: d.highlights.length,
+  highlightsPer10Km: d.per10Km
+});
+
+const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
+  const startedAt = Date.now();
+  const { config, ownSport, reachM: _reachM, pool, avoid, measured, candidates, garminAtStart, route, routerFor, finish } =
+    await prepare(req, baseTilt(req.type));
+
   // Started now, so Garmin's loops arrive while the AI is still thinking.
-  const garminLoops = garmin ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
+  const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
 
   const aiDrafts: Draft[] = [];
   if (candidates.length >= 3) {
@@ -1505,12 +1985,12 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       TYPE: config.label,
       DISTANCE_KM: req.distanceKm,
       TURNAROUND_KM: Math.round(req.distanceKm * TURNAROUND_SHARE),
-      COUNT: req.count,
+      COUNT: req.count + EXTRA_ROUTES,
       WISHES: req.wishes ? `WISHES (the rider's own words): ${req.wishes.replace(/\s+/g, ' ')}\n` : '',
       ADVENTURE: avoid ? 'ADVENTURE: yes\n' : '',
       ALREADY_USED: used.length > 0 ? `ALREADY USED: ${used.join(', ')}\n` : '',
       HIGHLIGHT_COUNT: candidates.length,
-      HIGHLIGHTS: formatCandidates(candidates, avoid !== null)
+      HIGHLIGHTS: formatCandidates(candidates, avoid !== null, req.type !== 'road')
     });
     logger.info(`[Routes] Prompt (${prompt.length} chars):\n${prompt}`);
 
@@ -1522,7 +2002,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
       });
       logger.info(`[Routes] AI answer: ${JSON.stringify(answer)}`);
-      return parsePicks(answer, new Map(candidates.map(c => [c.id, c])), req.count);
+      return parsePicks(answer, new Map(candidates.map(c => [c.id, c])), req.count + EXTRA_ROUTES);
     };
     let picks: Candidate[][] = [];
     let source: Draft['source'] = 'ai';
@@ -1546,7 +2026,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
 
     // Fitted side by side, then kept in the AI's own order so the first choice wins a tie.
     let done = 0;
-    progress = { step: 'routing', done, total: picks.length };
+    // The athlete sees the routes they asked for; the spare is built among them but not counted.
+    const shown = Math.min(picks.length, req.count);
+    progress = { step: 'routing', done, total: shown };
     const built: Array<{ draft: Draft; tour: RoutedTour; fitted: FittedLoop } | null> = new Array(picks.length).fill(null);
     let next = 0;
     const worker = async () => {
@@ -1554,13 +2036,15 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         const i = next++;
         try {
           const loop = await fitLoop(req.start, picks[i], candidates, req.distanceKm * FIT_AIM, route);
-          const fitted = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid);
+          const detoured = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid, baseTilt(req.type));
+          const settled = await settleDistance(req.start, detoured, pool, req.distanceKm, ownSport, route, req.type, avoid);
+          const fitted = await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
           const tour = await finish(fitted.tour);
           built[i] = { draft: makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), tour, fitted };
         } catch (err: any) {
           logger.warn(`[Routes] Route ${i + 1} could not be routed: ${err.message}`);
         }
-        progress = { step: 'routing', done: ++done, total: picks.length };
+        progress = { step: 'routing', done: Math.min(++done, shown), total: shown };
       }
     };
     await Promise.all(Array.from({ length: Math.min(FIT_CONCURRENCY, picks.length) }, worker));
@@ -1574,9 +2058,25 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         return;
       }
       aiDrafts.push(draft);
-      logger.info(`[Routes] Route ${i + 1} (${source}): ${draft.km.toFixed(1)} km (target ${req.distanceKm}) on ${tour.router}${tour.router === 'mixed' ? ` (${Math.round((tour.garminShare ?? 0) * 100)}% Garmin)` : ''}, ${fitted.stops.length} stops + ${fitted.detours.length} detours, ${draft.highlights.length} highlights passed, ${draft.twiceKm.toFixed(1)} km ridden twice${draft.newShare !== null ? `, ${Math.round(draft.newShare * 100)}% new` : ''}`);
+      logger.info(`[Routes] Route ${i + 1} (${source}): ${draft.km.toFixed(1)} km (target ${req.distanceKm}) on ${tour.router}${tour.router === 'mixed' ? ` (${Math.round((tour.garminShare ?? 0) * 100)}% Garmin)` : ''}, ${fitted.stops.length} stops + ${fitted.detours.length} detours, ${draft.highlights.length} highlights passed (quality ${draft.quality.toFixed(1)}), ${draft.twiceKm.toFixed(1)} km ridden twice${draft.newShare !== null ? `, ${Math.round(draft.newShare * 100)}% new` : ''}`);
     });
   }
+
+  // Best first: the most highlights per kilometre, each weighed by the highlights around it (a
+  // lone one counts a quarter), marked down for missing the asked distance, for a surface that
+  // is not what the bike type is for, and for road ridden twice (beyond the first kilometre,
+  // which is the way out of the start and back in).
+  const rank = (d: Draft) => d.quality
+    * (1 - Math.min(0.5, Math.abs(d.km - req.distanceKm) / req.distanceKm))
+    * surfaceFit(d.tour, req.type)
+    * (1 - Math.min(0.6, (3 * d.twiceKm) / d.km))
+    // Adventure mode: a route that is all known road counts for half.
+    * (avoid && d.newShare !== null ? 0.5 + 0.5 * d.newShare : 1);
+  // One more was built than asked for; the weakest highlight route goes now, before Garmin's
+  // loops are compared against the kept ones: a loop must not be left out for repeating a
+  // route that is not shown.
+  aiDrafts.sort((a, b) => rank(b) - rank(a));
+  aiDrafts.splice(req.count);
 
   // Garmin's best loops by highlights, leaving out any that repeat a route already kept and,
   // for gravel and mountain bike, any that is mostly asphalt: Garmin's loops follow where
@@ -1607,52 +2107,394 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       : 'No route could be built this time. Try again in a moment.');
   }
 
-  // Best first: the most highlights per kilometre, marked down for missing the asked distance,
-  // for a surface that is not what the bike type is for, and for road ridden twice (beyond the
-  // first kilometre, which is the way out of the start and back in).
-  const rank = (d: Draft) => d.per10Km
-    * (1 - Math.min(0.5, Math.abs(d.km - req.distanceKm) / req.distanceKm))
-    * surfaceFit(d.tour, req.type)
-    * (1 - Math.min(0.5, (2 * Math.max(0, d.twiceKm - 1)) / d.km))
-    // Adventure mode: a route that is all known road counts for half.
-    * (avoid && d.newShare !== null ? 0.5 + 0.5 * d.newShare : 1);
   drafts.sort((a, b) => rank(b) - rank(a));
 
   progress = { step: 'naming' };
   const names = await nameDrafts(drafts, req);
-  const speed = athleteSpeedKmh(req.type);
+  const speed = pavedSpeedKmh(req.type);
   const taken = new Set<string>();
   const routes: NewPlannedRoute[] = drafts.map((d, i) => {
     let name = names[i].name;
     for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${names[i].name} ${n}`;
     taken.add(name.toLowerCase());
-    return {
-      name,
-      description: names[i].description,
-      type: req.type,
-      source: d.source,
-      router: d.tour.router,
-      garminShare: d.tour.garminShare ?? (d.tour.router === 'garmin' ? 1 : 0),
-      newShare: d.newShare,
-      targetKm: req.distanceKm,
-      distanceKm: Math.round(d.km * 10) / 10,
-      elevationUp: Math.round(d.tour.elevationUp),
-      elevationDown: Math.round(d.tour.elevationDown),
-      durationMin: Math.round((d.km / (speed ?? config.typicalKmh)) * 60),
-      durationSource: speed ? 'athlete' : 'typical',
-      start: req.start,
-      geometry: simplifyTour(d.tour),
-      highlights: d.highlights,
-      surfaces: d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces,
-      highlightCount: d.highlights.length,
-      highlightsPer10Km: d.per10Km
-    };
+    return toNewRoute(d, { ...names[i], name }, req, speed);
   });
 
   replaceSuggestedRoutes(routes);
   saveRoutePrefs({ ...getRoutePrefs(), last: { start: req.start, distanceKm: req.distanceKm, type: req.type, count: req.count, adventure: req.adventure } });
   logger.info(`[Routes] ${routes.length} route(s) stored in ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ${routes.map(r => `"${r.name}" ${r.distanceKm} km, ${r.highlightCount} highlights (${r.source}/${r.router})`).join(' | ')}`);
-  return getPlannedRoutes('suggested');
+  return withEstimatesAll(getPlannedRoutes('suggested'));
+};
+
+/** A finished loop outside this band around the asked distance is stretched or pulled in (settleDistance()). */
+const SETTLE_LOW = 0.95;
+const SETTLE_HIGH = 1.08;
+const SETTLE_TOLERANCE = 0.05;
+
+/**
+ * The last word on distance. The base loop is fitted short on purpose (FIT_AIM) and the
+ * turn-offs fill the rest, but when they cannot (too few highlights beside the line, or ones
+ * that would bring the rider back over the same road), a quality test came back with 44.6 km
+ * for 50 and 48.2 for 60. This holds the finished line with anchors (anchorsOn()), keeps every
+ * highlight stop it was built through, and scales the anchors about the start until it fits.
+ * The new line is only taken when it is closer to the distance, rides no more road twice and
+ * keeps most of the highlights.
+ */
+const settleDistance = async (
+  start: LatLng, fitted: FittedLoop, pool: Highlight[], targetKm: number, ownSport: string, route: Router,
+  type: RouteType, avoid: RiddenIndex | null, tilt: Tilt = baseTilt(type)
+): Promise<FittedLoop> => {
+  const km = fitted.tour.distanceM / 1000;
+  if (km >= targetKm * SETTLE_LOW && km <= targetKm * SETTLE_HIGH) return fitted;
+  const coords = fitted.tour.coords;
+  const anchors = anchorsOn(coords.map(c => [c.lat, c.lng, c.alt] as [number, number, number]), start);
+  const along = indexLine(coords);
+  const highlightStops = [...fitted.stops.filter(c => c.id > 0), ...fitted.detours.map(h => asCandidate(h, start, ownSport, null))];
+  const stops = [...anchors, ...highlightStops]
+    .map(c => ({ c, at: along.nearest(c).at }))
+    .sort((a, b) => a.at - b.at)
+    .map(x => x.c);
+  let settled: FittedLoop;
+  try {
+    // Within 5%, not the fitting's 10%: stopping at the first round inside 10% left a quality
+    // test's road routes at 51-58 km for 60, all on the short side.
+    settled = await fitAnchors(start, stops, targetKm, Math.max(0.6, Math.min(1.6, targetKm / km)), route, SETTLE_TOLERANCE);
+  } catch {
+    return fitted;
+  }
+  const newKm = settled.tour.distanceM / 1000;
+  const before = passedHighlights(along, pool, new Set(), ownSport).length;
+  const after = passedHighlights(indexLine(settled.tour.coords), pool, new Set(), ownSport).length;
+  const better = Math.abs(newKm - targetKm) < Math.abs(km - targetKm)
+    && doubledKm(settled.tour.coords) <= doubledKm(coords) + 0.2
+    && after >= before * 0.85;
+  logger.info(`[Routes] Distance settled: ${km.toFixed(1)} → ${newKm.toFixed(1)} km for ${targetKm}, ${before} → ${after} highlights, ${better ? 'kept' : 'not kept'}`);
+  if (better) return { tour: settled.tour, stops: fitted.stops, detours: fitted.detours };
+  // Still short and stretching would cost road twice or highlights: a second round of turn-offs
+  // reaching further fills the distance instead, under the same rules as the first.
+  if (km < targetKm * SETTLE_LOW) {
+    // The caller's knobs, so a "more paved" rework does not fill up with turn-offs to sand.
+    const more = await addDetours(start, fitted, pool, targetKm, type, route, avoid,
+      { ...tilt, detourShare: 1.0, detourMax: Math.max(10, tilt.detourMax), detourReachM: Math.max(2500, tilt.detourReachM) });
+    if (more !== fitted) {
+      logger.info(`[Routes] Distance filled with turn-offs: ${km.toFixed(1)} → ${(more.tour.distanceM / 1000).toFixed(1)} km`);
+      // addDetours() keeps the earlier turn-offs and returns them with the new ones.
+      return more;
+    }
+  }
+  return fitted;
+};
+
+/** The unpaved share of a line by its surface per point, or null when it carries none. */
+const lineUnpavedShare = (tour: RoutedTour): number | null => {
+  if (!tour.surfaceAt) return null;
+  const s = surfaceShares(tour);
+  return s.unknown > 0.5 ? null : s.gravel + s.trail;
+};
+
+/** A gravel or mtb route under this share of the type's wanted unpaved share gets one go at a rougher line. */
+const ROUGHEN_BELOW = 0.8;
+
+/**
+ * One more try for a gravel or mountain bike loop that came out mostly paved: the same loop,
+ * held by anchors and its highlight stops (as in a rework), drawn with the "more unpaved"
+ * knobs. A real batch had one of three gravel routes at 30% next to two at 51-56%: its stops
+ * lay along a canal, and the base profile kept to the towpath. Taken only when it gains at
+ * least 6 points of unpaved, rides no more road twice, keeps 75% of the highlights and stays
+ * within the distance band (at 8 points and 80%, gains of 7 and 10 points were thrown away).
+ */
+const roughen = async (
+  start: LatLng, fitted: FittedLoop, pool: Highlight[], targetKm: number, type: RouteType, ownSport: string, rough: Router
+): Promise<FittedLoop> => {
+  if (type === 'road') return fitted;
+  const share = lineUnpavedShare(fitted.tour);
+  if (share === null || share >= WANTED_UNPAVED_SHARE[type] * ROUGHEN_BELOW) return fitted;
+  const coords = fitted.tour.coords;
+  const along = indexLine(coords);
+  const stops = [
+    ...anchorsOn(coords.map(c => [c.lat, c.lng, c.alt] as [number, number, number]), start),
+    ...fitted.stops.filter(c => c.id > 0),
+    ...fitted.detours.map(h => asCandidate(h, start, ownSport, null))
+  ].map(c => ({ c, at: along.nearest(c).at })).sort((a, b) => a.at - b.at).map(x => x.c);
+  let tried: FittedLoop;
+  try {
+    tried = await fitAnchors(start, stops, targetKm, 1, rough);
+  } catch {
+    return fitted;
+  }
+  const newShare = lineUnpavedShare(tried.tour) ?? 0;
+  const km = tried.tour.distanceM / 1000;
+  const before = passedHighlights(along, pool, new Set(), ownSport).length;
+  const after = passedHighlights(indexLine(tried.tour.coords), pool, new Set(), ownSport).length;
+  const better = newShare >= share + 0.06
+    && doubledKm(tried.tour.coords) <= doubledKm(coords) + 0.2
+    && after >= before * 0.75
+    && km >= targetKm * SETTLE_LOW && km <= targetKm * SETTLE_HIGH;
+  logger.info(`[Routes] Rougher line: unpaved ${Math.round(share * 100)}% → ${Math.round(newShare * 100)}%, ${before} → ${after} highlights, ${km.toFixed(1)} km, ${better ? 'kept' : 'not kept'}`);
+  return better ? { tour: tried.tour, stops: fitted.stops, detours: fitted.detours } : fitted;
+};
+
+/** A rework holds the route's shape with a point on its line about this often (km). */
+const ANCHOR_EVERY_KM = 7;
+
+/**
+ * Points on a stored line, evenly spread, as stops the router has to pass. They carry negative
+ * ids: no highlight has one, so nothing counts them as a highlight passed.
+ */
+const anchorsOn = (geometry: PlannedRoute['geometry'], start: LatLng): Candidate[] => {
+  const coords = geometry.map(([lat, lng]) => ({ lat, lng }));
+  const line = indexLine(coords);
+  const total = line.along[line.along.length - 1];
+  const count = Math.max(3, Math.min(10, Math.round(total / 1000 / ANCHOR_EVERY_KM)));
+  return Array.from({ length: count }, (_, i) => {
+    const p = line.pointAt((total * (i + 1)) / (count + 1));
+    return {
+      id: -(i + 1), name: '', sport: '', kind: 'point' as const, lat: p.lat, lng: p.lng, start: p, end: p,
+      lengthM: 0, rank: 0, imageUrl: null,
+      distKm: distanceKm(start, p), sector: sectorOf(bearingDeg(start, p)), own: false, nearby: 0, ridden: 0, rough: false
+    };
+  });
+};
+
+/** An anchor moved towards (scale < 1) or away from (scale > 1) the start. Highlights stay put. */
+const scaledStop = (start: LatLng, c: Candidate, scale: number): Candidate => {
+  if (c.id > 0 || scale === 1) return c;
+  const p = { lat: start.lat + (c.lat - start.lat) * scale, lng: start.lng + (c.lng - start.lng) * scale };
+  return { ...c, ...p, start: p, end: p, distKm: distanceKm(start, p) };
+};
+
+/**
+ * The route along its anchors, in their order (they are the old route's order, not a new
+ * shortest loop), scaled about the start until the distance fits. A new profile takes other
+ * roads between the same anchors, so the ride stays recognisably the same one.
+ */
+const fitAnchors = async (
+  start: LatLng, stops: Candidate[], targetKm: number, initialScale: number, route: Router, tolerance = DISTANCE_TOLERANCE
+): Promise<FittedLoop> => {
+  let scale = initialScale;
+  let current = [...stops];
+  let best: (FittedLoop & { cost: number }) | null = null;
+  for (let round = 0; round < 5; round++) {
+    const placed = current.map(c => scaledStop(start, c, scale));
+    const points = toWaypoints(start, placed);
+    let tour: RoutedTour;
+    try {
+      tour = await route(points);
+    } catch (err) {
+      if (!best) throw err;
+      break;
+    }
+    const km = tour.distanceM / 1000;
+    const doubled = doubledKm(tour.coords);
+    const cost = Math.abs(km - targetKm) + RETRACE_COST * doubled;
+    if (!best || cost < best.cost) best = { tour, stops: placed, detours: [], cost };
+    logger.info(`[Routes] Anchor round ${round + 1}: scale ${scale.toFixed(2)}, ${km.toFixed(1)} km (target ${targetKm.toFixed(1)}), ${doubled.toFixed(1)} km of the same road twice`);
+    // Road ridden twice: the anchors on that stretch are what pins the line to it (a "more
+    // unpaved" rework came back with 4.1 km twice). They go, and the rest is routed again.
+    if (doubled > 0.2) {
+      const line = indexLine(tour.coords);
+      const at = waypointIndices(tour.coords, points).map(i => line.along[i]);
+      const sticks = sticksOf(tour.coords).filter(st => st.toM - st.fromM >= SAME_ROAD_OK_M);
+      const pinned = new Set<number>();
+      points.forEach((p, i) => {
+        if (p.stopId !== undefined && p.stopId < 0 && sticks.some(st => at[i] >= st.fromM - 100 && at[i] <= st.backToM + 100)) pinned.add(p.stopId);
+      });
+      const anchorsLeft = current.filter(c => c.id < 0 && !pinned.has(c.id)).length;
+      if (pinned.size > 0 && anchorsLeft >= 3) {
+        current = current.filter(c => !pinned.has(c.id));
+        continue;
+      }
+    }
+    if (Math.abs(km - targetKm) / targetKm <= tolerance) break;
+    // A loop's length grows roughly with its radius.
+    scale *= Math.max(0.6, Math.min(1.6, targetKm / km));
+  }
+  return { tour: best!.tour, stops: best!.stops, detours: [] };
+};
+
+/** What the AI made of a custom wish, already checked against what the planner can do. */
+interface WishPlan {
+  change: 'unpaved' | 'paved' | 'highlights' | 'none';
+  distanceKm: number | null;
+  include: number[];
+  avoid: number[];
+  summary: string;
+}
+
+/**
+ * A custom rework's wish ("via the Regte Heide", "around 40 km, more forest"), turned into the
+ * knobs a rework has: a change of profile, a distance, highlights to go through or leave out.
+ * The AI reads the words and the names; code checks every id and number it returns and does the
+ * rest, as everywhere in the planner. Without an answer the wish cannot be read, and the rework
+ * says so instead of guessing.
+ */
+const interpretWish = async (original: PlannedRoute, wish: string, candidates: Candidate[]): Promise<WishPlan> => {
+  const s = original.surfaces;
+  const unpaved = s ? Math.round(((s.gravel ?? 0) + (s.trail ?? 0)) * 100) : null;
+  const passed = original.highlights.map(h => `${h.id} | ${h.name.replace(/\s+/g, ' ')} | km ${h.atKm.toFixed(1)}`).join('\n');
+  const routeText = [
+    `${ROUTE_TYPES[original.type].label}, ${original.distanceKm.toFixed(1)} km${unpaved !== null ? `, ${unpaved}% unpaved` : ''}, ${original.elevationUp} m climbing`,
+    `HIGHLIGHTS IT PASSES (${original.highlights.length}):`,
+    passed || '- none'
+  ].join('\n');
+  const prompt = renderPrompt('routes/rework-request', {
+    ROUTE: routeText,
+    HIGHLIGHT_COUNT: candidates.length,
+    HIGHLIGHTS: formatCandidates(candidates, false, original.type !== 'road'),
+    WISH: wish.replace(/\s+/g, ' ')
+  });
+  logger.info(`[Routes] Rework wish prompt (${prompt.length} chars), wish: ${wish}`);
+  const answer = await generateJson('Route rework', REWORK_SYSTEM_INSTRUCTION, prompt, {
+    temperature: 0.3, maxOutputTokens: 2048, stepMs: SELECT_STEP_MS,
+    repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
+  });
+  logger.info(`[Routes] Rework wish answer: ${JSON.stringify(answer)}`);
+  const known = new Set([...candidates.map(c => c.id), ...original.highlights.map(h => h.id)]);
+  const ids = (v: unknown, max: number) => (Array.isArray(v) ? v : []).map(Number).filter(id => known.has(id)).slice(0, max);
+  const change = ['unpaved', 'paved', 'highlights'].includes(answer?.change) ? answer.change : 'none';
+  const km = Number(answer?.distanceKm);
+  return {
+    change,
+    distanceKm: Number.isFinite(km) && km >= MIN_DISTANCE_KM && km <= MAX_DISTANCE_KM ? Math.round(km) : null,
+    include: ids(answer?.include, 6),
+    avoid: ids(answer?.avoid, 12),
+    summary: typeof answer?.summary === 'string' && answer.summary.trim() ? answer.summary.trim().slice(0, 300) : 'Reworked as asked.'
+  };
+};
+
+/**
+ * One route again, with one thing changed: more unpaved, more paved, more highlights, shorter
+ * or longer. It holds the route's shape with anchors on its line (anchorsOn()) and lets the
+ * adjusted knobs choose the roads between them: the cross-referencing and the detours run
+ * again, then one naming call. For "more highlights" the stops the route was built around are
+ * kept too. Shorter and longer move the anchors towards or away from the start.
+ *
+ * The first version rebuilt the route from its one or two chosen highlights alone. With a
+ * rougher profile those turned into dead ends, were taken out one by one, and "more unpaved"
+ * on a 52 km loop came back as a different 31 km one. A suggestion is replaced in place; a
+ * saved route is kept and the new version comes in as a suggestion next to it.
+ */
+const runRework = async (
+  id: number, adjust: RouteAdjustment, adventure: boolean, wish: string | null
+): Promise<{ route: PlannedRoute; summary: string | null }> => {
+  const original = getPlannedRoute(id);
+  if (!original) throw new RouteError(404, 'Route not found.');
+  if (adjust === 'custom' && !wish) throw new RouteError(400, 'Say what you would like different.');
+  let tilt = tiltFor(original.type, adjust);
+  const baseKm = original.targetKm ?? original.distanceKm;
+  const req: RouteRequest = {
+    start: { lat: original.start.lat, lng: original.start.lng, label: original.start.label },
+    type: original.type,
+    distanceKm: Math.round(Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, baseKm * tilt.distanceScale))),
+    count: 1, wishes: null, adventure
+  };
+  const startedAt = Date.now();
+  const prepared = await prepare(req, tilt, id);
+  const { ownSport, avoid, measured, routerFor, finish } = prepared;
+  let { pool, candidates, route } = prepared;
+
+  // Custom: the AI reads the wish and picks the knobs; from here on it is an ordinary rework.
+  let plan: WishPlan | null = null;
+  if (adjust === 'custom' && wish) {
+    progress = { step: 'ai' };
+    try {
+      plan = await interpretWish(original, wish, candidates);
+    } catch (err: any) {
+      logger.warn(`[Routes] Rework wish not read: ${err.response?.data?.error?.message ?? err.message}`);
+      throw new RouteError(502, err.response?.status === 429
+        ? 'The AI quota is used up for now, so the wish could not be read. The other rework options still work.'
+        : 'The AI did not answer, so the wish could not be read. Try again in a moment.');
+    }
+    if (plan.change !== 'none') tilt = tiltFor(original.type, plan.change);
+    if (plan.distanceKm) req.distanceKm = plan.distanceKm;
+    if (plan.avoid.length > 0) {
+      const gone = new Set(plan.avoid);
+      pool = pool.filter(h => !gone.has(h.id));
+      candidates = candidates.filter(c => !gone.has(c.id));
+    }
+    route = routerFor(tilt);
+  }
+
+  const anchors = anchorsOn(original.geometry, req.start);
+  // "More highlights" and "Longer" keep what the route was built around; the others are free to
+  // leave a highlight that no longer suits them (a gravel path, for "more paved").
+  const byId = new Map(pool.map(h => [h.id, h]));
+  // Longer keeps them too: anchors scaled outward alone left the highlight areas behind (31 → 17).
+  // A custom wish keeps them unless it named them to avoid, and adds what it asked to include.
+  const kept = adjust === 'highlights' || adjust === 'longer' || adjust === 'shorter' || adjust === 'custom'
+    ? original.highlights.filter(h => h.chosen && byId.has(h.id)).map(h => ({ c: asCandidate(byId.get(h.id)!, req.start, ownSport, avoid), at: h.atKm }))
+    : [];
+  const included = (plan?.include ?? []).filter(i => !kept.some(k => k.c.id === i)).map(i => byId.get(i)).filter((h): h is Highlight => !!h);
+  // Anchors near a highlight to avoid would pin the line to it.
+  const avoided = (plan?.avoid ?? []).map(i => original.highlights.find(h => h.id === i)).filter((h): h is RouteHighlight => !!h);
+  const anchorsKept = anchors.filter(a => !avoided.some(h => distanceKm(a, h) < 0.8));
+  const along = indexLine(original.geometry.map(([lat, lng]) => ({ lat, lng })));
+  // Over the stop limit, anchors and kept highlights are both thinned evenly along the line:
+  // cutting the sorted list short would drop the last part of the route's shape and leave it
+  // free to wander. "Chosen" includes every turn-off, so a rich route can hold more highlights
+  // than the limit on its own; at least three anchors always stay to hold the shape.
+  const stopLimit = MAX_STOPS + 4;
+  const evenly = <T>(list: T[], n: number): T[] =>
+    n >= list.length ? list : Array.from({ length: Math.max(0, n) }, (_, i) => list[Math.floor(((i + 0.5) * list.length) / n)]);
+  const thinned = evenly(anchorsKept, Math.min(anchorsKept.length, Math.max(3, stopLimit - kept.length)));
+  const keptThinned = evenly([...kept].sort((a, b) => a.at - b.at), stopLimit - thinned.length);
+  const stops = [
+    ...thinned.map(c => ({ c, at: along.nearest(c).at / 1000 })),
+    ...keptThinned
+  ].sort((a, b) => a.at - b.at).map(x => x.c);
+  logger.info(`[Routes] Rework of "${original.name}" (${adjust}): ${anchors.length} anchors + ${kept.length} highlights, Komoot ${tilt.komootSport}, Garmin ${tilt.garminType}, unpaved km worth ${tilt.unpavedKm}, ${req.distanceKm} km`);
+
+  progress = { step: 'routing', done: 0, total: 1 };
+  // Longer and shorter: the generation's own fitting, from the stops the route was built around,
+  // adding or dropping highlights until the new distance fits. Scaling anchors outward made a
+  // "longer" 55 km for 63 and left the highlight areas behind.
+  // A custom wish that adds places or changes the distance is a reshape, not a redraw: fitted
+  // like a generated loop from the kept stops plus the ones it asked for.
+  const reshape = adjust === 'custom' && (included.length > 0 || (plan?.distanceKm != null && Math.abs(plan.distanceKm - baseKm) / baseKm > 0.08));
+  const resize = ((adjust === 'longer' || adjust === 'shorter') && kept.length >= 2) || reshape;
+  const resizeStops = [...kept.map(k => k.c), ...included.map(h => asCandidate(h, req.start, ownSport, avoid))];
+  const loop = resize && resizeStops.length >= 2
+    ? await fitLoop(req.start, resizeStops, candidates, req.distanceKm * tilt.fitAim, route)
+    : await fitAnchors(req.start, stops, req.distanceKm * tilt.fitAim, tilt.distanceScale, route);
+  const detoured = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid, tilt);
+  // More highlights: a second round of turn-offs on the first. One round added two to a loop
+  // of 28; each round stops where the next turn-off would bring the rider back over a road.
+  // addDetours() keeps the first round's turn-offs as stops and returns them with the new ones.
+  const widened = adjust === 'highlights'
+    ? await addDetours(req.start, detoured, pool, req.distanceKm, req.type, route, avoid, { ...tilt, detourShare: tilt.detourShare + 0.04 })
+    : detoured;
+  const settled = await settleDistance(req.start, widened, pool, req.distanceKm, ownSport, route, req.type, avoid, tilt);
+  // A gravel or mtb route the athlete did not ask to make more paved gets the same second
+  // chance at a rougher line as a generated one: a "shorter" loop pulled in towards town
+  // dropped from 41% to 26% unpaved.
+  const fitted = adjust === 'paved' || plan?.change === 'paved' ? settled
+    : await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
+  const tour = await finish(fitted.tour);
+  const draft = makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
+    new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured);
+  logger.info(`[Routes] Rework done: ${draft.km.toFixed(1)} km on ${tour.router}, ${draft.highlights.length} highlights (quality ${draft.quality.toFixed(1)}), unpaved ${Math.round(((tour.surfaces.gravel + tour.surfaces.trail) || 0) * 100)}% (was ${Math.round(((original.surfaces?.gravel ?? 0) + (original.surfaces?.trail ?? 0)) * 100)}%)`);
+
+  progress = { step: 'naming' };
+  const [naming] = await nameDrafts([draft], req);
+  const next = toNewRoute(draft, naming, req, pavedSpeedKmh(req.type));
+  let resultId = id;
+  if (original.status !== 'suggested' || !rewriteSuggestedRoute(id, next)) resultId = addSuggestedRoute(next);
+  logger.info(`[Routes] Rework stored in ${((Date.now() - startedAt) / 1000).toFixed(1)}s as route ${resultId}`);
+  const stored = getPlannedRoute(resultId);
+  if (!stored) throw new RouteError(500, 'The reworked route could not be stored.');
+  return { route: withEstimates(stored), summary: plan?.summary ?? null };
+};
+
+/** Rework one route. Shares the single-flight lock with a full generation. */
+export const reworkRoute = (
+  id: number, adjust: RouteAdjustment, adventure: boolean, wish: string | null = null
+): Promise<{ route: PlannedRoute; summary: string | null }> => {
+  if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
+  const run = runRework(id, adjust, adventure, wish);
+  // The lock only waits for the run; its failure is the caller's (and handled there). Without
+  // the rejection handler this copy of a failed run would be an unhandled rejection.
+  inFlight = run.then(() => [] as PlannedRoute[], () => [] as PlannedRoute[]).finally(() => { inFlight = null; progress = null; });
+  return run;
 };
 
 /**

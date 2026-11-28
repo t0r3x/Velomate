@@ -309,6 +309,17 @@ export interface RouteHighlight {
   imageUrl: string | null
   /** True when the AI built the route around it; false when the route merely passes it. */
   chosen: boolean
+  /** Other highlights within 500 m and within 1.5 km of it. Absent on routes made before this was measured. */
+  close?: number
+  around?: number
+}
+
+export interface RouteEffort {
+  level: 'easy' | 'moderate' | 'hard' | 'very-hard'
+  /** The athlete's median and longest ride lately (minutes). */
+  typicalMin: number | null
+  longestMin: number | null
+  rides: number
 }
 
 export interface PlannedRoute {
@@ -331,6 +342,8 @@ export interface PlannedRoute {
   elevationDown: number
   durationMin: number | null
   durationSource: 'athlete' | 'typical' | null
+  /** How hard it is for the athlete now, against their own recent rides. */
+  effort?: RouteEffort
   start: RoutePlace
   /** [lat, lng, altitude] per point. */
   geometry: Array<[number, number, number]>
@@ -370,6 +383,9 @@ export interface RoutesResponse {
   progress: RouteProgress | null
   limits: RouteLimits
 }
+
+/** What the athlete can ask of one finished route. */
+export type RouteAdjustment = 'unpaved' | 'paved' | 'highlights' | 'shorter' | 'longer' | 'custom'
 
 export interface RouteRequest {
   start: RoutePlace

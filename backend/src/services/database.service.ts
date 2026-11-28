@@ -800,6 +800,18 @@ export interface RouteHighlight {
   imageUrl: string | null;
   /** True when the AI built the route around it; false when the route merely passes it. */
   chosen: boolean;
+  /** Other highlights within 500 m and within 1.5 km of it. Absent on routes made before this was measured. */
+  close?: number;
+  around?: number;
+}
+
+export interface RouteEffort {
+  level: 'easy' | 'moderate' | 'hard' | 'very-hard';
+  /** The athlete's median and longest ride lately (minutes), what the level is measured against. */
+  typicalMin: number | null;
+  longestMin: number | null;
+  /** How many recent rides those come from; 0 means the level is by the route alone. */
+  rides: number;
 }
 
 export interface PlannedRoute {
@@ -815,6 +827,8 @@ export interface PlannedRoute {
   durationMin: number | null;
   /** 'athlete' = from the athlete's own average speed on this kind of ride, 'typical' = a usual speed for the bike type. */
   durationSource: 'athlete' | 'typical' | null;
+  /** How hard the route is for this athlete now. Computed when routes are read, never stored. */
+  effort?: RouteEffort;
   /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
   source: 'ai' | 'garmin' | 'highlights';
   /** Whose routing drew the line: Garmin's popularity routing, Komoot's, or 'mixed' when each stretch was taken from the one that passed more highlights. */
@@ -897,6 +911,13 @@ export const getActivityTracks = (): Array<Array<[number, number]>> =>
     .map(r => parseJson<Array<[number, number]>>(r.geometry, []))
     .filter(track => Array.isArray(track) && track.length > 1);
 
+/** One ride's stored track, or null when there is none (not fetched, or no GPS). */
+export const getActivityTrack = (activityId: string): Array<[number, number]> | null => {
+  const row = db.prepare(`SELECT geometry FROM activity_track WHERE activityId = ? AND geometry != '[]'`).get(activityId) as { geometry: string } | undefined;
+  const track = row ? parseJson<Array<[number, number]>>(row.geometry, []) : [];
+  return track.length > 1 ? track : null;
+};
+
 export const saveActivityTrack = (activityId: string, geometry: Array<[number, number]>): void => {
   db.prepare('INSERT OR REPLACE INTO activity_track (activityId, geometry, fetchedAt) VALUES (?, ?, ?)')
     .run(activityId, JSON.stringify(geometry), new Date().toISOString());
@@ -912,39 +933,50 @@ export const getPlannedRoutes = (status: RouteStatus): PlannedRoute[] => {
 export const getPlannedRoute = (id: number): PlannedRoute | null =>
   rowToRoute(db.prepare('SELECT * FROM planned_route WHERE id = ?').get(id));
 
+const ROUTE_COLUMNS = [
+  'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
+  'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare'
+];
+
+/** A new route as the row's named parameters. */
+const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
+  name: r.name, description: r.description, type: r.type, targetKm: r.targetKm,
+  distanceKm: r.distanceKm, elevationUp: r.elevationUp, elevationDown: r.elevationDown,
+  durationMin: r.durationMin, durationSource: r.durationSource,
+  startLat: r.start.lat, startLng: r.start.lng, startLabel: r.start.label,
+  geometry: JSON.stringify(r.geometry), highlights: JSON.stringify(r.highlights),
+  surfaces: r.surfaces ? JSON.stringify(r.surfaces) : null,
+  highlightCount: r.highlightCount, highlightsPer10Km: r.highlightsPer10Km, generatedAt,
+  source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare
+});
+
+const insertSuggested = () => db.prepare(`
+  INSERT INTO planned_route (status, ${ROUTE_COLUMNS.join(', ')})
+  VALUES ('suggested', ${ROUTE_COLUMNS.map(c => `@${c}`).join(', ')})
+`);
+
 /**
  * Store a new batch of suggestions. The previous batch goes in the same transaction, so the
  * list never holds two batches at once; saved routes are never touched.
  */
 export const replaceSuggestedRoutes = (routes: NewPlannedRoute[]): void => {
-  const insert = db.prepare(`
-    INSERT INTO planned_route (
-      name, description, type, status, targetKm, distanceKm, elevationUp, elevationDown,
-      durationMin, durationSource, startLat, startLng, startLabel, geometry, highlights, surfaces,
-      highlightCount, highlightsPer10Km, generatedAt, source, router, garminShare, newShare
-    ) VALUES (
-      @name, @description, @type, 'suggested', @targetKm, @distanceKm, @elevationUp, @elevationDown,
-      @durationMin, @durationSource, @startLat, @startLng, @startLabel, @geometry, @highlights, @surfaces,
-      @highlightCount, @highlightsPer10Km, @generatedAt, @source, @router, @garminShare, @newShare
-    )
-  `);
+  const insert = insertSuggested();
   const generatedAt = new Date().toISOString();
   db.transaction(() => {
     db.prepare(`DELETE FROM planned_route WHERE status = 'suggested'`).run();
-    for (const r of routes) {
-      insert.run({
-        name: r.name, description: r.description, type: r.type, targetKm: r.targetKm,
-        distanceKm: r.distanceKm, elevationUp: r.elevationUp, elevationDown: r.elevationDown,
-        durationMin: r.durationMin, durationSource: r.durationSource,
-        startLat: r.start.lat, startLng: r.start.lng, startLabel: r.start.label,
-        geometry: JSON.stringify(r.geometry), highlights: JSON.stringify(r.highlights),
-        surfaces: r.surfaces ? JSON.stringify(r.surfaces) : null,
-        highlightCount: r.highlightCount, highlightsPer10Km: r.highlightsPer10Km, generatedAt,
-        source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare
-      });
-    }
+    for (const r of routes) insert.run(routeParams(r, generatedAt));
   })();
 };
+
+/** One more suggestion next to the current batch (a saved route reworked). Returns its id. */
+export const addSuggestedRoute = (route: NewPlannedRoute): number =>
+  Number(insertSuggested().run(routeParams(route, new Date().toISOString())).lastInsertRowid);
+
+/** A suggestion replaced in place by its reworked version: same id, same place in the list. */
+export const rewriteSuggestedRoute = (id: number, route: NewPlannedRoute): boolean =>
+  db.prepare(`UPDATE planned_route SET ${ROUTE_COLUMNS.map(c => `${c} = @${c}`).join(', ')} WHERE id = @id AND status = 'suggested'`)
+    .run({ ...routeParams(route, new Date().toISOString()), id }).changes > 0;
 
 /** Keep a suggestion. Returns false when the id does not exist. */
 export const savePlannedRoute = (id: number): boolean =>

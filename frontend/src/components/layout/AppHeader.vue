@@ -35,13 +35,15 @@
 
     <div class="ah-actions">
       <!-- The way to the route planner, and back from it: the app's only other view. -->
+      <!-- A labelled pill, not one more icon: as a bare glyph beside the two dialog buttons the
+           athlete did not notice it ("ik wil dat de route knop meer opvalt"). -->
       <button
-        type="button" class="ah-action" :class="{ 'is-current': onRoutes }"
+        type="button" class="ah-action ah-nav"
         :aria-label="onRoutes ? 'Back to the dashboard' : 'Route planner'"
-        :title="onRoutes ? 'Back to the dashboard' : 'Route planner'"
         @click="router.push(onRoutes ? '/' : '/routes')"
       >
         <i class="fa-solid" :class="onRoutes ? 'fa-arrow-left' : 'fa-route'"></i>
+        <span class="ah-nav-label">{{ onRoutes ? 'Dashboard' : 'Route planner' }}</span>
       </button>
       <!-- Same glyphs as the dialogs they open (Training Profile: user-gear, Preferences: wrench). -->
       <button type="button" class="ah-action" aria-label="Training profile" @click="emit('open-profile')">
@@ -443,8 +445,21 @@ const tip = computed(() => {
   cursor: pointer;
 }
 .ah-action:hover { color: var(--text-primary); background: var(--raise); }
-/* The view you are in: the accent marks an active state, as it does on the range presets. */
-.ah-action.is-current { color: var(--text-primary); border-color: var(--primary-color); }
+/* The way between the two views: a labelled pill with the accent edge, so it reads as a place
+   to go rather than one more setting. Outlined, not filled: the screens keep their own primary. */
+.ah-action.ah-nav {
+  width: auto;
+  gap: 0.45rem;
+  padding: 0 0.9rem;
+  margin-right: 0.35rem;
+  border: 1px solid var(--primary-color);
+  border-radius: var(--radius-pill);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ah-action.ah-nav i { color: var(--primary-color); }
 .ah-action:focus-visible { outline: none; }
 .kbd-nav .ah-action:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
 
@@ -467,6 +482,13 @@ const tip = computed(() => {
 .app-header--titlebar .ah-item,
 .app-header--titlebar .ah-action { -webkit-app-region: no-drag; }
 .app-header--titlebar .ah-action { width: 2.1rem; height: 2.1rem; }
+.app-header--titlebar .ah-action.ah-nav { width: auto; }
+/* On a phone the label goes and the pill is a circle again, or the header no longer fits. */
+@media (max-width: 480px) {
+  .ah-nav-label { display: none; }
+  .ah-action.ah-nav { width: 2.25rem; padding: 0; margin-right: 0; border-radius: 50%; }
+  .app-header--titlebar .ah-action.ah-nav { width: 2.1rem; }
+}
 
 /* Below ~820px brand, items and actions no longer fit one row, and the last item wrapped on its
    own. The items get their own row instead, and that row never wraps: three items always fit it. */

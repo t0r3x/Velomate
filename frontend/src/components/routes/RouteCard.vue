@@ -7,6 +7,7 @@
       <span class="rp-card-source">
         {{ sourceLabel(route) }}
         <template v-if="showType"> · {{ routeTypeLabel(route.type) }}</template>
+        <template v-if="route.effort"> · <span class="rp-effort" :class="`is-${route.effort.level}`">{{ EFFORT_LABELS[route.effort.level] }}</span></template>
       </span>
       <span class="rp-card-name">{{ route.name }}</span>
       <span class="rp-card-stats">
@@ -37,6 +38,10 @@
           <dt>Highlights</dt>
           <dd>{{ route.highlightsPer10Km.toFixed(1) }} per 10 km</dd>
         </div>
+        <div v-if="clustered != null">
+          <dt>In clusters</dt>
+          <dd>{{ clustered }}% of them lie with 2 or more others within 500 m</dd>
+        </div>
         <div v-if="surface">
           <dt>Surface</dt>
           <dd>{{ surface }}</dd>
@@ -45,9 +50,13 @@
           <dt>New to you</dt>
           <dd>{{ Math.round(route.newShare * 100) }}% of the roads</dd>
         </div>
+        <div v-if="route.effort">
+          <dt>Effort</dt>
+          <dd>{{ EFFORT_LABELS[route.effort.level] }}: {{ effortText(route) }}</dd>
+        </div>
         <div>
           <dt>Riding time</dt>
-          <dd>{{ route.durationSource === 'athlete' ? 'at your own average speed' : 'at a typical speed' }}</dd>
+          <dd>{{ route.durationSource === 'athlete' ? 'at your own pace, slower on unpaved and climbs' : 'at a typical pace, slower on unpaved and climbs' }}</dd>
         </div>
         <div>
           <dt>Line</dt>
@@ -82,6 +91,12 @@
         </button>
         <a class="btn btn-secondary btn-sm" :href="routeGpxUrl(route.id)" download>GPX</a>
         <button
+          type="button" class="btn btn-secondary btn-sm" :disabled="!!busy || generating" @click="adjusting = true"
+        >
+          <i v-if="busy === 'rework'" class="fa-solid fa-spinner fa-spin"></i>
+          {{ busy === 'rework' ? 'Reworking' : 'Rework' }}
+        </button>
+        <button
           v-if="!route.garminCourseId"
           type="button" class="btn btn-secondary btn-sm" :disabled="!!busy" @click="emit('send')"
         >
@@ -100,6 +115,10 @@
           <i class="fa-solid" :class="busy === 'delete' ? 'fa-spinner fa-spin' : 'fa-trash'"></i>
         </button>
       </div>
+      <ReworkDialog
+        :open="adjusting" :route-name="route.name" :saved="route.status === 'saved'"
+        @pick="pick" @close="adjusting = false"
+      />
       <p v-if="route.garminSyncedAt" class="rp-card-note">
         <i class="fa-solid fa-check"></i> In Garmin Connect as a private course
       </p>
@@ -109,18 +128,27 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { PlannedRoute } from '@/types'
+import type { PlannedRoute, RouteAdjustment } from '@/types'
+import ReworkDialog from './ReworkDialog.vue'
 import { routeGpxUrl } from '@/api/client'
-import { formatDuration, formatKm, routeTypeLabel, routerText, sourceLabel, surfaceText } from '@/utils/routes'
+import { EFFORT_LABELS, effortText, formatDuration, formatKm, routeTypeLabel, routerText, sourceLabel, surfaceText } from '@/utils/routes'
 
 const props = defineProps<{
   route: PlannedRoute
   selected: boolean
-  busy?: 'save' | 'send' | 'delete'
+  busy?: 'save' | 'send' | 'delete' | 'rework'
+  /** A generation or another rework is running: one at a time. */
+  generating?: boolean
   /** Saved routes mix bike types, a batch of suggestions never does. */
   showType?: boolean
 }>()
-const emit = defineEmits<{ select: []; save: []; send: []; remove: [] }>()
+const emit = defineEmits<{ select: []; save: []; send: []; remove: []; rework: [adjust: RouteAdjustment, wish?: string] }>()
+
+const adjusting = ref(false)
+function pick(adjust: RouteAdjustment, wish?: string) {
+  adjusting.value = false
+  emit('rework', adjust, wish)
+}
 
 /** Highlights listed before "Show all". The AI's own picks always make the cut. */
 const COLLAPSED = 8
@@ -135,4 +163,10 @@ const shownHighlights = computed(() => {
 })
 
 const surface = computed(() => surfaceText(props.route))
+/** Share of the passed highlights that sit among others: the athlete's own reading of Komoot. */
+const clustered = computed(() => {
+  const measured = props.route.highlights.filter(h => h.close != null)
+  if (measured.length === 0) return null
+  return Math.round((measured.filter(h => (h.close ?? 0) >= 2).length / measured.length) * 100)
+})
 </script>

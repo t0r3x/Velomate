@@ -2,9 +2,9 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
-  postSendRouteToGarmin, apiErrorText
+  postSendRouteToGarmin, postReworkRoute, apiErrorText
 } from '@/api/client'
-import type { PlannedRoute, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
+import type { PlannedRoute, RouteAdjustment, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
 
 /**
  * The route planner: the request form, the current batch of suggestions, the saved routes and
@@ -15,10 +15,11 @@ import type { PlannedRoute, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, 
  * changes a route.
  */
 export type RouteTab = 'suggestions' | 'saved'
+export type RouteBusy = 'save' | 'send' | 'delete' | 'rework'
 
 interface ActionResult { ok: boolean; error?: string }
 
-const DEFAULT_LIMITS: RouteLimits = { minKm: 10, maxKm: 250, maxCount: 4, maxWishes: 300 }
+const DEFAULT_LIMITS: RouteLimits = { minKm: 10, maxKm: 250, maxCount: 10, maxWishes: 300 }
 const PROGRESS_POLL_MS = 1500
 
 export const useRoutesStore = defineStore('routes', () => {
@@ -45,8 +46,8 @@ export const useRoutesStore = defineStore('routes', () => {
 
   const tab        = ref<RouteTab>('suggestions')
   const selectedId = ref<number | null>(null)
-  /** Route ids with a save / send / delete in flight, for per-card busy states. */
-  const busy       = ref<Record<number, 'save' | 'send' | 'delete' | undefined>>({})
+  /** Route ids with a save / send / delete / rework in flight, for per-card busy states. */
+  const busy       = ref<Record<number, RouteBusy | undefined>>({})
 
   const visible  = computed(() => (tab.value === 'saved' ? saved.value : suggestions.value))
   const selected = computed(() => visible.value.find(r => r.id === selectedId.value) ?? null)
@@ -134,7 +135,7 @@ export const useRoutesStore = defineStore('routes', () => {
     else suggestions.value = [...suggestions.value, route]
   }
 
-  async function withBusy(id: number, what: 'save' | 'send' | 'delete', run: () => Promise<void>, fallback: string): Promise<ActionResult> {
+  async function withBusy(id: number, what: RouteBusy, run: () => Promise<void>, fallback: string): Promise<ActionResult> {
     if (busy.value[id]) return { ok: false }
     busy.value = { ...busy.value, [id]: what }
     try {
@@ -155,6 +156,34 @@ export const useRoutesStore = defineStore('routes', () => {
     tab.value = 'saved'
     selectedId.value = route.id
   }, 'The route could not be saved.')
+
+  /**
+   * The route again with one thing changed. A suggestion is replaced where it stands; a saved
+   * route stays saved and the new version arrives among the suggestions, selected.
+   */
+  /** What the AI made of the last custom wish, for the toast. */
+  const reworkSummary = ref<string | null>(null)
+  const rework = (id: number, adjust: RouteAdjustment, wish?: string) => withBusy(id, 'rework', async () => {
+    reworkSummary.value = null
+    generating.value = true
+    progress.value = { step: 'routing', done: 0, total: 1 }
+    const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
+    try {
+      const { route, summary } = await postReworkRoute(id, adjust, adventure.value, wish)
+      reworkSummary.value = summary
+      if (route.id === id) {
+        suggestions.value = suggestions.value.map(r => (r.id === id ? route : r))
+      } else {
+        suggestions.value = [...suggestions.value, route]
+      }
+      tab.value = 'suggestions'
+      selectedId.value = route.id
+    } finally {
+      clearInterval(timer)
+      generating.value = false
+      progress.value = null
+    }
+  }, 'The route could not be reworked.')
 
   const remove = (id: number) => withBusy(id, 'delete', async () => {
     await deleteRoute(id)
@@ -195,7 +224,7 @@ export const useRoutesStore = defineStore('routes', () => {
     suggestions, saved, prefs, limits, loaded,
     start, type, distanceKm, count, wishes, adventure,
     generating, progress, error, notice,
-    tab, selectedId, busy, visible, selected,
-    load, generate, save, remove, sendToGarmin, setHome, setTab
+    tab, selectedId, busy, visible, selected, reworkSummary,
+    load, generate, save, rework, remove, sendToGarmin, setHome, setTab
   }
 })

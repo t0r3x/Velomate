@@ -22,8 +22,7 @@ import type {
   RoutePrefs,
   RouteProgress,
   RouteRequest,
-  RoutesResponse
-} from '@/types'
+  RoutesResponse, RouteAdjustment } from '@/types'
 
 class ApiError extends Error {
   constructor(
@@ -294,6 +293,12 @@ export const getRoutePlaceName = (lat: number, lng: number) =>
 
 export const postSaveRoute = (id: number) =>
   request<{ route: PlannedRoute }>(`/api/routes/${id}/save`, { method: 'POST' })
+
+export const postReworkRoute = (id: number, adjust: RouteAdjustment, adventure: boolean, wish?: string) =>
+  request<{ route: PlannedRoute; summary: string | null }>(`/api/routes/${id}/rework`, {
+    method: 'POST',
+    body: JSON.stringify({ adjust, adventure, wish })
+  })
 
 export const deleteRoute = (id: number) =>
   request<{ success: true }>(`/api/routes/${id}`, { method: 'DELETE' })

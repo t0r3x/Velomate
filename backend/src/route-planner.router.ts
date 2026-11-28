@@ -5,12 +5,12 @@ import {
 } from './services/database.service';
 import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
-  buildGpx, gpxFileName, RouteError,
+  buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS, withEstimatesAll,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
-import { createGarminCourse, garminRoutingAvailable, probeGarminRouting, garminActivityTrack } from './services/garmin-routes.service';
-import { getStoredActivities } from './services/database.service';
+import { createGarminCourse, garminRoutingAvailable, probeGarminRouting, garminActivityTrack, withGarminSurface } from './services/garmin-routes.service';
+import { getStoredActivities, getActivityTrack } from './services/database.service';
 import { getGeminiKey } from './services/gemini.service';
 import logger from './logger';
 
@@ -39,8 +39,8 @@ const parseCoord = (lat: unknown, lng: unknown) => sanitizeStart({ lat: Number(l
 /** Everything the planner view needs to draw itself: both lists, the preferences, and whether a generation is running. */
 routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
   res.json({
-    suggestions: getPlannedRoutes('suggested'),
-    saved: getPlannedRoutes('saved'),
+    suggestions: withEstimatesAll(getPlannedRoutes('suggested')),
+    saved: withEstimatesAll(getPlannedRoutes('saved')),
     prefs: getRoutePrefs(),
     progress: getRouteProgress(),
     limits: { minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM, maxCount: MAX_ROUTE_COUNT, maxWishes: MAX_WISHES_CHARS }
@@ -62,6 +62,21 @@ routePlannerRouter.post('/api/routes/generate', async (req: Request, res: Respon
     res.json({ suggestions, prefs: getRoutePrefs(), notice: getRouteNotice() });
   } catch (err: any) {
     fail(res, err, 'Routes could not be generated.');
+  }
+});
+
+/** One route again with one thing changed (see reworkRoute()). Answers with the new version. */
+routePlannerRouter.post('/api/routes/:id/rework', async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const adjust = req.body?.adjust;
+  if (!Number.isInteger(id)) return res.status(404).json({ error: 'Route not found.' });
+  if (!ROUTE_ADJUSTMENTS.includes(adjust)) return res.status(400).json({ error: 'Unknown adjustment.' });
+  const wish = typeof req.body?.wish === 'string' && req.body.wish.trim() ? req.body.wish.trim().slice(0, MAX_REWORK_NOTE_CHARS) : null;
+  try {
+    const { route, summary } = await reworkRoute(id, adjust as RouteAdjustment, req.body?.adventure === true, wish);
+    res.json({ route, summary });
+  } catch (err: any) {
+    fail(res, err, 'The route could not be reworked.');
   }
 });
 
@@ -91,7 +106,8 @@ routePlannerRouter.post('/api/routes/:id/save', (req: Request, res: Response) =>
   const route = routeFromParam(req, res);
   if (!route) return;
   savePlannedRoute(route.id);
-  res.json({ route: getPlannedRoute(route.id) });
+  const saved = getPlannedRoute(route.id);
+  res.json({ route: saved && withEstimates(saved) });
 });
 
 routePlannerRouter.delete('/api/routes/:id', (req: Request, res: Response) => {
@@ -117,7 +133,7 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
   const route = routeFromParam(req, res);
   if (!route) return;
   if (route.garminCourseId) {
-    return res.json({ route, alreadySent: true });
+    return res.json({ route: withEstimates(route), alreadySent: true });
   }
   try {
     if (!(await garminRoutingAvailable())) return res.status(401).json({ error: 'Not connected to Garmin. Reconnect and try again.' });
@@ -125,7 +141,8 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
     // A course in Garmin belongs to a route worth keeping: sending one saves it too.
     savePlannedRoute(route.id);
     markPlannedRouteSynced(route.id, courseId);
-    res.json({ route: getPlannedRoute(route.id), alreadySent: false });
+    const sent = getPlannedRoute(route.id);
+    res.json({ route: sent && withEstimates(sent), alreadySent: false });
   } catch (err: any) {
     logger.error(`[Routes] Send to Garmin failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
     res.status(502).json({ error: 'Garmin did not accept the route. You can still download it as GPX and import it in Garmin Connect.' });
@@ -152,5 +169,18 @@ routePlannerRouter.get('/api/debug/garmin-routing', async (req: Request, res: Re
       report['activity track (GET /activity-service/activity/{id}/details)'] = { failed: err.response?.status ?? err.message };
     }
   }
+  // How unpaved the athlete's own recent rides of this type are, by Garmin: the yardstick for
+  // what a gravel or mountain bike route should come to.
+  const wanted = req.query.type === 'mtb' ? /mountain/ : req.query.type === 'road' ? /road/ : /gravel/;
+  const own = getStoredActivities().filter(a => wanted.test(String(a.type ?? ''))).slice(0, 5);
+  const surfaces: unknown[] = [];
+  for (const ride of own) {
+    const track = getActivityTrack(String(ride.activityId));
+    if (!track) { surfaces.push({ date: String(ride.startTime).slice(0, 10), km: ride.distanceKm, track: 'none stored' }); continue; }
+    const coords = track.map(([lat, lng]) => ({ lat, lng, alt: 0 }));
+    const tour = await withGarminSurface({ distanceM: 0, durationS: 0, elevationUp: 0, elevationDown: 0, coords, surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: 'garmin' });
+    surfaces.push({ date: String(ride.startTime).slice(0, 10), km: ride.distanceKm, unpavedShare: tour.surfaces.unknown > 0.5 ? null : Math.round(tour.surfaces.trail * 100) / 100 });
+  }
+  report['own rides: unpaved share by Garmin'] = surfaces;
   res.json(report);
 });

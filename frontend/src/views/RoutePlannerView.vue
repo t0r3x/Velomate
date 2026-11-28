@@ -49,9 +49,12 @@
               <dd>
                 A highlight is a place or a stretch that riders on Komoot recommended to each other.
                 Once a route is drawn, Velomate counts every highlight its line really passes (within
-                about 100 m), not only the ones the AI built it around. That count is the quality
-                signal: a road that many riders recommended pieces of is a road worth riding. Routes
-                are listed with the most highlights per kilometre first. On the map the filled dots are
+                about 60 m), not only the ones the AI built it around. That count is the quality
+                signal: a road that many riders recommended pieces of is a road worth riding. Each
+                highlight is weighed by how many others lie around it, within 500 m above all:
+                where several lie together, riders were enthusiastic about the area, and a lone one
+                counts only a quarter. Routes are listed by that weighed count per kilometre, and
+                "In clusters" says how many of a route's highlights lie with two or more others. On the map the filled dots are
                 the highlights a route was built around, the open ones are passed along the way.
               </dd>
 
@@ -65,11 +68,14 @@
                 first time takes longer, because the tracks of your rides are fetched then.
               </dd>
 
-              <dt>Riding time</dt>
+              <dt>Riding time and effort</dt>
               <dd>
-                From your own average speed on rides of that bike type, once you have three of them
-                stored. Until then a typical speed is used: 25 km/h on the road, 20 on gravel, 15 on a
-                mountain bike.
+                The time comes from your own pace on rides of that bike type (three or more stored),
+                slowed down for the surface and the climbing: on unpaved you ride about a sixth slower,
+                which is what your own gravel and road rides show, and every 15 m of climbing adds a
+                minute. Effort compares that time with your rides of the last 90 days: easy is well
+                under your typical ride, moderate about the same, hard longer than usual but within
+                your longest lately, very hard beyond it.
               </dd>
 
               <dt>Start</dt>
@@ -142,7 +148,7 @@
               </div>
             </div>
 
-            <div class="rp-field-row">
+            <div class="rp-field">
               <div class="rp-field rp-field-grow">
                 <label class="rp-label" for="rp-distance">Distance</label>
                 <div class="rp-distance">
@@ -159,17 +165,19 @@
                   </span>
                 </div>
               </div>
-              <div class="rp-field">
-                <span class="rp-label" id="rp-count-label">AI routes</span>
-                <div class="rp-seg" role="radiogroup" aria-labelledby="rp-count-label">
-                  <button
-                    v-for="n in store.limits.maxCount" :key="n"
-                    type="button" role="radio" :aria-checked="store.count === n"
-                    class="rp-seg-btn rp-seg-num" :class="{ 'is-active': store.count === n }"
-                    @click="store.count = n"
-                  >{{ n }}</button>
-                </div>
+            </div>
+
+            <!-- A slider like the distance: up to ten routes, where four buttons used to stop. -->
+            <div class="rp-field">
+              <label class="rp-label" for="rp-count">AI routes</label>
+              <div class="rp-distance">
+                <input
+                  id="rp-count" v-model.number="store.count" type="range" class="rp-range"
+                  min="1" :max="store.limits.maxCount" step="1"
+                />
+                <span class="rp-count-num">{{ store.count }}</span>
               </div>
+              <p v-if="store.count > 4" class="rp-field-hint">Takes a few minutes: every route is routed and checked one by one.</p>
             </div>
 
             <div class="rp-field">
@@ -215,9 +223,9 @@
             <RouteCard
               v-for="route in store.visible" :key="route.id"
               :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
-              :show-type="store.tab === 'saved'"
+              :show-type="store.tab === 'saved'" :generating="store.generating"
               @select="store.selectedId = route.id"
-              @save="save(route)" @send="send(route)" @remove="remove(route)"
+              @save="save(route)" @send="send(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
             />
             <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
               <template v-if="store.tab === 'saved'">
@@ -267,7 +275,7 @@ import { useToast }       from '@/composables/useToast'
 import { useConfirm }     from '@/composables/useConfirm'
 import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
 import { ROUTE_TYPES, formatKm, progressText } from '@/utils/routes'
-import type { PlannedRoute, RoutePlace } from '@/types'
+import type { PlannedRoute, RoutePlace, RouteAdjustment } from '@/types'
 import '@/assets/routes.css'
 
 const router = useRouter()
@@ -407,6 +415,22 @@ async function send(route: PlannedRoute) {
   } else if (result.error) {
     toast('error', 'Not sent to Garmin', result.error, 8000)
   }
+}
+
+const REWORK_DONE: Record<RouteAdjustment, string> = {
+  unpaved: 'Drawn again with more unpaved.',
+  paved: 'Drawn again with more paved.',
+  highlights: 'Drawn again with more turn-offs to highlights.',
+  shorter: 'Drawn again, shorter.',
+  longer: 'Drawn again, longer.',
+  custom: 'Drawn again as you asked.'
+}
+
+async function rework(route: PlannedRoute, adjust: RouteAdjustment, wish?: string) {
+  const result = await store.rework(route.id, adjust, wish)
+  // For a custom wish the AI's own sentence says what was done, and what could not be.
+  if (result.ok) toast('success', 'Route reworked', store.reworkSummary ?? REWORK_DONE[adjust], store.reworkSummary ? 8000 : undefined)
+  else if (result.error) toast('error', 'Not reworked', result.error)
 }
 
 async function remove(route: PlannedRoute) {

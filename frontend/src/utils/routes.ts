@@ -51,6 +51,25 @@ export const surfaceText = (route: PlannedRoute): string | null => {
   return parts.length > 0 ? parts.join(', ') : null
 }
 
+export const EFFORT_LABELS: Record<NonNullable<PlannedRoute['effort']>['level'], string> = {
+  easy: 'Easy', moderate: 'Moderate', hard: 'Hard', 'very-hard': 'Very hard'
+}
+
+/** "Longer than your typical ride (2h13), within your longest lately (2h58)", or a plain reason. */
+export const effortText = (route: PlannedRoute): string | null => {
+  const e = route.effort
+  if (!e) return null
+  if (e.typicalMin == null || e.longestMin == null) return 'by the clock alone: too few recent rides to compare with'
+  const typical = formatDuration(e.typicalMin)
+  const longest = formatDuration(e.longestMin)
+  switch (e.level) {
+    case 'easy': return `well under your typical ride lately (${typical})`
+    case 'moderate': return `about your typical ride lately (${typical})`
+    case 'hard': return `longer than your typical ride (${typical}), within your longest lately (${longest})`
+    default: return `longer than your longest ride lately (${longest})`
+  }
+}
+
 export const sourceLabel = (route: PlannedRoute): string =>
   route.source === 'garmin' ? 'Garmin popular loop' : route.source === 'highlights' ? 'Highlight route' : 'AI route'
 

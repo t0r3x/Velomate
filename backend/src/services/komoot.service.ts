@@ -30,6 +30,9 @@ export interface Highlight {
   lengthM: number;
   /** Position in Komoot's own ordering for its sport around this point, 0 first. */
   rank: number;
+  /** Other highlights within 500 m / 1.5 km, by name. Set by the route planner (markDensity()), not by Komoot. */
+  close?: number;
+  around?: number;
   imageUrl: string | null;
 }
 
@@ -44,6 +47,8 @@ export interface RoutedTour {
   elevationDown: number;
   coords: RoutePoint[];
   surfaces: SurfaceShares;
+  /** Komoot's routing profile that drew it, when Komoot did (racebike, mtb_easy, mtb...). */
+  profile?: string;
   /** Whose routing engine drew the line; 'mixed' when the stretches between stops were taken from both. */
   router: 'garmin' | 'komoot' | 'mixed';
   /** The surface of the stretch that starts at each point of `coords`, where the engine tells. */

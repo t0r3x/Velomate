@@ -136,6 +136,8 @@
 
 .rp-distance { display: flex; align-items: center; gap: 0.9rem; }
 .rp-range { flex: 1; min-width: 0; accent-color: var(--primary-color); }
+.rp-count-num { min-width: 2.2rem; text-align: right; font-family: var(--font-numeric); font-size: 0.9rem; color: var(--text-primary); }
+.rp-field-hint { margin: 0.35rem 0 0; font-size: 0.74rem; color: var(--text-muted); }
 .rp-distance-num { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--text-muted); }
 .rp-input-num { width: 4.4rem; padding: 0.45rem 0.5rem; text-align: center; font-family: var(--font-numeric); font-size: 0.95rem; }
 

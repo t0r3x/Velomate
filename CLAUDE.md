@@ -417,7 +417,7 @@ GET    /api/debug/garmin-hr-data            ← debug-only: dumps userData + an 
 
 GET    /api/routes                          ← route planner: { suggestions[], saved[], prefs, progress, limits }
 GET    /api/routes/progress                 ← { progress } of a running generation (step, done, total) or null
-POST   /api/routes/generate                 ← { start: {lat,lng,label}, distanceKm (10-250), type, count (1-4), wishes?,
+POST   /api/routes/generate                 ← { start: {lat,lng,label}, distanceKm (10-250), type, count (1-10), wishes?,
                                                  adventure? }
                                                → answers when the batch is stored: { suggestions[], prefs, notice }.
                                                409 while one is running, 422 when the area has too few highlights
@@ -425,6 +425,9 @@ POST   /api/routes/home                     ← { home: {lat,lng,label} | null }
 GET    /api/routes/places?q=&lat=&lng=      ← place search (Photon), nearest to lat/lng first
 GET    /api/routes/place-name?lat=&lng=     ← a name for a point picked on the map
 POST   /api/routes/:id/save                 ← keep a suggestion (status 'saved')
+POST   /api/routes/:id/rework               ← { adjust: 'unpaved'|'paved'|'highlights'|'shorter'|'longer', adventure? }
+                                               → { route }: a suggestion is replaced in place, a saved route
+                                               stays and the new version joins the suggestions
 DELETE /api/routes/:id                      ← remove a suggestion or a saved route (a Garmin course stays in Garmin)
 GET    /api/routes/:id/gpx                  ← the route as a GPX download, highlights as waypoints
 POST   /api/routes/:id/send-to-garmin       ← saves it as a private Garmin course; also marks it saved.
@@ -1061,42 +1064,70 @@ for "worth riding", so they now decide the line, not just the score:
 
 - **`crossReference()`**: every loop is routed by both engines at once, and compared **stretch by stretch**
   (a stretch runs from one stop to the next). A highlight passed is worth 1 (a segment 1.5, another bike
-  type's 0.75), each unpaved kilometre +0.35 for gravel and MTB and -1.5 for road (`UNPAVED_KM_VALUE`), each
+  type's 0.75), each unpaved kilometre +0.8 for gravel, +0.6 for MTB and -1.5 for road (`UNPAVED_KM_VALUE`), each
   extra kilometre -0.1, and popularity +0.25: it decides a tie and never outvotes a highlight. Which variant
   each stretch gets is settled over the whole loop at once (a small dynamic programme), and the lines can only
   be swapped at a stop where they meet within 60 m, so the result can always be ridden. Garmin's surface
   comes from `withGarminSurface()` (one extra call per round); Komoot's from `_embedded.surfaces`.
-- **Density steers the route.** Each candidate carries `nearby`, the other highlights within 1.5 km. The AI
-  sees it and is told to build around clusters; the fitting prefers such stops; two extra per compass
-  direction are offered purely for being dense.
+- **Density is the quality measure, the athlete's own way of reading Komoot**: "hoe meer highlights in
+  hetzelfde gebied, hoe enthousiaster mensen zijn; een enkele highlight zonder punten in de buurt is niet
+  veel waard", with the Regte Heide near Goirle as the example (several highlights within 500 m of each
+  other). `markDensity()` counts per pool highlight the others within 500 m (`close`) and 1.5 km
+  (`around`), by distinct name; `densityWeight()` turns that into a weight from 0.25 (alone) via 1 (two
+  close neighbours) to 1.5, with a neighbour beyond 500 m counting a tenth (at a quarter, nobody within 500 m but
+  twelve within 1.5 km weighed 1.22, next to 1.42 in the middle of the Regte Heide). It multiplies every highlight
+  in `highlightValue()` (stretch comparison, detours) and in the ranking (`quality` per 10 km, which replaced
+  the plain count as the sort key). The AI sees `N close` per candidate, two extra per direction are offered
+  for being dense (2+ close), and the card shows "In clusters: N% of them lie with 2 or more others within
+  500 m" (from `close` stored on each `RouteHighlight`). A 1.5 km radius was tried first and told little:
+  around Tilburg two thirds of all highlights had three or more neighbours that far out.
+  Komoot does publish an enthusiasm figure per highlight (`/v007/highlights/{id}/recommenders/` →
+  `rating.recommendations`, e.g. 180 for a famous river route), but it costs a request per highlight and is
+  not used.
 - **`addDetours()`**: once the distance fits, highlights up to 1.5 km off the line are added as stops (best
-  value per added kilometre, clusters first, at most 6) and the loop is routed again. The loop is first
-  fitted to 96% of the asked distance (`FIT_AIM`) to leave room, and may grow to 110%.
+  value per added kilometre, clusters first, at most 8) and the loop is routed again. The loop is first
+  fitted to 88% of the asked distance (`FIT_AIM`) to leave room, and may grow to 110%.
 - **Out-and-back is the main defect, and it is measured** (`sticksOf()`, `retracing()`). A real route rode
   6 km to a sculpture and the same 6 km back. A stop beyond more than 400 m of road ridden twice is taken
   out and not offered again, unless what lies beyond is at least four times as long (3 km to a 15 km round
-  is an approach, not a spur). The cause is usually a narrow loop, so the fitting also scores `roundness()`
-  (area against length) and widens a loop below 0.5. Road ridden twice counts in the ranking too.
+  is an approach, not a spur). There is no roundness penalty any more: it made circles, and the athlete's own
+  gravel rides are narrow (0.10-0.32). Road ridden twice (`doubledKm()`: stretches over 500 m, outside the
+  first and last 2 km) counts in the fitting, the detours and the ranking.
+- **Stubs are cut from every line as it leaves a router** (`cutStubs()`, before the comparison). A line must
+  pass every stop exactly, and a point highlight often lies beside the road, so both engines rode into the
+  lane, turned and came back: five of those (180-330 m each way) in one 49 km loop, all at chosen point
+  highlights, which the athlete called "af en toe en weg in en dan weer terug". `retracing()` never saw them
+  (it starts at 400 m). Any in-and-back of 40 m-5 km each way is removed (`STUB_MAX_M`), as long as all of
+  them together are at most a quarter of the line; the highlight at its tip then usually stops counting as
+  passed, which is honest.
+  The joined line from `crossReference()` is cut again: where Garmin's stretch arrives along the road Komoot's
+  next stretch leaves by, the join itself turns on the spot. Longer dead ends: `retracing()` blames every stop
+  on the excursion (`fromM` to `backToM`), not only one at the turn (a real one rode 1.2 km into a dead end
+  with two stops along it and none at the end), and `fitLoop()` only keeps a loop with a dead end when no
+  round produced one without (it adds `targetKm` to such a loop's cost; before that the dead-end version won
+  on distance after its stop had been taken out).
+  What remains of "ridden twice" is mostly the road out of the start and back in.
 - **A loop stays in its own directions** (`home` in `fitLoop()`: the chosen stops' compass sectors, one to
   either side included). Without it every replaced stop came from the densest area, and three routes that
   set out north, east and south-west all ended up on the same heath.
 
 **One generation (`runGeneration()` in `route.service.ts`) produces two kinds of route:**
 
-- **Highlight routes** (`source: 'ai'`, or `'highlights'` when code chose the stops; as many as asked, 1-4).
+- **Highlight routes** (`source: 'ai'`, or `'highlights'` when code chose the stops; as many as asked, 1-10).
   Code fetches the Highlights around the start and gives the AI at most 11 per compass direction, each with
-  its distance from the start and its `nearby` count. The AI only chooses *which highlights* each route
+  its distance from the start and how many others lie within 500 m. The AI only chooses *which highlights* each route
   visits. Code then orders them into the shortest loop (`orderLoop()`), routes and cross-references it, fits
   the distance (`fitLoop()`: drop, add or swap one stop per step, at most 6 routing rounds, accepted within
-  10%) and adds the detours. Two loops are fitted at a time (`FIT_CONCURRENCY`): three in a row took over a
-  minute.
+  10%) and adds the detours. Three loops are fitted at a time (`FIT_CONCURRENCY`): three in a row took over a
+  minute. The AI is asked for one route more than wanted (`EXTRA_ROUTES`) and the weakest is dropped.
 - **Garmin popular loops** (`source: 'garmin'`, the best 2). Garmin's own round-trip suggestions, asked in all
   four directions (up to 12), filtered to within 20% of the distance, no AI involved. For gravel and MTB a
   loop is only shown when enough of it is unpaved (`MIN_UNPAVED_SHARE`: 25% / 35%); around the athlete's
   home none of them is, and that is the honest result.
 
 Both are then measured the same way: `highlightsAlong()` counts **every** highlight of the pool the finished
-line really passes (120 m for a point; a segment must be followed, not crossed), not only the chosen ones.
+line really passes (60 m for a point; a segment must be followed, not crossed: its middle within 50 m), not
+only the chosen ones. It was 120 / 80 m, and the map showed dots up to 107 m off the line as passed.
 The sort order is that count per kilometre, marked down for missing the distance, for a surface that does
 not suit the bike type (`surfaceFit()`) and for road ridden twice.
 
@@ -1145,6 +1176,73 @@ time, about 25 s). Tracks never reach the AI and never leave the machine: the pr
 `ridden 4x` per highlight, nothing else. Without any ridden line near the start the generation carries on
 and says so (`notice` in the response).
 
+**Same road twice, the athlete's rule** (`doubledKm()`): "je mag prima ergens heen en weer gaan, gewoon niet
+terug over exact hetzelfde pad". A parallel path 100 m away is fine, and so is a narrow loop out along a
+highlight path and back along another; turning on the spot and riding back over the same road are not. So
+what is measured is road ridden twice (within 25 m), beyond 500 m at a time (`SAME_ROAD_OK_M`) and outside
+the first and last 2 km from the start (`HOME_ROAD_KM`, leaving home and coming back by the same street). It
+costs 2 km per km in the fitting (`RETRACE_COST`), detours may not add any (a detour round that does is
+halved and tried again), and it marks a route down in the ranking. A roundness rule that used to stand in
+for it was removed: it made circles (0.23-0.38 round against 0.10-0.32 for the athlete's own gravel rides)
+and penalised exactly the narrow loops the athlete likes.
+
+**Shape.** Measured against the athlete's own last three gravel rides (`activity_track`): reach (farthest
+point / length) 0.23-0.27, roundness 0.10-0.32, wiggle (ridden / straight over 2 km) 1.30-1.48, 5.5-7 turns
+per 10 km. The planner's loops were as far-reaching but rounder and straighter, so `TURNAROUND_SHARE` went
+0.23 → 0.19, `REACH_SHARE` 0.32 → 0.28, the base loop is fitted to 88% of the distance (`FIT_AIM`) and up to
+8 turn-offs fill the rest (`DETOUR_MAX`). Re-measure with the athlete's tracks before retuning.
+
+**Gravel means unpaved.** The athlete's own gravel rides are 43-55% unpaved by Garmin's count (the debug
+probe measures it: `/api/debug/garmin-routing?type=gravel`, "own rides"); the first gravel routes were
+60-85% paved ("je rijdt toch gravel om niet grootste deel paved te hebben?"). Three levers:
+- a third line per stretch: Komoot's mountain bike profile next to its gravel one (`komootRough` on the
+  tilt; on one test line mtb_easy was 14% unpaved, mtb 82%), and `crossReference()` takes any number of
+  lines; an unpaved kilometre is worth 0.8 of a highlight for gravel (`UNPAVED_KM_VALUE`);
+- the stops: between canal paths and village sights no profile finds gravel. `looksUnpaved()` marks a
+  highlight by its name (`UNPAVED_WORDS`: zandpad, onverhard, gravel, heide, singletrack, ...; not "fietspad")
+  or its gravel/MTB recommenders, the AI sees an `unpaved` column and is told to build on those, and the
+  fitting prefers them;
+- one spare route is built (`EXTRA_ROUTES`) and the weakest by the ranking dropped; `WANTED_UNPAVED_SHARE`
+  for gravel is 0.5, the athlete's own level.
+Komoot can tell a highlight's surface category only with a request per highlight (`/v007/highlights/{id}`).
+
+**Rework one route** (`POST /api/routes/:id/rework { adjust, adventure }`, "Rework this route" on the card):
+More unpaved / More paved / More highlights / Shorter / Longer. Each is a `Tilt` (`tiltFor()`): Komoot's
+profile one step rougher or smoother, Garmin's course type with it, the value of an unpaved kilometre, the
+detour budget and reach, the distance. The route's shape is held by anchors on its own line (`anchorsOn()`,
+one per ~7 km, negative ids) and the new knobs choose the roads between them; `fitAnchors()` scales them
+about the start until the distance fits. More highlights also keeps the stops the route was built around
+and fits a shorter base so the extra comes from turn-offs, with a second round of them. Longer and Shorter use
+the generation's own `fitLoop()` from the route's chosen stops (scaling anchors made "longer" 55 km for 63 and
+lost half the highlights; now 63.0 for 63 with more). The first version rebuilt from the one or two
+chosen highlights alone and turned a 52 km loop into a different 31 km one. A suggestion is replaced in
+place; a saved route stays and the new version joins the suggestions. One naming call per rework.
+
+**Distance is settled last** (`settleDistance()`): a finished loop outside 95-108% of the asked distance is held
+by anchors on its own line plus every highlight stop and scaled about the start (`fitAnchors()`, aiming within
+5%: stopping inside the fitting's 10% left road routes at 51-58 km for 60, all short); the new line is only
+taken when it is closer, rides no more road twice and keeps 85% of the highlights. When that fails on a short
+loop, a second round of turn-offs reaching 2.5 km fills it. Without any of it a quality test came back with
+44.6 km for 50.
+
+**A rougher second try** (`roughen()`): a gravel or mtb loop under 80% of `WANTED_UNPAVED_SHARE` is drawn again
+with the "more unpaved" knobs (`routerFor(tiltFor(type, 'unpaved'))`, anchors plus its highlight stops) and the
+result taken when it gains 6+ points of unpaved, rides no more road twice, keeps 75% of the highlights and fits
+the distance. Also after a rework, except More paved. Measured gains: 24 → 34%, 38 → 51%, 40 → 53%. A loop
+heading north from Tilburg towards the Loonse en Drunense Duinen stays around 30% (the way out is town and
+towpath); the ranking puts it last. `fitAnchors()` also drops anchors that pin the line to a road ridden twice
+and routes again (a "more unpaved" rework had 4.1 km twice before that).
+
+**Quality check** (scratch scripts, not in the repo): per route distance against target, unpaved share, highlights
+and clustering, stubs (in and back within 20 m), road twice by the rule above, dots more than 60 m off the line,
+and reach / roundness / wiggle against the athlete's own tracks. On 28 Nov 2026 a gravel batch from home measured
+0 stubs, 0 road twice, 0 dots off the line, 44-53 km for 50, 30-56% unpaved, wiggle 1.29-1.45 (athlete 1.30-1.48).
+
+**Effort** (`routeEffort()`, on read with the riding time): the route's riding time against the athlete's
+rides of the last 90 days: easy ≤ 0.75 × their median ride, moderate ≤ 1.15 ×, hard up to their longest,
+very hard beyond. The time already carries surface and climbing, and what someone has ridden lately is
+what they can ride. Shown as a coloured word on the card (zone ramp, no fill) with the comparison spelled out.
+
 **Every test generation spends the athlete's AI quota** (two calls each). A dozen in one afternoon used up
 the free-tier quota of both the chosen model and Accurate, which the training plan shares.
 
@@ -1178,7 +1276,7 @@ one, and falls back to Garmin's GPX import when that is refused.
 
 **Rules that are easy to regress:**
 
-- `TURNAROUND_SHARE` (0.23) and `REACH_SHARE` (0.32) are tuned together. At 0.28 the AI's sets came out half
+- `TURNAROUND_SHARE` (0.19) and `REACH_SHARE` (0.28) are tuned together (they were 0.23 / 0.32). At 0.28 the AI's sets came out half
   as long again as asked and the fitting dropped most of what it had chosen.
 - Candidates are picked **per compass direction**. Komoot's order is popularity, so an overall top-N is one
   famous dike and every route heads the same way.
@@ -1190,14 +1288,18 @@ one, and falls back to Garmin's GPX import when that is refused.
   name once per two kilometres; without that popular spots inflated the count.
 - Komoot's surface names are prefixed per profile (`sb#asphalt`, but `sm#nature` for the MTB profile). Parsed
   with a generic prefix strip; a hardcoded `sb#` left every MTB route without a surface.
-- Riding time is the athlete's own average speed on rides of that bike type (3+ stored rides), else a
-  typical 25 / 20 / 15 km/h. Never Komoot's estimate: Garmin-routed lines have none.
+- Riding time is the athlete's own pace on rides of that bike type (3+ stored rides) turned into a paved
+  speed, else a typical 25 / 24 / 20 km/h on asphalt, slowed per surface (`SURFACE_PACE`, unpaved about 0.84)
+  plus a minute per 15 m of climbing. Computed on read (`withEstimates()`), with the route's effort against
+  the athlete's rides of the last 90 days. Never Komoot's estimate: Garmin-routed lines have none.
 - Suggestions are replaced by the next batch in one transaction; saved routes are never touched. A route
   with a Garmin course is not sent twice (only the athlete can delete a course).
 - Requests to Komoot carry coordinates and nothing else; the AI prompt carries highlight names and
   distances, never the start's coordinates or label.
 
-**Frontend.** `AppHeader` has a route button (and a back arrow on the planner). The header's three dialogs
+**Frontend.** `AppHeader` has a labelled pill to the planner ("Route planner", accent edge; on the planner
+"Dashboard" with a back arrow), a circle again below 480px. As one more icon beside the two dialog buttons
+the athlete did not notice it. The header's three dialogs
 live in `DashboardView`, so the planner sends the athlete to `/?dialog=profile|preferences|settings`, which
 the dashboard opens once and drops from the address. The map is Leaflet (`RouteMap.vue`):
 
