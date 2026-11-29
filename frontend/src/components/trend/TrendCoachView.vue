@@ -50,7 +50,8 @@
     </template>
 
     <div v-else class="trend-coach-empty">
-      <p>How you are doing as a rider: what is improving, what is working and where it is heading. Uses one AI request.</p>
+      <h3 class="trend-coach-headline">How am I doing?</h3>
+      <p>The coach tells you how you are doing as a rider: what is improving, what is working and where it is heading. Uses one AI request.</p>
       <button class="btn btn-secondary btn-sm" :disabled="!trend" @click="ask">Ask the coach</button>
     </div>
 
@@ -240,16 +241,17 @@ function ask() {
 .trend-coach-link:hover { text-decoration: underline; }
 .trend-coach-meta { margin-left: auto; font-size: 0.72rem; color: var(--text-muted); }
 
+/* Before the first view: heading, text and button stacked, top left, like a written view. */
 .trend-coach-empty {
-  flex: 1;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.6rem;
 }
+.trend-coach-empty .btn { margin-top: 0.25rem; }
 .trend-coach-empty p {
   margin: 0;
+  max-width: 60ch;
   font-size: 0.85rem;
   line-height: 1.5;
   color: var(--text-secondary);
