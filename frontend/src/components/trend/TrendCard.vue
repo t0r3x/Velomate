@@ -67,6 +67,14 @@
             far as the app keeps history: two weeks of plan, or your last suggestions in free mode.
           </dd>
 
+          <dt><i class="fa-solid fa-comments"></i>Coach's view</dt>
+          <dd>
+            <i class="fa-solid fa-comments"></i> asks the AI coach how you are doing as a rider: what is
+            improving, what is working and where it is heading, from your last six weeks of rides against
+            the months before and your fitness over the past year. For this, and only this, the coach gets the numbers on this card.
+            The last view is kept; asking again uses one AI request. It never changes your plan.
+          </dd>
+
           <dt>Showing and hiding</dt>
           <dd>
             Click a line, a bar, a row label or a legend item to hide it; click the legend item again
@@ -97,10 +105,22 @@
           <span class="trend-stat-value">{{ signed(Math.round(today.form)) }}</span>
           <span class="trend-stat-delta trend-stat-word">{{ formWord }}</span>
         </div>
+        <!-- The coach's words on these three numbers, so the way in sits right beside them. -->
+        <button
+          type="button"
+          class="trend-coach-btn"
+          :class="{ 'is-active': coachOpen }"
+          :aria-pressed="coachOpen"
+          :disabled="!coachAvailable"
+          :title="coachTitle"
+          @click="toggleCoach"
+        >
+          <i class="fa-solid fa-comments"></i><span>Coach's view</span>
+        </button>
       </div>
 
       <div class="card-header-actions">
-        <div v-if="!collapsed && today" class="trend-range" role="group" aria-label="Time range">
+        <div v-if="!collapsed && !coachOpen && today" class="trend-range" role="group" aria-label="Time range">
           <button
             v-for="r in RANGES" :key="r.id"
             type="button"
@@ -111,7 +131,7 @@
           >{{ r.label }}</button>
         </div>
         <button
-          v-if="!collapsed && today"
+          v-if="!collapsed && !coachOpen && today"
           type="button"
           class="btn-icon-sm"
           :class="{ 'is-active': tableView }"
@@ -135,7 +155,15 @@
       </div>
     </div>
 
-    <div v-if="!collapsed" class="trend-body">
+    <!-- The coach's view takes the chart's place, at the chart's height, so the card never grows. -->
+    <TrendCoachView
+      v-if="coachOpen && today"
+      :trend="coachTrend"
+      :style="coachHeight ? { height: `${coachHeight}px` } : undefined"
+      @close="coachOpen = false"
+    />
+
+    <div v-else-if="!collapsed" ref="bodyEl" class="trend-body">
       <!-- A custom range is two dates, chosen here; the chart and table follow them. -->
       <div v-if="today && range === 'custom'" class="trend-custom" role="group" aria-label="Custom range">
         <label class="trend-custom-field">
@@ -260,9 +288,10 @@ import { getCheckinsSince } from '@/api/client'
 import { useCheckinStore }        from '@/stores/checkin.store'
 import { useRecommendationStore } from '@/stores/recommendation.store'
 import { useFreeTrainingStore }   from '@/stores/freeTraining.store'
-import type { DailyCheckin, TrendRange } from '@/types'
+import type { DailyCheckin, TrendRange, TrendSnapshot } from '@/types'
 import TrendChart from './TrendChart.vue'
 import HelpPopover from '@/components/ui/HelpPopover.vue'
+import TrendCoachView from './TrendCoachView.vue'
 
 type LineKey = 'fitness' | 'fatigue' | 'form'
 
@@ -339,7 +368,8 @@ const hiddenRows  = computed(() => settingsStore.trendHidden.rows as RowKey[])
 const toggled = <T>(list: T[], item: T): T[] => (list.includes(item) ? list.filter(x => x !== item) : [...list, item])
 
 const collapsed = computed(() => settingsStore.trendCollapsed)
-function toggleCollapsed() { settingsStore.saveTrendCollapsed(!collapsed.value) }
+// Folding the card also closes the coach's view, which stands in the chart's place.
+function toggleCollapsed() { coachOpen.value = false; settingsStore.saveTrendCollapsed(!collapsed.value) }
 
 function toggleLine(key: LineKey) {
   settingsStore.saveTrendHidden({ ...settingsStore.trendHidden, lines: toggled(hiddenLines.value, key) })
@@ -368,6 +398,32 @@ const shortHistory = computed(() => daily.value.length < FITNESS_DAYS)
 const formWord = computed(() =>
   today.value ? formLabel(today.value.form, today.value.fitness, today.value.ridesPerWeek, today.value.historyDays) : ''
 )
+
+// The coach's view gets this card's own numbers, so it speaks about the form shown here (and only
+// for that view: the plan never sees them). Today and 1, 2, 4 and 6 weeks back.
+const coachOpen = ref(false)
+const bodyEl = ref<HTMLElement | null>(null)
+/** The chart's height when the view opened (null while collapsed: the view then takes what it needs). */
+const coachHeight = ref<number | null>(null)
+function toggleCoach() {
+  if (!coachOpen.value) coachHeight.value = bodyEl.value?.offsetHeight || null
+  coachOpen.value = !coachOpen.value
+}
+const coachAvailable = computed(() => settingsStore.geminiConfigured && activitiesStore.activities.length >= 3)
+const coachTitle = computed(() => (coachAvailable.value ? "Coach's view" : "Add an AI key and a few rides for the coach's view"))
+const coachTrend = computed<TrendSnapshot | null>(() => {
+  const d = daily.value
+  if (!today.value) return null
+  const points = [0, 7, 14, 28, 42, 91, 182].flatMap(daysAgo => {
+    const p = d[d.length - 1 - daysAgo]
+    return p ? [{ daysAgo, fitness: p.fitness, fatigue: p.fatigue, form: p.form, label: formLabel(p.form, p.fitness, p.ridesPerWeek, p.historyDays) }] : []
+  })
+  // The year's best fitness, for "the fittest you have been since…".
+  const year = d.slice(-365)
+  const best = year.reduce((b, p, i) => (p.fitness > b.fitness ? { fitness: p.fitness, i } : b), { fitness: -1, i: -1 })
+  const peak = best.i >= 0 ? { fitness: best.fitness, daysAgo: year.length - 1 - best.i } : null
+  return { points, meaning: formExplanation(formWord.value), ridesPerWeek: today.value.ridesPerWeek, peak }
+})
 
 const rangePoints = computed(() => {
   if (range.value === 'custom') {
@@ -488,6 +544,31 @@ const formatDay = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('e
   margin-left: 1.5rem;
 }
 .trend-stat { display: flex; flex-direction: column; gap: 0.1rem; min-width: 4.5rem; }
+
+/* Coach's view: a labelled pill beside the three numbers it talks about (like the header's
+   Route planner pill), filled with --raise while its panel is open. */
+.trend-coach-btn {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: 2rem;
+  padding: 0 0.85rem;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-primary);
+  background: transparent;
+  border: 1px solid var(--primary-color);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+.trend-coach-btn i { color: var(--primary-color); }
+.trend-coach-btn:hover:not(:disabled),
+.trend-coach-btn.is-active { background: var(--raise); }
+.trend-coach-btn:disabled { cursor: default; opacity: 0.45; }
 .trend-stat-label {
   display: inline-flex;
   align-items: center;
@@ -624,5 +705,10 @@ const formatDay = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('e
 
 @media (max-width: 1024px) {
   .trend-stats { order: 3; width: 100%; margin-left: 0; }
+}
+/* On a phone the three numbers fill the row; the coach's pill goes to its own line under them. */
+@media (max-width: 640px) {
+  .trend-stats { flex-wrap: wrap; row-gap: 0.75rem; }
+  .trend-coach-btn { align-self: flex-start; }
 }
 </style>

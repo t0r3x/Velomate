@@ -263,7 +263,7 @@ export const generateJson = async (
   label: string,
   systemInstruction: string,
   prompt: string,
-  opts: { temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string } = {}
+  opts: { temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string; onModel?: (model: string) => void } = {}
 ): Promise<any> => {
   const key = getGeminiKey();
   if (!key) throw new Error('AI API key not configured.');
@@ -297,6 +297,7 @@ export const generateJson = async (
   const rawText: string = (candidate?.content?.parts || []).map((p: any) => p.text ?? '').join('');
   const finishReason = candidate?.finishReason ?? 'unknown';
   logger.info(`[Gemini] ${label}: answered by ${model} | finishReason: ${finishReason} | ${rawText.length} chars`);
+  opts.onModel?.(model);
   if (finishReason === 'MAX_TOKENS') throw new Error('The AI answer was cut off.');
   if (!rawText) throw new Error('Empty response from the AI.');
   try {
@@ -317,7 +318,7 @@ export const generateJson = async (
 /** Guard against short/malformed zone arrays from a stored activity row. */
 // An all-zero split is what a ride without a heart rate monitor can come back with: no data,
 // not five minutes of nothing. Treating it as data would make that ride count as zero load.
-const parseZones = (raw: any): number[] | null =>
+export const parseZones = (raw: any): number[] | null =>
   Array.isArray(raw) && raw.length >= 5 && raw.slice(0, 5).some((s: any) => Number(s) > 0) ? raw : null;
 
 /**
@@ -326,7 +327,7 @@ const parseZones = (raw: any): number[] | null =>
  * with 23 minutes, and every zone figure then read it as a short ride. 0 when complete or absent.
  * The frontend's hrGapMinutes() (utils/trainingLoad.ts) uses the same thresholds.
  */
-const hrGapMinutes = (act: any): number => {
+export const hrGapMinutes = (act: any): number => {
   const zones = parseZones(act.timeInZones);
   const duration = act.durationMinutes ?? 0;
   if (!zones || !duration) return 0;
@@ -389,7 +390,7 @@ const formatPower = (p: any): string => {
   ].filter(Boolean).join(' ');
 };
 
-const formatActivityLines = (acts: any[]): string => {
+export const formatActivityLines = (acts: any[]): string => {
   if (acts.length === 0) return '(no rides recorded in this window)';
   return acts.map(a => {
     const zones = a.zonesMin
@@ -643,7 +644,7 @@ const isAppActivity = (name: string): boolean =>
  * scoring is always the ride that completed the entry (they used different rules once, and a
  * long commute got scored against the Threshold session ridden the same day).
  */
-const bestRidePerDate = (activities: any[]): Map<string, any> => {
+export const bestRidePerDate = (activities: any[]): Map<string, any> => {
   const actMap = new Map<string, any>();
   activities
     .filter(a => a.startTime)
@@ -730,7 +731,7 @@ const ACTIVITY_DATA_NOTES = loadPrompt('shared/activity-data-notes');
  */
 const HR_CALIBRATION_MIN_RIDE_MIN = 60;
 
-const buildHrCalibrationLines = (profile: any, analysis: any): string => {
+export const buildHrCalibrationLines = (profile: any, analysis: any): string => {
   const lines: string[] = [];
   const maxHr = profile?.maxHr;
   const lthr  = profile?.lthr;
@@ -775,7 +776,7 @@ const buildHrCalibrationLines = (profile: any, analysis: any): string => {
  * counterpart of buildHrCalibrationLines(): a 20-minute best whose 95% is clearly above the
  * FTP means the FTP is out of date, and every IF on the ride lines is then overstated.
  */
-const buildPowerProfileLines = (): string => {
+export const buildPowerProfileLines = (): string => {
   const { ftp, source } = getFtp();
   const best = getBest20MinPower();
   if (ftp == null && !hasRecentPowerRides()) return '';
@@ -799,7 +800,7 @@ const buildPowerProfileLines = (): string => {
  * without one gets exactly the prompt they had before. How to use it is the AGE bullet in
  * CALIBRATION_GUIDELINES (recovery spacing only, never zones or readiness).
  */
-const buildAgeLine = (): string => {
+export const buildAgeLine = (): string => {
   const { age } = getAge();
   return age == null ? '' : `ATHLETE: ${age} years old\n\n`;
 };
@@ -842,15 +843,11 @@ const CALIBRATION_GUIDELINES = loadPrompt('shared/calibration');
 /** The 0-100 execution-quality bands. Identical in both modes so scores stay comparable. */
 const SCORING_RUBRIC = loadPrompt('shared/scoring-rubric');
 
-/** Recent rides shaped for the prompt: zone minutes, rpe and feeling where available. */
-const buildRecentActivities = (activityDays: number): any[] => {
+/** Rides shaped for the prompt's ride lines (formatActivityLines): zone minutes, rpe and feeling where available. */
+export const shapeRidesForPrompt = (acts: any[]): any[] => {
   const { ftp } = getFtp();
   const routeOf = routesOfRides();
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - activityDays);
-  return getStoredActivities()
-    .filter(a => a.startTime && new Date(a.startTime) >= cutoff)
-    .map(a => {
+  return acts.map(a => {
       const zones = parseZones(a.timeInZones);
       const base: any = {
         date:        a.startTime?.slice(0, 10) ?? '',
@@ -883,6 +880,13 @@ const buildRecentActivities = (activityDays: number): any[] => {
       if (a.feelingAfterExercise != null) base.feeling = toFeeling(a.feelingAfterExercise);
       return base;
     });
+};
+
+/** Recent rides shaped for the prompt: zone minutes, rpe and feeling where available. */
+const buildRecentActivities = (activityDays: number): any[] => {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - activityDays);
+  return shapeRidesForPrompt(getStoredActivities().filter(a => a.startTime && new Date(a.startTime) >= cutoff));
 };
 
 /** "Z1: 90-120 | Z2: 121-148 | …" for the HR PROFILE block. */

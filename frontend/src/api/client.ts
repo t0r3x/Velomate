@@ -25,7 +25,8 @@ import type {
   RoutePrefs,
   RouteProgress,
   RouteRequest,
-  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteType } from '@/types'
+  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteType,
+  RideReviewState, TrendSnapshot } from '@/types'
 
 class ApiError extends Error {
   constructor(
@@ -97,6 +98,15 @@ export const postActivityFeedback = (
     `/api/activities/${activityId}/feedback`,
     { method: 'POST', body: JSON.stringify(feedback) }
   )
+
+// ── Coach's view (Trend card) ─────────────────────────────────────────────────
+
+export const getRideReview = () =>
+  request<RideReviewState>('/api/review')
+
+/** Ask the coach for a new view on the trend. Resolves once it is written. */
+export const postRideReview = (trend: TrendSnapshot) =>
+  request<RideReviewState>('/api/review', { method: 'POST', body: JSON.stringify({ trend }) })
 
 // ── Daily check-in ────────────────────────────────────────────────────────────
 

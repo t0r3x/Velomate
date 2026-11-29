@@ -487,3 +487,43 @@ export interface RouteRequest {
   /** A specific day's session (the plan card's "Find a route") instead of the next one. */
   sessionDate?: string | null
 }
+
+// ── Coach's view (Trend card) ────────────────────────────────────────────────
+
+/** One figure, computed by the backend: now (or the last six weeks) against before. */
+export interface ReviewFigure { label: string; recent: string; baseline: string; group?: 'trend' | 'rides' }
+
+export interface ReviewPeriod { from: string; to: string; days: number; rides: number }
+
+/** A headline and three short paragraphs; the figures behind them are shown on request. */
+export interface RideReview {
+  generatedAt: string
+  model: string | null
+  newestRideStart: string
+  recent: ReviewPeriod
+  baseline: ReviewPeriod | null
+  headline: string
+  /** How you are developing: fitter, stronger, against your own past. */
+  progress: string
+  goingWell: string
+  ahead: string
+  figures: ReviewFigure[]
+}
+
+export interface RideReviewState {
+  review: RideReview | null
+  /** Rides stored since the view was written. */
+  newRides: number
+  minRides: number
+  rideCount: number
+  generating: boolean
+}
+
+/** The Trend card's own numbers, sent with the request so the coach talks about the form you see. */
+export interface TrendSnapshot {
+  points: { daysAgo: number; fitness: number; fatigue: number; form: number; label: string }[]
+  meaning: string
+  ridesPerWeek: number
+  /** Highest fitness of the last year, and how long ago. */
+  peak: { fitness: number; daysAgo: number } | null
+}
