@@ -462,7 +462,7 @@ selected (matched by its line).
 
 `generateJson()` (gemini.service.ts) does not write `gemini_last_model`.
 
-**Adventure mode**: `ridden.service.ts` fetches GPS tracks of stored outdoor rides (once per ride, 40 m, `activity_track`) and builds a 40 m "ridden before" grid with saved routes (`buildRiddenIndex()`). New candidates first, known km cost `FAMILIAR_KM_COST` × `familiarity()`, known highlights worth `KNOWN_STOP_VALUE`, all-known routes rank at half. `newShare` shown whenever tracks exist, but **tracks are only fetched in adventure mode**. **Tracks never reach the AI** (only `new` / `ridden Nx`).
+**Adventure mode**: `ridden.service.ts` fetches GPS tracks of stored outdoor rides (once per ride, 40 m, `activity_track`) and builds a 40 m "ridden before" grid with saved routes (`buildRiddenIndex()`). New candidates first, known km cost `FAMILIAR_KM_COST` × `familiarity()`, known highlights worth `KNOWN_STOP_VALUE`, all-known routes rank at half. `newShare` shown whenever tracks exist. Tracks are fetched after every successful Garmin sync (`linkRiddenRoutes()`, 15 per sync, one at a time, 45 s budget) and in bulk by an adventure generation; `syncActivityTracks()` is single-flight. A 4xx answer is stored empty (asked again after a week); a 401/403/408/429, 5xx or no answer writes nothing and stops the run. **Tracks never reach the AI** (only `new` / `ridden Nx`).
 
 **Gravel means unpaved** (`WANTED_UNPAVED_SHARE` 0.5 for gravel): a third line per stretch from Komoot's mtb profile, `looksUnpaved()` marks highlights by name (`UNPAVED_WORDS`) or recommenders and the AI sees an `unpaved` column. A gravel/mtb route is judged on its unpaved share everywhere.
 
@@ -497,8 +497,12 @@ below it. Legend says "Unpaved" for `t`: Komoot's trail group and Garmin's unpav
 `/v007/highlights/{id}` (`created_at`), `/tips/` and `/images/` (first page only, not date-sorted, so
 `lastActivityAt` is a lower bound). v007 refuses a plain `application/json` Accept (406): send HAL. Only for the
 selected route's highlights, 4 at a time, stored a month. `highlightAge()` marks a highlight outdated after
-`staleMonths` without activity (the planner's gear, number input). Display only: never used in scoring (that would
-cost three requests per pool highlight).
+`staleMonths` without activity (the planner's gear, number input). **The athlete's own ride counts as activity**:
+`riddenAt` (latest ride whose track passes within ~60 m, `lastRiddenPast()` on a cached grid of all tracks) resets
+the clock, because in a quiet region Komoot's tips say little (Nov 2026: 70% of the home pool was quiet for 18+
+months, and half of those had been ridden that month). The store asks a route's dates again after an hour.
+Display only: never used in scoring (that would cost three requests per pool highlight, and would mostly measure
+how active Komoot is locally). On the map an outdated pin is inverted (dark, amber rim, exclamation mark).
 
 **Import** (Saved tab → Import, `ImportDialog.vue`): a Garmin course (`web-gateway/course/owner/` lists them,
 `course-service/course/{id}` has `geoPoints`; the detail has no type key, so the list's is used) or a GPX file
@@ -532,8 +536,7 @@ effort are kept aside and put back when it is switched off. A saved "on" without
   (`Velomate - Wed 3 Dec: <route>`) and syncs the session's workout (the plan's week, or the free suggestion for
   today); 409 when the session moved or is gone. Scheduling a course on Garmin's calendar is not done (undocumented).
 - **Ridden routes** (`linkRiddenRoutes()`, started, not awaited, after every successful Garmin sync in
-  `syncActivitiesFromGarmin()`; one run at a time): rides of the last 30 days, tracks fetched as needed (10 per
-  run, 45 s budget, a failed fetch stored empty so it is asked again after a week), linked to a saved route when
+  `syncActivitiesFromGarmin()`; one run at a time): rides of the last 30 days (tracks: see Adventure mode), linked to a saved route when
   80% of the route lies within 50 m of the track and the ride is at least 70% of its length (`route_ride`). The
   card lists them (time, rpe, feeling); the coach's score, note and "as <session>" only when that ride completed a
   session (the free suggestion it completed, or the plan day where it is the ride `bestRidePerDate()` would pick).

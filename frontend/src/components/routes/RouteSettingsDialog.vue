@@ -31,7 +31,7 @@
             <label class="rp-check-title" for="rp-stale-months">Outdated highlights</label>
             <p class="rp-check-hint">
               A highlight nobody has added a tip or photo to on Komoot for this long gets a warning:
-              the path may have changed or be closed.
+              the path may have changed or be closed. Not when you rode past it yourself since.
             </p>
             <span class="rp-settings-months">
               After

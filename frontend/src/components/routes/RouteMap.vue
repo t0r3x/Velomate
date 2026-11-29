@@ -526,12 +526,17 @@ function drawRoutes() {
     // Highlights as amber badges above the line: as small blue dots they were the route's own
     // colour and the athlete could not pick them out. The ones the route was built around carry
     // a star and are larger; the ones it merely passes are plain dots.
+    // Possibly outdated ones are inverted (dark, amber rim, an exclamation mark), as the profile's
+    // badges trade the star for a warning: in plain amber they looked like every other highlight.
     for (const h of showHighlights.value ? selected.highlights : []) {
       const size = h.chosen ? 24 : 15
+      const stale = highlightAge(props.dates?.[h.id], props.staleMonths)?.stale ?? false
+      const pinClass = `rp-hl-pin${h.chosen ? ' is-chosen' : ''}${stale ? ' is-stale' : ''}`
+      const glyph = stale ? 'fa-exclamation' : h.chosen ? 'fa-star' : null
       L.marker([h.lat, h.lng], {
         icon: L.divIcon({
           className: 'rp-hl-icon',
-          html: h.chosen ? '<span class="rp-hl-pin is-chosen"><i class="fa-solid fa-star"></i></span>' : '<span class="rp-hl-pin"></span>',
+          html: `<span class="${pinClass}">${glyph ? `<i class="fa-solid ${glyph}"></i>` : ''}</span>`,
           iconSize: [size, size],
           iconAnchor: [size / 2, size / 2]
         }),
@@ -847,7 +852,8 @@ onBeforeUnmount(() => {
 watch(base, applyBase)
 watch([heatmap, () => props.type], applyHeatmap)
 watch(() => props.start, applyStart, { deep: true })
-watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing], drawRoutes)
+// Dates arrive after the route is drawn (and the outdated months can change): the pins follow.
+watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.dates, () => props.staleMonths], drawRoutes)
 watch([() => props.nearby, () => props.editing, showHighlights, () => props.selectedId], drawNearby)
 watch(() => props.hover, applyHover)
 // Entering edit mode: the view as it is counts too, not only the next pan.

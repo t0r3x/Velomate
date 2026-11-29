@@ -1,8 +1,8 @@
 import {
   getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute,
   updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
-  saveRouteRide, getRouteRides, getActivityTrack, saveActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
-  getSetting, setSetting, getTrackedActivityIds,
+  saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
+  getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
   getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure
 } from './database.service';
@@ -10,7 +10,7 @@ import { localDate, toRpe, toFeeling } from '../utils';
 import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares } from './komoot.service';
 import {
   garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS,
-  listGarminCourses, fetchGarminCourse, GarminCourseSummary, garminActivityTrack
+  listGarminCourses, fetchGarminCourse, GarminCourseSummary
 } from './garmin-routes.service';
 import { syncActivityTracks, buildRiddenIndex, RiddenIndex } from './ridden.service';
 import { generateJson } from './gemini.service';
@@ -2385,8 +2385,8 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
 
   // Where the athlete has been: their recorded rides and their saved routes. `known` is for
   // telling how much of a route is new; `avoid` is the same thing, and only set in adventure
-  // mode, where it steers. New tracks are only fetched for adventure mode: the first time that
-  // is a call per ride.
+  // mode, where it steers. Tracks are fetched after every Garmin sync (linkRiddenRoutes(), a few
+  // per sync); adventure mode fetches the rest here, more at a time, since it steers by them.
   notices = [];
   if (req.adventure) {
     progress = { step: 'history' };
@@ -3566,10 +3566,85 @@ const HIGHLIGHT_DATES_MAX_AGE_DAYS = 30;
 const HIGHLIGHT_DATES_CONCURRENCY = 4;
 
 /**
- * When each highlight of a route was created and last had a tip or photo added, stored for a
- * month. A highlight whose dates cannot be fetched is left out of the answer.
+ * A highlight counts as ridden past when a ride's track comes within about this distance: the
+ * grid below has cells of half of it and looks two cells around, so between this and 1.5x
+ * (GPS drift, a 40 m thinned track, the point a little off the road).
  */
-export const highlightDates = async (id: number): Promise<Record<number, HighlightDates>> => {
+const HIGHLIGHT_RIDDEN_M = 60;
+const RIDDEN_CELL_M = HIGHLIGHT_RIDDEN_M / 2;
+/** Two points of a track further apart than this are a pause or a lost signal, not a road ridden. */
+const RIDDEN_MAX_GAP_M = 500;
+
+/**
+ * Every stored ride track on one grid: cell -> date (YYYY-MM-DD) of the latest ride through it.
+ * Rows are a fixed height in latitude; each row's cells are as wide in metres, scaled by that
+ * row's own latitude, so the grid is square anywhere on earth. Built once and kept until a track
+ * is stored (activityTracksVersion()): one pass over all points instead of one per highlight.
+ */
+const RIDDEN_ROW_DEG = RIDDEN_CELL_M / 111_320;
+const riddenRow = (lat: number): number => Math.floor(lat / RIDDEN_ROW_DEG);
+const riddenCol = (row: number, lng: number): number =>
+  Math.floor(lng / (RIDDEN_ROW_DEG / Math.max(0.01, Math.cos(((row + 0.5) * RIDDEN_ROW_DEG * Math.PI) / 180))));
+let riddenGrid: { version: string; cells: Map<string, string> } | null = null;
+const riddenDateGrid = (): Map<string, string> => {
+  const version = activityTracksVersion();
+  if (riddenGrid?.version === version) return riddenGrid.cells;
+  const cells = new Map<string, string>();
+  const mark = (lat: number, lng: number, date: string) => {
+    const row = riddenRow(lat);
+    const key = `${row}:${riddenCol(row, lng)}`;
+    const had = cells.get(key);
+    if (!had || had < date) cells.set(key, date);
+  };
+  for (const { startTime, track } of getDatedActivityTracks()) {
+    const date = String(startTime).slice(0, 10);
+    for (let i = 0; i < track.length; i++) {
+      mark(track[i][0], track[i][1], date);
+      if (i === 0) continue;
+      // The cells between two points too: a thinned track has a point every 40 m or more.
+      const gap = distanceKm({ lat: track[i - 1][0], lng: track[i - 1][1] }, { lat: track[i][0], lng: track[i][1] }) * 1000;
+      if (gap > RIDDEN_MAX_GAP_M) continue;
+      for (let d = RIDDEN_CELL_M / 2; d < gap; d += RIDDEN_CELL_M / 2) {
+        const t = d / gap;
+        mark(track[i - 1][0] + t * (track[i][0] - track[i - 1][0]), track[i - 1][1] + t * (track[i][1] - track[i - 1][1]), date);
+      }
+    }
+  }
+  riddenGrid = { version, cells };
+  return cells;
+};
+
+/**
+ * The date (YYYY-MM-DD) of the athlete's latest ride past each of these highlights, from the
+ * stored ride tracks; highlights never ridden past are left out. A ride confirms what Komoot's
+ * quiet tips cannot: the path is still there.
+ */
+const lastRiddenPast = (highlights: Array<{ id: number; lat: number; lng: number }>): Map<number, string> => {
+  const out = new Map<number, string>();
+  if (highlights.length === 0) return out;
+  const cells = riddenDateGrid();
+  if (cells.size === 0) return out;
+  for (const h of highlights) {
+    let latest: string | null = null;
+    const row = riddenRow(h.lat);
+    for (let r = row - 2; r <= row + 2; r++) {
+      const col = riddenCol(r, h.lng);
+      for (let c = col - 2; c <= col + 2; c++) {
+        const date = cells.get(`${r}:${c}`);
+        if (date && (!latest || date > latest)) latest = date;
+      }
+    }
+    if (latest) out.set(h.id, latest);
+  }
+  return out;
+};
+
+/**
+ * When each highlight of a route was created and last had a tip or photo added, stored for a
+ * month, plus `riddenAt`: the athlete's latest ride past it (from the ride tracks every Garmin
+ * sync fetches, computed on every call). A highlight whose dates cannot be fetched is left out.
+ */
+export const highlightDates = async (id: number): Promise<Record<number, HighlightDates & { riddenAt: string | null }>> => {
   const route = getPlannedRoute(id);
   if (!route) throw new RouteError(404, 'Route not found.');
   const ids = [...new Set(route.highlights.map(h => h.id).filter(n => Number.isInteger(n) && n > 0))];
@@ -3585,7 +3660,8 @@ export const highlightDates = async (id: number): Promise<Record<number, Highlig
       found.set(batch[k], r.value);
     });
   }
-  return Object.fromEntries(found);
+  const ridden = lastRiddenPast(route.highlights.filter(h => found.has(h.id)));
+  return Object.fromEntries([...found].map(([n, d]) => [n, { ...d, riddenAt: ridden.get(n) ?? null }]));
 };
 
 // ── Importing a route (a Garmin course or a GPX file) ─────────────────────────
@@ -3732,9 +3808,9 @@ export const importGpx = async (xml: string, type: RouteType, fileName?: string)
 
 /** Rides this recent are checked against the saved routes. */
 const RIDDEN_CHECK_DAYS = 30;
-/** Tracks fetched per run for that check (one Garmin call each, once per ride). */
-const RIDDEN_TRACKS_PER_RUN = 10;
-/** And at most this long fetching them; the rest comes on the next sync. */
+/** Ride tracks fetched per sync (one Garmin call each, once per ride)... */
+const RIDDEN_TRACKS_PER_RUN = 15;
+/** ...and at most this long fetching them; the rest comes on the next sync. */
 const RIDDEN_FETCH_BUDGET_MS = 45_000;
 /** A route counts as ridden when this share of it lies on the ride's track... */
 const RIDDEN_MIN_COVERAGE = 0.8;
@@ -3744,10 +3820,10 @@ const RIDDEN_NEAR_M = 50;
 const RIDDEN_MIN_LENGTH = 0.7;
 
 /**
- * Links recent rides to the saved routes they followed, by GPS track. Runs after a Garmin sync
- * that succeeded. Fetches the tracks it needs (rides of the last 30 days, ten per run; adventure
- * mode keeps the same store), so a ride that followed a route reaches the route card and the
- * coach's ride list. Never throws.
+ * Fetches the GPS tracks of rides not stored yet (syncActivityTracks(), every outdoor ride,
+ * newest first), then links recent rides to the saved routes they followed, so a ride that
+ * followed a route reaches the route card and the coach's ride list. Runs after a Garmin sync
+ * that succeeded. Never throws.
  */
 let linking: Promise<number> | null = null;
 export const linkRiddenRoutes = (): Promise<number> => {
@@ -3757,39 +3833,18 @@ export const linkRiddenRoutes = (): Promise<number> => {
 
 const runLinkRiddenRoutes = async (): Promise<number> => {
   try {
+    // Every outdoor ride's track, newest first, whether or not there are saved routes: where the
+    // athlete has been is also what confirms a quiet highlight (highlightDates()). A few per sync,
+    // one at a time and within a time budget: the training sync shares Garmin with this, and a
+    // history of hundreds of rides fills in over a day of hourly syncs instead of in one burst.
+    await syncActivityTracks({ limit: RIDDEN_TRACKS_PER_RUN, concurrency: 1, budgetMs: RIDDEN_FETCH_BUDGET_MS });
+
     const routes = getPlannedRoutes('saved');
     if (routes.length === 0) return 0;
     const since = localDate(new Date(Date.now() - RIDDEN_CHECK_DAYS * 24 * 3600 * 1000));
     const rides = getStoredActivities().filter(a =>
       String(a.startTime ?? '').slice(0, 10) >= since && !/virtual|indoor/i.test(String(a.type ?? '')) && Number(a.distanceKm) >= 5);
     if (rides.length === 0) return 0;
-
-    // Tracks first: the ones not stored yet, a few per run.
-    const known = getTrackedActivityIds();
-    const missing = rides.filter(a => !known.has(String(a.activityId))).slice(0, RIDDEN_TRACKS_PER_RUN);
-    if (missing.length > 0 && await garminRoutingAvailable()) {
-      // A time budget: a slow Garmin must not keep this running for minutes.
-      const deadline = Date.now() + RIDDEN_FETCH_BUDGET_MS;
-      for (const a of missing) {
-        if (Date.now() > deadline) break;
-        try {
-          const track = await garminActivityTrack(String(a.activityId));
-          // Thinned like adventure mode keeps them (40 m): enough to know the road.
-          const thinned: Array<[number, number]> = [];
-          for (const p of track) {
-            const last = thinned[thinned.length - 1];
-            if (!last || distanceKm({ lat: last[0], lng: last[1] }, { lat: p[0], lng: p[1] }) * 1000 >= 40) thinned.push([Math.round(p[0] * 1e5) / 1e5, Math.round(p[1] * 1e5) / 1e5]);
-          }
-          saveActivityTrack(String(a.activityId), thinned);
-        } catch (err: any) {
-          logger.warn(`[Routes] Track of ride ${a.activityId} could not be read (${err.response?.status ?? err.message})`);
-          if ([401, 403, 429].includes(err.response?.status)) break;
-          // Stored empty, as adventure mode does for a ride without GPS: asked again after a
-          // week (getTrackedActivityIds()), not on every sync.
-          saveActivityTrack(String(a.activityId), []);
-        }
-      }
-    }
 
     const linked = new Set(getRouteRides().map(l => `${l.routeId}:${l.activityId}`));
     let found = 0;

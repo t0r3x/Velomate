@@ -403,10 +403,14 @@ export interface GarminCourseSummary {
   createdAt: string | null
 }
 
-/** When a Komoot highlight was created and last had a tip or photo added (ISO dates). */
+/**
+ * When a Komoot highlight was created and last had a tip or photo added (ISO dates), and the
+ * athlete's latest ride past it (YYYY-MM-DD, from their Garmin tracks), or null.
+ */
 export interface HighlightDates {
   createdAt: string | null
   lastActivityAt: string | null
+  riddenAt?: string | null
 }
 
 /** `effort`: the level asked for, or null (Any) when the distance alone decides. */

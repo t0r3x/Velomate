@@ -609,16 +609,28 @@ export const useRoutesStore = defineStore('routes', () => {
   // the selected route when it was stored without one.
   watch(selectedId, id => { if (id !== null) void ensureSurface(id) }, { immediate: true })
 
-  /** When each highlight was created and last had a tip or photo, by highlight id. */
+  /**
+   * When each highlight was created and last had a tip or photo, and the athlete's latest ride
+   * past it, by highlight id.
+   */
   const highlightDates = ref<Record<number, HighlightDates>>({})
-  /** Routes whose dates were asked for this session. */
-  const datesAsked = new Set<string>()
+  /** When each route's dates were last asked for (ms), this session. */
+  const datesAsked = new Map<string, number>()
+  /**
+   * Asked again for a route after this long even when every highlight has dates: a ride synced
+   * since (hourly) may have confirmed one, and the app can stay open for days. Komoot's dates are
+   * stored for a month on the server, so asking again only re-reads the ride tracks there.
+   */
+  const DATES_REASK_MS = 60 * 60 * 1000
   async function loadHighlightDates(route: PlannedRoute) {
     if (route.id <= 0) return   // a provisional route of a running batch: not stored yet
     const missing = route.highlights.some(h => h.id > 0 && !(h.id in highlightDates.value))
     const key = `${route.id}:${route.highlights.map(h => h.id).join(',')}`
-    if (!missing || datesAsked.has(key)) return
-    datesAsked.add(key)
+    const asked = datesAsked.get(key)
+    // Every highlight already known (through another route): fresh enough, the clock starts now.
+    if (asked === undefined && !missing) { datesAsked.set(key, Date.now()); return }
+    if (asked !== undefined && Date.now() - asked < DATES_REASK_MS) return
+    datesAsked.set(key, Date.now())
     try {
       const { dates } = await getRouteHighlightDates(route.id)
       highlightDates.value = { ...highlightDates.value, ...dates }

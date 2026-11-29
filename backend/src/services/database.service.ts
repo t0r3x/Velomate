@@ -999,6 +999,19 @@ export const getActivityTracks = (): Array<Array<[number, number]>> =>
     .map(r => parseJson<Array<[number, number]>>(r.geometry, []))
     .filter(track => Array.isArray(track) && track.length > 1);
 
+/** Changes whenever a track is stored: for caches built from the tracks. */
+export const activityTracksVersion = (): string => {
+  const row = db.prepare(`SELECT COUNT(*) AS n, MAX(fetchedAt) AS last FROM activity_track`).get() as { n: number; last: string | null };
+  return `${row.n}:${row.last ?? ''}`;
+};
+
+/** Every stored track with when its ride started (ISO, as Garmin gave it); rides without GPS left out. */
+export const getDatedActivityTracks = (): Array<{ startTime: string; track: Array<[number, number]> }> =>
+  (db.prepare(`SELECT a.startTime, t.geometry FROM activity_track t JOIN activities a ON a.activityId = t.activityId
+               WHERE t.geometry != '[]' AND a.startTime IS NOT NULL`).all() as Array<{ startTime: string; geometry: string }>)
+    .map(r => ({ startTime: r.startTime, track: parseJson<Array<[number, number]>>(r.geometry, []) }))
+    .filter(r => Array.isArray(r.track) && r.track.length > 1);
+
 /** One ride's stored track, or null when there is none (not fetched, or no GPS). */
 export const getActivityTrack = (activityId: string): Array<[number, number]> | null => {
   const row = db.prepare(`SELECT geometry FROM activity_track WHERE activityId = ? AND geometry != '[]'`).get(activityId) as { geometry: string } | undefined;

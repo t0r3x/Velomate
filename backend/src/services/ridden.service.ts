@@ -8,8 +8,8 @@ import logger from '../logger';
  * tracks of their outdoor rides, fetched from Garmin once per ride and kept, plus whatever
  * lines the caller adds (the saved routes).
  *
- * The tracks are only ever used here, as "has this road been ridden". They never reach the AI
- * as coordinates and never leave the machine.
+ * The tracks are only ever used as "has this road (or this highlight) been ridden". They never
+ * reach the AI as coordinates and never leave the machine.
  */
 
 /** Rides shorter than this are a test of the bike computer, not a road ridden (km). */
@@ -39,11 +39,30 @@ const thin = (track: Array<[number, number]>): Array<[number, number]> => {
 };
 
 /**
- * Fetch the tracks of outdoor rides that have none stored yet, newest first. A ride without
- * a track (no GPS) is stored empty, so it is asked for once. Never throws: without Garmin the
- * planner works from the tracks it already has.
+ * Fetch the tracks of outdoor rides that have none stored yet, newest first. Runs after every
+ * Garmin sync that succeeded (via linkRiddenRoutes()) and before an adventure generation, so
+ * where the athlete has been is in the database for whatever reads it (adventure mode, ridden
+ * routes, highlights confirmed by a ride). A ride without a track (no GPS), or whose track
+ * could not be read, is stored empty and asked again after a week (getTrackedActivityIds()).
+ * Options: `limit` tracks per run, `concurrency` at a time, and `budgetMs` after which no new
+ * fetch starts; the rest follow on the next run. The sync path asks for a few, one at a time:
+ * it shares Garmin with the training sync, and a burst there risks a 429 for both.
+ *
+ * Single-flight: a second caller joins the running fetch, so the sync and an adventure
+ * generation never fetch (and write) the same ride twice. Never throws: without Garmin the
+ * tracks already stored are used.
  */
-export const syncActivityTracks = async (): Promise<{ fetched: number; waiting: number }> => {
+let tracksInFlight: Promise<{ fetched: number; waiting: number }> | null = null;
+export const syncActivityTracks = (
+  opts: { limit?: number; concurrency?: number; budgetMs?: number } = {}
+): Promise<{ fetched: number; waiting: number }> => {
+  if (!tracksInFlight) tracksInFlight = runSyncActivityTracks(opts).finally(() => { tracksInFlight = null; });
+  return tracksInFlight;
+};
+
+const runSyncActivityTracks = async (
+  { limit = TRACKS_PER_RUN, concurrency = FETCH_CONCURRENCY, budgetMs = Infinity }: { limit?: number; concurrency?: number; budgetMs?: number }
+): Promise<{ fetched: number; waiting: number }> => {
   const known = getTrackedActivityIds();
   const missing = getStoredActivities()
     .filter(a => !isIndoor(a.type) && Number(a.distanceKm) >= MIN_RIDE_KM && !known.has(String(a.activityId)))
@@ -51,25 +70,29 @@ export const syncActivityTracks = async (): Promise<{ fetched: number; waiting: 
   if (missing.length === 0) return { fetched: 0, waiting: 0 };
   if (!(await garminRoutingAvailable())) return { fetched: 0, waiting: missing.length };
 
-  const batch = missing.slice(0, TRACKS_PER_RUN);
+  const deadline = Date.now() + budgetMs;
+  const batch = missing.slice(0, limit);
   let fetched = 0;
   let stop = false;
   let next = 0;
   const worker = async () => {
-    while (!stop && next < batch.length) {
+    while (!stop && next < batch.length && Date.now() < deadline) {
       const id = batch[next++];
       try {
         saveActivityTrack(id, thin(await garminActivityTrack(id)));
         fetched++;
       } catch (err: any) {
-        const status = err.response?.status;
+        const status: number | undefined = err.response?.status;
         logger.warn(`[Ridden] Track of activity ${id} could not be read (${status ?? err.message})`);
-        // Refused or rate-limited: asking for the next fifty will not go better.
-        if (status === 401 || status === 403 || status === 429) stop = true;
+        // A clear "not this ride" (404 and the like): stored empty, asked again after a week.
+        if (status !== undefined && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)) saveActivityTrack(id, []);
+        // Refused, rate-limited, a server error or no answer at all: nothing is written (a
+        // Garmin hiccup is not a ride without GPS), and the rest waits for the next run.
+        else stop = true;
       }
     }
   };
-  await Promise.all(Array.from({ length: FETCH_CONCURRENCY }, worker));
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
   logger.info(`[Ridden] ${fetched} of ${batch.length} track(s) fetched, ${missing.length - fetched} still to come`);
   return { fetched, waiting: missing.length - fetched };
 };

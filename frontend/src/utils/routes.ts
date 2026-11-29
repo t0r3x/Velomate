@@ -121,19 +121,30 @@ const quietFor = (months: number): string => {
   return `${Math.floor(months / 12)} years`
 }
 
-/** How fresh a highlight is, from when it was created and its newest tip or photo. */
+const dayMonthYear = (date: string): string =>
+  new Date(`${date.slice(0, 10)}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+
+/**
+ * How fresh a highlight is, from when it was created and its newest tip or photo. A ride of the
+ * athlete's own past it counts as a sign of life too: it resets the clock, so a highlight they
+ * rode past recently is not marked outdated (in a quiet region Komoot's tips say little, the
+ * athlete's tracks say more), while a ride long ago does not keep it fresh for ever.
+ */
 export const highlightAge = (d: HighlightDates | undefined, staleMonths = HIGHLIGHT_STALE_MONTHS, now = Date.now()): HighlightAge | null => {
   if (!d) return null
   const last = d.lastActivityAt ?? d.createdAt
   if (!last) return null
-  const months = (now - Date.parse(last)) / (30.44 * 24 * 3600 * 1000)
+  const rode = d.riddenAt ? `${d.riddenAt.slice(0, 10)}T12:00:00` : null
+  const newest = rode && Date.parse(rode) > Date.parse(last) ? rode : last
+  const months = (now - Date.parse(newest)) / (30.44 * 24 * 3600 * 1000)
   const stale = months >= staleMonths
   const created = d.createdAt ? `Added ${monthYear(d.createdAt)}` : null
-  const newest = d.lastActivityAt && d.lastActivityAt !== d.createdAt ? `newest tip or photo ${monthYear(d.lastActivityAt)}` : null
-  const facts = [created, newest].filter(Boolean).join(', ') || `Last seen ${monthYear(last)}`
+  const tip = d.lastActivityAt && d.lastActivityAt !== d.createdAt ? `newest tip or photo ${monthYear(d.lastActivityAt)}` : null
+  const facts = [created, tip].filter(Boolean).join(', ') || `Last seen ${monthYear(last)}`
+  const rodeText = d.riddenAt ? ` You rode here ${dayMonthYear(d.riddenAt)}.` : ''
   return {
     short: new Date(last).getFullYear() === new Date(now).getFullYear() ? monthYear(last) : String(new Date(last).getFullYear()),
-    text: stale ? `${facts}. Nothing new in ${quietFor(months)}: the path may have changed or be closed.` : `${facts}.`,
+    text: stale ? `${facts}.${rodeText} Nothing new in ${quietFor(months)}: the path may have changed or be closed.` : `${facts}.${rodeText}`,
     stale
   }
 }

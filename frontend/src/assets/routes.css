@@ -426,12 +426,15 @@
 }
 .rp-hl-pin.is-chosen { border-width: 3px; }
 .rp-hl-pin i { font-size: 10px; color: #3b2300; }
+/* Possibly outdated: inverted, dark with an amber rim and exclamation mark. */
+.rp-hl-pin.is-stale { background: #1f2937; border-color: #f59e0b; }
+.rp-hl-pin.is-stale i { color: #f59e0b; font-size: 9px; }
+.rp-hl-pin.is-stale.is-chosen i { font-size: 12px; }
 .rp-hl-icon:hover .rp-hl-pin { transform: scale(1.15); }
 /* Editing: highlights beside the route as rings (white rim, dark see-through fill), readable on
    both maps and unlike the route's own dots; the line can be grabbed; the drag shows a guide. */
 /* Editing: highlights beside the route as amber rings, the same colour as the route's own highlights. */
-.rp-hl-near { fill: #0f172a; fill-opacity: 0.45; stroke: #f59e0b; stroke-width: 3; stroke-opacity: 1; cursor: pointer; }
-/* touch-action: none, or a finger on the line scrolls or pans instead of dragging it. */
+.rp-hl-near { fill: #0f172a; fill-opacity: 0.45; stroke: #f59e0b; stroke-width: 3; stroke-opacity: 1; cursor: pointer; }/* touch-action: none, or a finger on the line scrolls or pans instead of dragging it. */
 .rp-line-grab { stroke: transparent; fill: none; cursor: grab; touch-action: none; }
 .rp-map.is-editing .rp-line.is-selected { stroke-dasharray: none; }
 .rp-via-icon { cursor: grab; touch-action: none; }
