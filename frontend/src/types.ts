@@ -335,7 +335,7 @@ export interface PlannedRoute {
   type: RouteType
   status: 'suggested' | 'saved'
   /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
-  source: 'ai' | 'garmin' | 'highlights'
+  source: 'ai' | 'garmin' | 'highlights' | 'import'
   /** Whose routing drew the line; 'mixed' when each stretch came from the one that passed more highlights. */
   router: 'garmin' | 'komoot' | 'mixed'
   /** Share of the line's length (0..1) drawn by Garmin's popularity routing. */
@@ -366,10 +366,51 @@ export interface PlannedRoute {
   garminSyncedAt: string | null
   /** The via points the line is routed through, in riding order: the handles when editing. */
   waypoints?: Array<[number, number]>
+  /**
+   * The surface of the stretch starting at each point of `geometry`, one letter per point
+   * (p paved, c cobbles, g gravel, t unpaved, u unknown), or null when not known.
+   */
+  surfaceLine?: string | null
+  /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
+  forSession?: string | null
+  forDate?: string | null
+  /** Rides that followed it, recognised by their GPS track, newest first. */
+  rides?: RouteRide[]
+}
+
+/** A ride that followed a saved route. */
+export interface RouteRide {
+  activityId: string
+  date: string
+  minutes: number
+  distanceKm: number
+  rpe: number | null
+  feeling: number | null
+  /** The coach's execution score for that day's session, when there is one. */
+  score: number | null
+  note: string | null
+  /** The session it was ridden as, when the route was made for one and ridden that day. */
+  asSession: string | null
+}
+
+/** One course in the athlete's Garmin account, as listed for importing. */
+export interface GarminCourseSummary {
+  courseId: string
+  name: string
+  distanceKm: number
+  elevationUp: number
+  typeKey: string | null
+  createdAt: string | null
+}
+
+/** When a Komoot highlight was created and last had a tip or photo added (ISO dates). */
+export interface HighlightDates {
+  createdAt: string | null
+  lastActivityAt: string | null
 }
 
 /** `effort`: the level asked for, or null (Any) when the distance alone decides. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null }
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean }
 
 export interface RoutePrefs {
   home: RoutePlace | null
@@ -409,6 +450,21 @@ export interface RoutesResponse {
   effortScale?: EffortScale
   /** Per saved route: whether a hand edit can be undone / redone (this backend session). */
   editHistory?: Record<number, { canUndo: boolean; canRedo: boolean }>
+  /** "Match my training": the coach's next session and its distance per bike type, or null. */
+  training?: RouteTraining | null
+}
+
+/** The coach's next session as the planner sees it: "tomorrow's Threshold", 65 min, 27 km on gravel. */
+export interface RouteTraining {
+  label: string
+  type: string
+  minutes: number
+  restToday: boolean
+  /** Free training mode: the session is the open suggestion, not a day in a plan. */
+  free: boolean
+  /** The plan's date of the session (null in free mode). */
+  date: string | null
+  kmByType: Record<RouteType, number>
 }
 
 /** What the athlete can ask of one finished route. */
@@ -422,4 +478,8 @@ export interface RouteRequest {
   wishes: string
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean
+  /** Build for the coach's next session: the backend sets the distance from it. */
+  matchTraining?: boolean
+  /** A specific day's session (the plan card's "Find a route") instead of the next one. */
+  sessionDate?: string | null
 }

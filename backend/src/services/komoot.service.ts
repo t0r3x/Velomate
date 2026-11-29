@@ -167,6 +167,35 @@ export const fetchHighlights = async (center: LatLng, radiusM: number, sports: s
   return [...byId.values()];
 };
 
+/**
+ * When a highlight was created and the newest tip or photo on it (ISO dates). The list endpoint
+ * carries no dates, so this costs three requests per highlight: its own page (`created_at`),
+ * its tips and its photos. The photos come in Komoot's own order, not by date, and only the
+ * first page is read, so `lastActivityAt` is the newest date seen, a lower bound. A part that
+ * fails is left out; when every part fails, this throws.
+ */
+export const fetchHighlightDates = async (id: number): Promise<{ createdAt: string | null; lastActivityAt: string | null }> => {
+  const base = `https://api.komoot.de/v007/highlights/${id}`;
+  // v007 answers HAL and refuses (406) a plain application/json Accept.
+  const headers = { Accept: 'application/hal+json, application/json;q=0.9' };
+  const [detail, tips, images] = await Promise.allSettled([
+    request<any>(`highlight ${id}`, { method: 'GET', url: `${base}`, headers }),
+    request<any>(`highlight ${id} tips`, { method: 'GET', url: `${base}/tips/`, params: { page: 0, limit: 20 }, headers }),
+    request<any>(`highlight ${id} photos`, { method: 'GET', url: `${base}/images/`, params: { page: 0, limit: 20 }, headers })
+  ]);
+  if ([detail, tips, images].every(r => r.status === 'rejected')) throw new Error(`Highlight ${id}: no dates.`);
+  const valid = (v: unknown): string | null => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null);
+  const createdAt = detail.status === 'fulfilled' ? valid(detail.value.data?.created_at) : null;
+  const dates: string[] = createdAt ? [createdAt] : [];
+  for (const r of [tips, images]) {
+    if (r.status !== 'fulfilled') continue;
+    const items = r.value.data?._embedded?.items;
+    if (Array.isArray(items)) for (const it of items) { const d = valid(it?.created_at); if (d) dates.push(d); }
+  }
+  const lastActivityAt = dates.length ? dates.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)) : null;
+  return { createdAt, lastActivityAt };
+};
+
 // ── Routing ──────────────────────────────────────────────────────────────────
 
 const SURFACE_GROUPS: Record<string, SurfaceGroup> = {

@@ -230,6 +230,9 @@ const FALLBACK_STRUCTURES: Record<string, WorkoutStructure> = {
   }
 };
 
+/** How long the built-in session of a type lasts (minutes), or null when there is none. Sync rides this when a day has no structure. */
+export const fallbackMinutes = (type: string): number | null => FALLBACK_STRUCTURES[type]?.totalMinutes ?? null;
+
 /** Get HRM target for a zone key (z1–z5) from an HR profile. */
 const zoneTarget = (profile: any, zoneKey: string): HrmTarget => {
   const z = (profile?.zones as any)?.[zoneKey];

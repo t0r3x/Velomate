@@ -3,9 +3,12 @@ import { computed, ref, watch } from 'vue'
 import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
   postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postReverseRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
+  postFillRouteSurface, getRouteHighlightDates, postRenameRoute, postImportGarminCourse, postImportGpx, getRouteTraining,
+  postSendRouteWithWorkout,
   type RouteEditChange
 } from '@/api/client'
-import type { EffortScale, PlannedRoute, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
+import { HIGHLIGHT_STALE_MONTHS } from '@/utils/routes'
+import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
 
 /**
  * The route planner: the request form, the current batch of suggestions, the saved routes and
@@ -34,6 +37,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const limits      = ref<RouteLimits>(DEFAULT_LIMITS)
   /** Distance per effort level for each bike type, from the athlete's own rides. */
   const effortScale = ref<EffortScale | null>(null)
+  /** The coach's next session, for "Match my training"; null without one. */
+  const training    = ref<RouteTraining | null>(null)
   const loaded      = ref(false)
 
   // The request form. Lives here, not in the component, so it survives leaving the view.
@@ -44,6 +49,12 @@ export const useRoutesStore = defineStore('routes', () => {
   const wishes     = ref('')
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   const adventure  = ref(false)
+  /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
+  const staleMonths = ref(HIGHLIGHT_STALE_MONTHS)
+  /** Build for the coach's next session: the distance follows it. */
+  const matchTraining = ref(false)
+  /** A specific day's session, when the planner was opened from that day on the plan ("Find a route"). */
+  const sessionDate = ref<string | null>(null)
   /** The effort asked for, or null (Any): the distance alone decides. */
   const effort     = ref<RouteEffort['level'] | null>(null)
 
@@ -58,7 +69,13 @@ export const useRoutesStore = defineStore('routes', () => {
   /** Route ids with a save / send / delete / rework in flight, for per-card busy states. */
   const busy       = ref<Record<number, RouteBusy | undefined>>({})
 
-  const visible  = computed(() => (tab.value === 'saved' ? saved.value : suggestions.value))
+  /**
+   * A new batch is being made: the suggestions list shows its routes as they are drawn
+   * (`partial`, provisional) instead of the batch it is replacing.
+   */
+  const batchRunning = ref(false)
+  const partial = ref<PlannedRoute[]>([])
+  const visible  = computed(() => (tab.value === 'saved' ? saved.value : batchRunning.value ? partial.value : suggestions.value))
   const selected = computed(() => visible.value.find(r => r.id === selectedId.value) ?? null)
 
   /** Select the first route of the list on screen when nothing valid is selected. */
@@ -74,6 +91,8 @@ export const useRoutesStore = defineStore('routes', () => {
       prefs.value       = data.prefs
       limits.value      = data.limits ?? DEFAULT_LIMITS
       effortScale.value = data.effortScale ?? null
+      // A day picked on the plan keeps its own session; the list's is the next one.
+      if (!sessionDate.value) training.value = data.training ?? null
       history.value     = data.editHistory ?? {}
       if (!loaded.value) {
         // First load: open the form the way it was left (saved as it changes, generated or
@@ -83,6 +102,10 @@ export const useRoutesStore = defineStore('routes', () => {
         start.value = last?.start ?? data.prefs.home ?? null
         if (form) { type.value = form.type; distanceKm.value = form.distanceKm; count.value = form.count; adventure.value = form.adventure }
         effort.value = data.prefs.form?.effort ?? null
+        staleMonths.value = data.prefs.form?.staleMonths ?? HIGHLIGHT_STALE_MONTHS
+        // Saved as on, but there is no session now: off, so a session coming back later does not
+        // silently take over a distance set by hand in the meantime.
+        matchTraining.value = data.prefs.form?.matchTraining === true && !!data.training
         if (data.suggestions.length === 0 && data.saved.length > 0) tab.value = 'saved'
       }
       // A generation started before a reload is still running on the backend.
@@ -111,27 +134,44 @@ export const useRoutesStore = defineStore('routes', () => {
   }
 
   watch(type, t => {
-    if (!effort.value) return
+    if (!effort.value || trainingKm.value != null) return
     const target = levelsFor(t)?.find(l => l.level === effort.value)?.targetKm
     if (target != null) distanceKm.value = target
   })
 
   watch(distanceKm, km => {
     const levels = levelsFor(type.value)
-    if (!effort.value || !levels) return
+    // While the training sets the distance, the athlete's own effort choice waits aside.
+    if (!effort.value || !levels || trainingKm.value != null) return
     const i = levels.findIndex(l => l.level === effort.value)
     const low = i > 0 ? levels[i - 1].maxKm ?? 0 : 0
     const high = levels[i]?.maxKm ?? Infinity
     if (!(Number(km) > low && Number(km) <= high)) effort.value = null
   })
 
-  watch([type, distanceKm, count, adventure, effort], () => {
+  // Matching the training: the distance is the session's for the bike type. What the athlete had
+  // chosen (distance, effort) is kept aside and put back when matching is switched off again.
+  const trainingKm = computed(() => (matchTraining.value && training.value ? training.value.kmByType[type.value] ?? null : null))
+  let beforeTraining: { distanceKm: number; effort: RouteEffort['level'] | null } | null = null
+  watch(trainingKm, (km, was) => {
+    if (km != null) {
+      if (was == null) beforeTraining = { distanceKm: Number(distanceKm.value), effort: effort.value }
+      distanceKm.value = km
+    } else if (beforeTraining) {
+      const back = beforeTraining
+      beforeTraining = null
+      distanceKm.value = back.distanceKm
+      effort.value = back.effort
+    }
+  })
+
+  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining], () => {
     if (!loaded.value) return
     if (formTimer) clearTimeout(formTimer)
     formTimer = setTimeout(() => {
       const km = Number(distanceKm.value)
       if (!Number.isFinite(km) || km < limits.value.minKm || km > limits.value.maxKm) return
-      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value })
+      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value })
         .then(r => { prefs.value = r.prefs })
         .catch(err => console.warn('[Routes] form not saved:', err))
     }, FORM_SAVE_DELAY_MS)
@@ -141,6 +181,11 @@ export const useRoutesStore = defineStore('routes', () => {
     try {
       const data = await getRouteProgress()
       progress.value = data.progress
+      if (batchRunning.value && data.partial) {
+        partial.value = data.partial
+        // The first route drawn is selected, so the map shows something to look at.
+        if (tab.value === 'suggestions' && !partial.value.some(r => r.id === selectedId.value)) selectedId.value = partial.value[0]?.id ?? null
+      }
       return data.progress !== null
     } catch {
       return true
@@ -150,37 +195,74 @@ export const useRoutesStore = defineStore('routes', () => {
   /** A generation this tab did not start (reload mid-run): show it, then pick up its result. */
   async function watchRunningGeneration() {
     generating.value = true
+    batchRunning.value = true
+    partial.value = []
+    tab.value = 'suggestions'
     while (await pollProgress()) await new Promise(r => setTimeout(r, PROGRESS_POLL_MS))
     generating.value = false
+    batchRunning.value = false
     progress.value = null
     await load()
   }
 
   async function generate(): Promise<ActionResult> {
     if (!start.value || generating.value) return { ok: false }
+    // The plan may have changed since the planner opened (a check-in, a new ride, midnight): read
+    // the session again, so the form shows the distance the backend will build for.
+    if (matchTraining.value) {
+      try {
+        training.value = (await getRouteTraining(sessionDate.value)).training
+      } catch { /* the backend checks again anyway */ }
+      if (!training.value) {
+        matchTraining.value = false
+        error.value = 'There is no upcoming session to match any more. Check the distance and generate again.'
+        return { ok: false, error: error.value }
+      }
+    }
     // The suggestions take over the screen: an edit of a saved route ends, or its keys would
     // keep acting on a route that is no longer shown.
     stopEdit()
     generating.value = true
     error.value = null
     notice.value = null
+    // Straight to the suggestions, which fill as the routes are drawn.
+    const before = { tab: tab.value, selectedId: selectedId.value }
+    batchRunning.value = true
+    partial.value = []
+    tab.value = 'suggestions'
+    selectedId.value = null
     progress.value = { step: adventure.value ? 'history' : 'highlights' }
     const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
     try {
       const data = await postGenerateRoutes({
         start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value,
-        adventure: adventure.value
+        adventure: adventure.value, matchTraining: matchTraining.value && training.value !== null,
+        sessionDate: matchTraining.value ? sessionDate.value : null
       })
       notice.value = data.notice ?? null
+      // Keep looking at the same route if one was open while the batch finished: the final
+      // routes have other ids and another order, but the same line.
+      const looking = partial.value.find(r => r.id === selectedId.value)
+      const same = looking
+        ? data.suggestions.find(r => r.geometry.length === looking.geometry.length && r.geometry[0]?.[0] === looking.geometry[0]?.[0]
+            && r.geometry[Math.floor(r.geometry.length / 2)]?.[1] === looking.geometry[Math.floor(looking.geometry.length / 2)]?.[1])
+        : undefined
       suggestions.value = data.suggestions
       prefs.value = data.prefs
       tab.value = 'suggestions'
-      selectedId.value = data.suggestions[0]?.id ?? null
+      selectedId.value = same?.id ?? data.suggestions[0]?.id ?? null
       return { ok: true }
     } catch (err) {
       error.value = apiErrorText(err) ?? 'Routes could not be generated. Try again in a moment.'
+      // The batch it would have replaced is back: show it the way it was, with a route selected.
+      batchRunning.value = false
+      tab.value = before.tab
+      selectedId.value = before.selectedId
+      ensureSelection()
       return { ok: false, error: error.value }
     } finally {
+      batchRunning.value = false
+      partial.value = []
       clearInterval(timer)
       generating.value = false
       progress.value = null
@@ -405,6 +487,148 @@ export const useRoutesStore = defineStore('routes', () => {
     return { ...result, alreadySent }
   }
 
+  /**
+   * Opened from a session on the training card: match that session ('free' is free mode's
+   * suggestion, a date a day of the plan). Returns false when there is no such session to match.
+   */
+  async function useSession(session: string): Promise<boolean> {
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(session) ? session : null
+    try {
+      const found = (await getRouteTraining(date)).training
+      if (!found) return false
+      sessionDate.value = date
+      training.value = found
+      matchTraining.value = true
+      tab.value = 'suggestions'
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  // Switching matching off ends a picked day: back to the next session.
+  watch(matchTraining, on => {
+    if (on || !sessionDate.value) return
+    sessionDate.value = null
+    getRouteTraining().then(r => { training.value = r.training }).catch(() => { /* keeps the last */ })
+  })
+
+  /** A route made for a session, sent to Garmin with that session's workout. */
+  const sendWithWorkout = async (id: number): Promise<ActionResult & { day?: string; workoutError?: string | null }> => {
+    let day: string | undefined
+    let workoutError: string | null = null
+    const result = await withBusy(id, 'send', async () => {
+      const data = await postSendRouteWithWorkout(id)
+      day = data.day
+      workoutError = data.workoutError
+      forgetUndo(id)
+      replace(data.route)
+      tab.value = 'saved'
+      selectedId.value = data.route.id
+    }, 'Garmin did not accept the route.')
+    return { ...result, day, workoutError }
+  }
+
+  /** A route from elsewhere arrives among the saved routes, selected. */
+  function arriveImported(route: PlannedRoute) {
+    stopEdit()
+    saved.value = [route, ...saved.value.filter(r => r.id !== route.id)]
+    tab.value = 'saved'
+    selectedId.value = route.id
+  }
+
+  /** One of the athlete's Garmin courses as a saved route. */
+  async function importGarmin(courseId: string, routeType?: RouteType): Promise<ActionResult & { name?: string }> {
+    try {
+      const { route } = await postImportGarminCourse(courseId, routeType)
+      arriveImported(route)
+      return { ok: true, name: route.name }
+    } catch (err) {
+      return { ok: false, error: apiErrorText(err) ?? 'The course could not be imported.' }
+    }
+  }
+
+  /** A GPX file as a saved route. */
+  async function importGpx(file: File, routeType: RouteType): Promise<ActionResult & { name?: string }> {
+    try {
+      const { route } = await postImportGpx(await file.text(), routeType, file.name)
+      arriveImported(route)
+      return { ok: true, name: route.name }
+    } catch (err) {
+      return { ok: false, error: apiErrorText(err) ?? 'The file could not be imported.' }
+    }
+  }
+
+  /** A saved route renamed by the athlete. A course already in Garmin keeps its old name. */
+  const rename = async (id: number, name: string) => {
+    let wasInGarmin = false
+    const result = await withBusy(id, 'save', async () => {
+      const data = await postRenameRoute(id, name)
+      putSaved(data.route)
+      wasInGarmin = data.wasInGarmin
+    }, 'The route could not be renamed.')
+    return { ...result, wasInGarmin }
+  }
+
+  // ── Surface per point and highlight dates, looked up on demand ──
+  /** Routes whose surface lookup was already tried this session (it costs a Garmin call). */
+  const surfaceTried = new Set<number>()
+  /** Whether a route's surface per point is mostly unknown. */
+  // The same rule as the backend's surfaceNeedsFill(): none, mostly unknown, or only paved /
+  // unpaved while the route's shares know cobbles or gravel (a coarser lookup than it deserves).
+  const surfaceMissing = (route: PlannedRoute) => {
+    const line = route.surfaceLine
+    if (!line || line.length !== route.geometry.length) return true
+    let unknown = 0
+    for (const ch of line) if (ch === 'u') unknown++
+    if (unknown > line.length / 2) return true
+    const finer = (route.surfaces?.cobbles ?? 0) + (route.surfaces?.gravel ?? 0) > 0.01
+    return finer && !/[cg]/.test(line)
+  }
+  /** Fills in the surface per point of a route stored without one, once per session. */
+  const surfaceLoading = ref(false)
+  async function ensureSurface(id: number) {
+    const route = saved.value.find(r => r.id === id) ?? suggestions.value.find(r => r.id === id)
+    if (!route || !surfaceMissing(route) || surfaceTried.has(id)) return
+    surfaceTried.add(id)
+    surfaceLoading.value = true
+    try {
+      const { route: filled } = await postFillRouteSurface(id)
+      // Only when the line is still the one that was measured.
+      const update = (r: PlannedRoute) => (r.id === id && r.geometry.length === filled.geometry.length
+        ? { ...r, surfaceLine: filled.surfaceLine, surfaces: filled.surfaces } : r)
+      saved.value = saved.value.map(update)
+      suggestions.value = suggestions.value.map(update)
+    } catch (err) {
+      console.warn('[Routes] surface not looked up:', err)
+    } finally {
+      surfaceLoading.value = false
+    }
+  }
+  // The map draws unpaved dashed and editing shows the surface strip: fill in the surface of
+  // the selected route when it was stored without one.
+  watch(selectedId, id => { if (id !== null) void ensureSurface(id) }, { immediate: true })
+
+  /** When each highlight was created and last had a tip or photo, by highlight id. */
+  const highlightDates = ref<Record<number, HighlightDates>>({})
+  /** Routes whose dates were asked for this session. */
+  const datesAsked = new Set<string>()
+  async function loadHighlightDates(route: PlannedRoute) {
+    if (route.id <= 0) return   // a provisional route of a running batch: not stored yet
+    const missing = route.highlights.some(h => h.id > 0 && !(h.id in highlightDates.value))
+    const key = `${route.id}:${route.highlights.map(h => h.id).join(',')}`
+    if (!missing || datesAsked.has(key)) return
+    datesAsked.add(key)
+    try {
+      const { dates } = await getRouteHighlightDates(route.id)
+      highlightDates.value = { ...highlightDates.value, ...dates }
+    } catch (err) {
+      datesAsked.delete(key)
+      console.warn('[Routes] highlight dates not loaded:', err)
+    }
+  }
+  watch(selected, route => { if (route) void loadHighlightDates(route) }, { immediate: true })
+
   async function setHome(home: RoutePlace | null): Promise<boolean> {
     try {
       prefs.value = (await postRouteHome(home)).prefs
@@ -422,10 +646,12 @@ export const useRoutesStore = defineStore('routes', () => {
 
   return {
     suggestions, saved, prefs, limits, loaded, effortScale,
-    start, type, distanceKm, count, wishes, adventure, effort, chooseEffort,
+    start, type, distanceKm, count, wishes, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,
-    load, generate, save, rework, remove, sendToGarmin, setHome, setTab
+    load, generate, save, rework, remove, sendToGarmin, setHome, setTab,
+    rename, ensureSurface, surfaceLoading, highlightDates, importGarmin, importGpx,
+    sessionDate, useSession, sendWithWorkout, batchRunning
   }
 })

@@ -1,19 +1,24 @@
-import { Router, Request, Response } from 'express';
+import express, { Router, Request, Response } from 'express';
 import {
   getPlannedRoutes, getPlannedRoute, savePlannedRoute, deletePlannedRoute,
   markPlannedRouteSynced
 } from './services/database.service';
 import {
-  generateRoutes, parseRouteRequest, getRouteProgress, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
+  generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
-  reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
+  trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
+  fillSurfaceLine, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
 import { createGarminCourse, garminRoutingAvailable, probeGarminRouting, garminActivityTrack, withGarminSurface } from './services/garmin-routes.service';
-import { getStoredActivities, getActivityTrack } from './services/database.service';
-import { getGeminiKey } from './services/gemini.service';
+import {
+  getStoredActivities, getActivityTrack, getSetting, getCurrentFreeSuggestion, getStoredRecommendation, markFreeSuggestionSynced
+} from './services/database.service';
+import { syncAndScheduleWorkouts, syncFreeWorkout } from './services/workout.service';
+import { localDate } from './utils';
+import { getGeminiKey, isGenerationInFlight } from './services/gemini.service';
 import logger from './logger';
 
 /**
@@ -50,12 +55,15 @@ routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
     progress: getRouteProgress(),
     limits: { minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM, maxCount: MAX_ROUTE_COUNT, maxWishes: MAX_WISHES_CHARS },
     // Effort as a choice in the form: the distance per level for each bike type, at the athlete's pace.
-    effortScale: effortScale({ minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM })
+    effortScale: effortScale({ minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM }),
+    // "Match my training": the coach's next session and its distance per bike type, or null.
+    training: trainingTargets()
   });
 });
 
+/** The running generation's step, and the routes of it that are already drawn (provisional). */
 routePlannerRouter.get('/api/routes/progress', (_req: Request, res: Response) => {
-  res.json({ progress: getRouteProgress() });
+  res.json({ progress: getRouteProgress(), partial: getRoutePartials() });
 });
 
 /**
@@ -147,6 +155,83 @@ routePlannerRouter.get('/api/routes/:id/nearby', async (req: Request, res: Respo
   }
 });
 
+/** "Match my training" as it stands now: read again right before a generation, the plan may have changed. */
+routePlannerRouter.get('/api/routes/training', (req: Request, res: Response) => {
+  const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : null;
+  res.json({ training: trainingTargets(date) });
+});
+
+/** The surface per point for a route stored without one (Garmin's paved / unpaved for its line). */
+routePlannerRouter.post('/api/routes/:id/surface-line', async (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  try {
+    res.json({ route: await fillSurfaceLine(route.id) });
+  } catch (err: any) {
+    fail(res, err, 'The surface could not be looked up.');
+  }
+});
+
+/** When each highlight of a route was created and last had a tip or photo: { dates: { [id]: … } }. */
+routePlannerRouter.get('/api/routes/:id/highlight-dates', async (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  try {
+    res.json({ dates: await highlightDates(route.id) });
+  } catch (err: any) {
+    fail(res, err, 'The highlight dates could not be loaded.');
+  }
+});
+
+/** A saved route renamed by the athlete; a course already in Garmin keeps its old name. */
+routePlannerRouter.post('/api/routes/:id/rename', (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  if (route.status !== 'saved') return res.status(400).json({ error: 'Save the route first, then rename it.' });
+  try {
+    res.json({ route: renameRoute(route.id, req.body?.name), wasInGarmin: !!route.garminCourseId });
+  } catch (err: any) {
+    fail(res, err, 'The route could not be renamed.');
+  }
+});
+
+/** The athlete's Garmin courses, to pick one to import. */
+routePlannerRouter.get('/api/routes/import/garmin-courses', async (_req: Request, res: Response) => {
+  try {
+    res.json({ courses: await garminCoursesForImport() });
+  } catch (err: any) {
+    if (/Not authenticated/.test(err?.message ?? '')) return res.status(401).json({ error: 'Connect Garmin first.' });
+    fail(res, err, 'Your Garmin courses could not be loaded.');
+  }
+});
+
+/** A Garmin course imported as a saved route: { courseId, type? }. */
+routePlannerRouter.post('/api/routes/import/garmin', async (req: Request, res: Response) => {
+  const courseId = String(req.body?.courseId ?? '');
+  if (!/^\d+$/.test(courseId)) return res.status(400).json({ error: 'That is not a Garmin course.' });
+  try {
+    res.json({ route: await importGarminCourse(courseId, isRouteType(req.body?.type) ? req.body.type : undefined) });
+  } catch (err: any) {
+    fail(res, err, 'The course could not be imported.');
+  }
+});
+
+/** A GPX file imported as a saved route: the file as the raw body, ?type=&name= (the file name). */
+routePlannerRouter.post(
+  '/api/routes/import/gpx',
+  express.text({ type: () => true, limit: MAX_GPX_BYTES }),
+  async (req: Request, res: Response) => {
+    const xml = typeof req.body === 'string' ? req.body : '';
+    if (!/<gpx\b/i.test(xml)) return res.status(400).json({ error: 'That is not a GPX file.' });
+    const type = isRouteType(req.query.type) ? req.query.type : 'road';
+    try {
+      res.json({ route: await importGpx(xml, type, typeof req.query.name === 'string' ? req.query.name : undefined) });
+    } catch (err: any) {
+      fail(res, err, 'The file could not be imported.');
+    }
+  }
+);
+
 /** Undo or redo a hand edit (this session's history, per route). */
 for (const direction of ['undo', 'redo'] as const) {
   routePlannerRouter.post(`/api/routes/:id/${direction}-edit`, (req: Request, res: Response) => {
@@ -234,6 +319,80 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
   } catch (err: any) {
     logger.error(`[Routes] Send to Garmin failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
     res.status(502).json({ error: 'Garmin did not accept the route. You can still download it as GPX and import it in Garmin Connect.' });
+  } finally {
+    endSend(route.id);
+  }
+});
+
+/**
+ * A route made for a session, sent to Garmin together with that session's workout: one ride on
+ * the day. The course is named like the workouts ("Velomate - Wed 3 Dec: <route>") so the two
+ * sit side by side in Garmin; the workout goes the way the training card sends it (the plan's
+ * week, or free mode's suggestion for today). The course is created first: a workout that then
+ * fails is reported, the course stays.
+ */
+routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  if (!route.forSession) return res.status(400).json({ error: 'This route was not made for a training session.' });
+  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
+  const free = getSetting('free_training_mode') === '1';
+  const day = free ? localDate() : route.forDate;
+  if (!day) return res.status(400).json({ error: 'This route has no day to go with.' });
+  // Not while the coach is rewriting the plan or the suggestion: what is checked below could be
+  // replaced during the upload, and the training card holds its sync back for the same reason.
+  if (isGenerationInFlight()) return res.status(409).json({ error: 'Your training is being updated. Try again when it is ready.' });
+  // The session must still be there as it was: a moved or skipped day would pair the route with another ride.
+  // The suggestion checked here is the one synced below, never one read again after the upload.
+  const suggestion = free ? getCurrentFreeSuggestion() : null;
+  if (free) {
+    const s = suggestion;
+    if (!s || s.workoutType !== route.forSession || (s.status !== 'open' && s.status !== 'synced')) {
+      return res.status(409).json({ error: 'Your current suggestion is no longer the session this route was made for.' });
+    }
+  } else {
+    const entry = (getStoredRecommendation()?.weeklyPlan ?? []).find((e: any) => e?.date === day);
+    if (!entry || entry.type !== route.forSession || entry.status !== 'planned' || day < localDate()) {
+      return res.status(409).json({ error: 'That session is no longer planned for that day. Send the route on its own, or make a new one.' });
+    }
+  }
+  beginSend(route.id);
+  try {
+    if (!(await garminRoutingAvailable())) return res.status(401).json({ error: 'Not connected to Garmin. Reconnect and try again.' });
+    let courseId = route.garminCourseId;
+    if (!courseId) {
+      const label = new Date(`${day}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+      const named = { ...route, name: `Velomate - ${label}: ${route.name}`.slice(0, 80) };
+      courseId = await createGarminCourse(named, buildGpx(named));
+      savePlannedRoute(route.id);
+      markPlannedRouteSynced(route.id, courseId);
+      forgetRouteEdit(route.id);
+    }
+    let workoutError: string | null = null;
+    try {
+      // Checked again after the upload: a generation that started meanwhile writes a new plan or
+      // suggestion, and syncing then would send what is about to be replaced.
+      if (isGenerationInFlight()) throw new Error('your training is being updated, sync it from the training card when it is ready');
+      if (free && suggestion) {
+        const now = getCurrentFreeSuggestion();
+        if (!now || now.id !== suggestion.id) throw new Error('your suggestion changed while the route was sent');
+        await syncFreeWorkout(suggestion.workoutType, suggestion.structure, day);
+        markFreeSuggestionSynced(suggestion.id, day);
+      } else {
+        const entry = (getStoredRecommendation()?.weeklyPlan ?? []).find((e: any) => e?.date === day);
+        if (!entry || entry.type !== route.forSession || entry.status !== 'planned') throw new Error('that day changed in your plan while the route was sent');
+        await syncAndScheduleWorkouts(getStoredRecommendation()?.weeklyPlan, day);
+      }
+    } catch (err: any) {
+      workoutError = err.message;
+      logger.warn(`[Routes] Route ${route.id} sent, but its workout could not be synced: ${err.message}`);
+    }
+    const sent = getPlannedRoute(route.id);
+    logger.info(`[Routes] "${route.name}" sent with ${route.forSession} for ${day}${workoutError ? ' (workout failed)' : ''}`);
+    res.json({ route: sent && withEstimates(sent), day, workoutError });
+  } catch (err: any) {
+    logger.error(`[Routes] Send with workout failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
+    res.status(502).json({ error: 'Garmin did not accept the route. Nothing was sent.' });
   } finally {
     endSend(route.id);
   }

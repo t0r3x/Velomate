@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { linkRiddenRoutes } from './services/route.service';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -395,6 +396,11 @@ const syncActivitiesFromGarmin = async (): Promise<boolean> => {
     applyGarminBirthDate(birthDate);
     const analysis = assessProgression(recentForAnalysis, realLthr);
     upsertAnalysis(analysis);
+    // Rides that followed a saved route, recognised by track: the route card shows how it went,
+    // and the coach's ride list names the route. Not awaited: it can fetch several tracks, and
+    // the sync (and the plan waiting on it) must not wait for that. A regeneration that runs
+    // before it finishes simply misses the route name on that ride until the next one.
+    void linkRiddenRoutes();
     logger.info(`[Sync] Analysis: ${analysis.totalCyclingRides} rides (90d), peak HR ${analysis.maxRecordedHr} bpm, est. LTHR ${analysis.estimatedLthr} bpm${realLthr ? ' (from Garmin)' : ' (estimated)'}, avg ${analysis.averageRideDurationMinutes} min, FTP ${getFtp().ftp ?? 'not set'}${garminFtp ? ` (Garmin: ${garminFtp} W)` : ''}`);
 
     if (isFreeTrainingMode()) {

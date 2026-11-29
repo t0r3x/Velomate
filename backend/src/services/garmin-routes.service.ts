@@ -349,6 +349,55 @@ export const createGarminCourse = async (route: PlannedRoute, gpx: string): Prom
   return id;
 };
 
+// ── The athlete's own courses, for importing them ─────────────────────────────
+
+export interface GarminCourseSummary {
+  courseId: string;
+  name: string;
+  distanceKm: number;
+  elevationUp: number;
+  /** Garmin's activity type key, e.g. road_biking, gravel_cycling, mountain_biking. */
+  typeKey: string | null;
+  createdAt: string | null;
+}
+
+/**
+ * The courses in the athlete's Garmin account, newest first. The list the Garmin Connect web app
+ * shows (web-gateway/course/owner, confirmed on connectapi on 29 Nov 2026).
+ */
+export const listGarminCourses = async (): Promise<GarminCourseSummary[]> => {
+  if (!(await trySessionAuth())) throw new Error('Not authenticated.');
+  const { data } = await axios.get('https://connectapi.garmin.com/web-gateway/course/owner/', { headers: headers(), timeout: 30_000 });
+  const list: any[] = Array.isArray(data?.coursesForUser) ? data.coursesForUser : [];
+  return list
+    .filter(c => c?.courseId != null)
+    .map(c => ({
+      courseId: String(c.courseId),
+      name: String(c.courseName ?? 'Garmin course'),
+      distanceKm: Math.round((Number(c.distanceInMeters) || 0) / 100) / 10,
+      elevationUp: Math.round(Number(c.elevationGainInMeters) || 0),
+      typeKey: typeof c.activityType?.typeKey === 'string' ? c.activityType.typeKey : null,
+      createdAt: typeof c.createdDate === 'string' ? c.createdDate : (Number.isFinite(c.createdDate) ? new Date(c.createdDate).toISOString() : null)
+    }))
+    .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+};
+
+/** One course's line (geoPoints, with altitude), name and activity type. */
+export const fetchGarminCourse = async (courseId: string): Promise<{ name: string; typeKey: string | null; points: RoutePoint[] }> => {
+  if (!/^\d+$/.test(courseId)) throw new Error('Not a Garmin course id.');
+  if (!(await trySessionAuth())) throw new Error('Not authenticated.');
+  const { data } = await axios.get(`${BASE}/${courseId}`, { headers: headers(), timeout: 30_000 });
+  const raw: any[] = Array.isArray(data?.geoPoints) ? data.geoPoints : [];
+  const points: RoutePoint[] = raw
+    .filter(p => Number.isFinite(p?.latitude) && Number.isFinite(p?.longitude))
+    .map(p => ({ lat: p.latitude, lng: p.longitude, alt: Number.isFinite(p.elevation) ? p.elevation : 0 }));
+  return {
+    name: String(data?.courseName ?? 'Garmin course'),
+    typeKey: typeof data?.activityType?.typeKey === 'string' ? data.activityType.typeKey : null,
+    points
+  };
+};
+
 // ── Debug probe ──────────────────────────────────────────────────────────────
 
 /**
@@ -377,6 +426,11 @@ export const probeGarminRouting = async (start: LatLng, type: RouteType = 'road'
   await attempt('surface per stretch, before altitude (POST /onroute-features)', async () => {
     const tour = await withGarminSurface(await garminRouteThrough(type, [start, via]));
     return { ok: !!tour.surfaceAt, surfaces: tour.surfaces };
+  });
+  // Read-only: where the athlete's own courses can be listed, for importing them.
+  await attempt('courses (GET /web-gateway/course/owner/)', async () => {
+    const list = await listGarminCourses();
+    return { ok: true, count: list.length, newest: list[0]?.name ?? null };
   });
   await attempt('activityTypes', async () => ({
     road: await activityTypePk('road'), gravel: await activityTypePk('gravel'), mtb: await activityTypePk('mtb')

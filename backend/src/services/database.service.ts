@@ -193,6 +193,40 @@ if (!hasColumn('planned_route', 'waypoints')) {
 if (!hasColumn('planned_route', 'newShare')) {
   db.exec('ALTER TABLE planned_route ADD COLUMN newShare REAL');
 }
+// The surface per point of the stored line, one letter each (see SurfaceLine in route.service.ts).
+if (!hasColumn('planned_route', 'surfaceLine')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN surfaceLine TEXT');
+}
+
+// The training session a route was made for ("Match my training"): the plan's date (null in
+// free mode) and the workout type. What lets the route and that day's workout go to Garmin together.
+if (!hasColumn('planned_route', 'forSession')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN forSession TEXT');
+  db.exec('ALTER TABLE planned_route ADD COLUMN forDate TEXT');
+}
+
+// Rides that followed a saved route, recognised by their GPS track (linkRiddenRoutes() in
+// route.service.ts). What brings a ridden route back to the route and to the coach.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS route_ride (
+    routeId    INTEGER NOT NULL,
+    activityId TEXT    NOT NULL,
+    rideDate   TEXT    NOT NULL,
+    overlap    REAL    NOT NULL,
+    PRIMARY KEY (routeId, activityId)
+  );
+`);
+
+// When a Komoot highlight was created and when someone last added a tip or photo to it: an old
+// highlight nobody has touched in years may describe a path that is no longer there.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS highlight_dates (
+    id             INTEGER PRIMARY KEY,
+    createdAt      TEXT,
+    lastActivityAt TEXT,
+    fetchedAt      TEXT NOT NULL
+  );
+`);
 
 // Where a recorded ride went, for the route planner's adventure mode. One row per ride that
 // was asked for; geometry is '[]' for a ride without GPS, so it is not asked for again.
@@ -846,7 +880,8 @@ export interface PlannedRoute {
   /** How it fits the next planned session; absent without a plan (or while training is paused). */
   trainingFit?: RouteTrainingFit;
   /** 'ai' = built by the AI around highlights it chose, 'garmin' = one of Garmin's own popular loops. */
-  source: 'ai' | 'garmin' | 'highlights';
+  /** 'import': brought in by the athlete, from a Garmin course or a GPX file. */
+  source: 'ai' | 'garmin' | 'highlights' | 'import';
   /** Whose routing drew the line: Garmin's popularity routing, Komoot's, or 'mixed' when each stretch was taken from the one that passed more highlights. */
   router: 'garmin' | 'komoot' | 'mixed';
   /** Share of the line's length (0..1) drawn by Garmin's popularity routing. */
@@ -871,9 +906,34 @@ export interface PlannedRoute {
    * derives them then.
    */
   waypoints: Array<[number, number]>;
+  /**
+   * The surface of the stretch starting at each point of `geometry`, one letter per point
+   * (p paved, c cobbles, g gravel, t unpaved, u unknown), or null when not known.
+   */
+  surfaceLine: string | null;
+  /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
+  forSession?: string | null;
+  forDate?: string | null;
+  /** Rides that followed it (on read, from route_ride), newest first. */
+  rides?: RouteRide[];
 }
 
-export type NewPlannedRoute = Omit<PlannedRoute, 'id' | 'status' | 'generatedAt' | 'savedAt' | 'garminCourseId' | 'garminSyncedAt'>;
+/** A ride that followed a saved route, as the route card shows it. */
+export interface RouteRide {
+  activityId: string;
+  date: string;
+  minutes: number;
+  distanceKm: number;
+  rpe: number | null;
+  feeling: number | null;
+  /** The coach's execution score for that day's session, when there is one. */
+  score: number | null;
+  note: string | null;
+  /** The session it was ridden as ("Threshold"), when the route was made for one and ridden that day. */
+  asSession: string | null;
+}
+
+export type NewPlannedRoute = Omit<PlannedRoute, 'id' | 'status' | 'generatedAt' | 'savedAt' | 'garminCourseId' | 'garminSyncedAt' | 'rides'>;
 
 const parseJson = <T>(raw: unknown, fallback: T): T => {
   if (typeof raw !== 'string') return fallback;
@@ -897,11 +957,15 @@ const rowToRoute = (row: any): PlannedRoute | null => {
     elevationDown: row.elevationDown ?? 0,
     durationMin: row.durationMin ?? null,
     durationSource: row.durationSource ?? null,
-    source: row.source === 'garmin' || row.source === 'highlights' ? row.source : 'ai',
+    source: row.source === 'garmin' || row.source === 'highlights' || row.source === 'import' ? row.source : 'ai',
     router: row.router === 'garmin' || row.router === 'mixed' ? row.router : 'komoot',
     garminShare: Number.isFinite(row.garminShare) ? row.garminShare : (row.router === 'garmin' ? 1 : 0),
     newShare: Number.isFinite(row.newShare) ? row.newShare : null,
     waypoints: parseJson<Array<[number, number]>>(row.waypoints, []),
+    // Only valid while it matches the line point for point.
+    surfaceLine: typeof row.surfaceLine === 'string' && row.surfaceLine.length === geometry.length ? row.surfaceLine : null,
+    forSession: row.forSession ?? null,
+    forDate: row.forDate ?? null,
     start: { lat: row.startLat, lng: row.startLng, label: row.startLabel ?? null },
     geometry,
     highlights: parseJson<RouteHighlight[]>(row.highlights, []),
@@ -960,7 +1024,7 @@ export const getPlannedRoute = (id: number): PlannedRoute | null =>
 const ROUTE_COLUMNS = [
   'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
   'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
-  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints'
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'forSession', 'forDate'
 ];
 
 /** A new route as the row's named parameters. */
@@ -973,7 +1037,10 @@ const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
   surfaces: r.surfaces ? JSON.stringify(r.surfaces) : null,
   highlightCount: r.highlightCount, highlightsPer10Km: r.highlightsPer10Km, generatedAt,
   source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare,
-  waypoints: JSON.stringify(r.waypoints ?? [])
+  waypoints: JSON.stringify(r.waypoints ?? []),
+  surfaceLine: r.surfaceLine ?? null,
+  forSession: r.forSession ?? null,
+  forDate: r.forDate ?? null
 });
 
 const insertSuggested = () => db.prepare(`
@@ -998,6 +1065,24 @@ export const replaceSuggestedRoutes = (routes: NewPlannedRoute[]): void => {
 export const addSuggestedRoute = (route: NewPlannedRoute): number =>
   Number(insertSuggested().run(routeParams(route, new Date().toISOString())).lastInsertRowid);
 
+/**
+ * An imported route, stored straight as saved. `garminCourseId` links it to the Garmin course it
+ * came from, so it is not sent back as a second copy.
+ */
+export const addImportedRoute = (route: NewPlannedRoute, garminCourseId: string | null): number => {
+  const now = new Date().toISOString();
+  const id = Number(db.prepare(`
+    INSERT INTO planned_route (status, savedAt, garminCourseId, garminSyncedAt, ${ROUTE_COLUMNS.join(', ')})
+    VALUES ('saved', @savedAt, @garminCourseId, @garminSyncedAt, ${ROUTE_COLUMNS.map(c => `@${c}`).join(', ')})
+  `).run({ ...routeParams(route, now), savedAt: now, garminCourseId, garminSyncedAt: garminCourseId ? now : null }).lastInsertRowid);
+  return id;
+};
+
+/** Saved routes linked to these Garmin courses. */
+export const getImportedCourseIds = (): Set<string> =>
+  new Set((db.prepare(`SELECT garminCourseId FROM planned_route WHERE status = 'saved' AND garminCourseId IS NOT NULL`).all() as Array<{ garminCourseId: string }>)
+    .map(r => String(r.garminCourseId)));
+
 /** A suggestion replaced in place by its reworked version: same id, same place in the list. */
 export const rewriteSuggestedRoute = (id: number, route: NewPlannedRoute): boolean =>
   db.prepare(`UPDATE planned_route SET ${ROUTE_COLUMNS.map(c => `${c} = @${c}`).join(', ')} WHERE id = @id AND status = 'suggested'`)
@@ -1019,6 +1104,8 @@ export interface RouteLineUpdate {
   newShare: number | null;
   /** The via points the line is routed through, in riding order. */
   waypoints: Array<[number, number]>;
+  /** The surface per point of `geometry`, or null when not known. */
+  surfaceLine: string | null;
   /** Who drew the line, when the whole line was drawn again (a reverse); absent keeps what is stored. */
   router?: PlannedRoute['router'];
   garminShare?: number;
@@ -1032,7 +1119,7 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
   db.prepare(`UPDATE planned_route SET geometry = @geometry, distanceKm = @distanceKm, elevationUp = @elevationUp,
       elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
       highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
-      newShare = @newShare, waypoints = @waypoints,
+      newShare = @newShare, waypoints = @waypoints, surfaceLine = @surfaceLine,
       router = COALESCE(@router, router), garminShare = COALESCE(@garminShare, garminShare) WHERE id = @id`)
     .run({
       id, geometry: JSON.stringify(u.geometry), distanceKm: u.distanceKm, elevationUp: u.elevationUp,
@@ -1040,16 +1127,80 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
       highlights: JSON.stringify(u.highlights), highlightCount: u.highlightCount, highlightsPer10Km: u.highlightsPer10Km,
       garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare,
       waypoints: JSON.stringify(u.waypoints),
+      surfaceLine: u.surfaceLine ?? null,
       router: u.router ?? null, garminShare: u.garminShare ?? null
     }).changes > 0;
+
+/**
+ * The surface per point filled in afterwards for a route stored without one. Only written while
+ * the line is still the one it was measured on (same number of points), so an edit in between wins.
+ */
+export const setRouteSurfaceLine = (id: number, surfaceLine: string, surfaces: Record<string, number>): boolean =>
+  db.prepare(`UPDATE planned_route SET surfaceLine = ?, surfaces = ? WHERE id = ? AND json_array_length(geometry) = ?`)
+    .run(surfaceLine, JSON.stringify(surfaces), id, surfaceLine.length).changes > 0;
+
+export interface HighlightDates { createdAt: string | null; lastActivityAt: string | null }
+
+/** Stored dates for these highlights, fetched after `since`. */
+export const getHighlightDates = (ids: number[], since: string): Map<number, HighlightDates> => {
+  const out = new Map<number, HighlightDates>();
+  if (ids.length === 0) return out;
+  const rows = db.prepare(`SELECT id, createdAt, lastActivityAt FROM highlight_dates WHERE fetchedAt > ? AND id IN (${ids.map(() => '?').join(',')})`)
+    .all(since, ...ids) as Array<{ id: number; createdAt: string | null; lastActivityAt: string | null }>;
+  for (const r of rows) out.set(r.id, { createdAt: r.createdAt, lastActivityAt: r.lastActivityAt });
+  return out;
+};
+
+export const saveHighlightDates = (id: number, d: HighlightDates): void => {
+  db.prepare('INSERT OR REPLACE INTO highlight_dates (id, createdAt, lastActivityAt, fetchedAt) VALUES (?, ?, ?, ?)')
+    .run(id, d.createdAt, d.lastActivityAt, new Date().toISOString());
+};
+
+/** A new name, given by the athlete. */
+export const renamePlannedRoute = (id: number, name: string): boolean =>
+  db.prepare('UPDATE planned_route SET name = ? WHERE id = ?').run(name, id).changes > 0;
 
 /** Keep a suggestion. Returns false when the id does not exist. */
 export const savePlannedRoute = (id: number): boolean =>
   db.prepare(`UPDATE planned_route SET status = 'saved', savedAt = COALESCE(savedAt, ?) WHERE id = ?`)
     .run(new Date().toISOString(), id).changes > 0;
 
-export const deletePlannedRoute = (id: number): boolean =>
-  db.prepare('DELETE FROM planned_route WHERE id = ?').run(id).changes > 0;
+export const deletePlannedRoute = (id: number): boolean => {
+  db.prepare('DELETE FROM route_ride WHERE routeId = ?').run(id);
+  return db.prepare('DELETE FROM planned_route WHERE id = ?').run(id).changes > 0;
+};
+
+export interface RouteRideLink { routeId: number; activityId: string; rideDate: string; overlap: number }
+
+/** A ride recognised as having followed a saved route. Stored once; a second check changes nothing. */
+export const saveRouteRide = (l: RouteRideLink): void => {
+  db.prepare('INSERT OR IGNORE INTO route_ride (routeId, activityId, rideDate, overlap) VALUES (?, ?, ?, ?)')
+    .run(l.routeId, l.activityId, l.rideDate, l.overlap);
+};
+
+/**
+ * For the coach's ride list: the saved route each recognised ride followed, with its unpaved share.
+ * Here, not in route.service.ts: the coach (gemini.service.ts) reads it, and route.service.ts
+ * imports the coach, so living there made the two import each other.
+ */
+export const routesOfRides = (): Map<string, { name: string; unpaved: number | null }> => {
+  const rows = db.prepare(`SELECT r.activityId, p.name, p.surfaces FROM route_ride r
+                           JOIN planned_route p ON p.id = r.routeId AND p.status = 'saved'
+                           ORDER BY r.rideDate DESC`).all() as Array<{ activityId: string; name: string; surfaces: string | null }>;
+  const out = new Map<string, { name: string; unpaved: number | null }>();
+  for (const r of rows) {
+    if (out.has(r.activityId)) continue;
+    const s = parseJson<Record<string, number> | null>(r.surfaces, null);
+    out.set(r.activityId, { name: r.name, unpaved: s ? Math.round(((s.gravel ?? 0) + (s.trail ?? 0)) * 100) : null });
+  }
+  return out;
+};
+
+/** Every recognised ride of a saved route, newest first. */
+export const getRouteRides = (): RouteRideLink[] =>
+  db.prepare(`SELECT r.routeId, r.activityId, r.rideDate, r.overlap FROM route_ride r
+              JOIN planned_route p ON p.id = r.routeId AND p.status = 'saved'
+              ORDER BY r.rideDate DESC`).all() as RouteRideLink[];
 
 export const markPlannedRouteSynced = (id: number, courseId: string): void => {
   db.prepare('UPDATE planned_route SET garminCourseId = ?, garminSyncedAt = ? WHERE id = ?')

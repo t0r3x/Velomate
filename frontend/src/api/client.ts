@@ -18,11 +18,14 @@ import type {
   SyncResult,
   PausedResponse,
   PlannedRoute,
+  HighlightDates,
+  GarminCourseSummary,
+  RouteTraining,
   RoutePlace,
   RoutePrefs,
   RouteProgress,
   RouteRequest,
-  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight } from '@/types'
+  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteType } from '@/types'
 
 class ApiError extends Error {
   constructor(
@@ -271,7 +274,7 @@ export const postSyncWorkouts = (scheduleDate: string) =>
 
 export const getRoutes = () => request<RoutesResponse>('/api/routes')
 
-export const getRouteProgress = () => request<{ progress: RouteProgress | null }>('/api/routes/progress')
+export const getRouteProgress = () => request<{ progress: RouteProgress | null; partial?: PlannedRoute[] }>('/api/routes/progress')
 
 export const postGenerateRoutes = (body: RouteRequest) =>
   request<{ suggestions: PlannedRoute[]; prefs: RoutePrefs; notice?: string | null }>('/api/routes/generate', {
@@ -333,6 +336,43 @@ export const getNearbyHighlights = (id: number, view?: { lat: number; lng: numbe
       ? `/api/routes/${id}/nearby?lat=${view.lat.toFixed(5)}&lng=${view.lng.toFixed(5)}&radiusKm=${view.radiusKm.toFixed(2)}`
       : `/api/routes/${id}/nearby`
   )
+
+/** The surface per point filled in for a route stored without one. */
+export const postFillRouteSurface = (id: number) =>
+  request<{ route: PlannedRoute }>(`/api/routes/${id}/surface-line`, { method: 'POST' })
+
+/** When each highlight of a route was created and last had a tip or photo. */
+export const getRouteHighlightDates = (id: number) =>
+  request<{ dates: Record<number, HighlightDates> }>(`/api/routes/${id}/highlight-dates`)
+
+/** "Match my training" as it stands now (the coach's next session and its km per bike type). */
+export const getRouteTraining = (date?: string | null) =>
+  request<{ training: RouteTraining | null }>(`/api/routes/training${date ? `?date=${encodeURIComponent(date)}` : ''}`)
+
+/** A route made for a session, sent to Garmin with that session's workout. */
+export const postSendRouteWithWorkout = (id: number) =>
+  request<{ route: PlannedRoute; day: string; workoutError: string | null }>(`/api/routes/${id}/send-with-workout`, { method: 'POST' })
+
+/** The athlete's Garmin courses, each marked when already saved here. */
+export const getGarminCoursesForImport = () =>
+  request<{ courses: Array<GarminCourseSummary & { imported: boolean }> }>('/api/routes/import/garmin-courses')
+
+/** A Garmin course imported as a saved route. */
+export const postImportGarminCourse = (courseId: string, type?: RouteType) =>
+  request<{ route: PlannedRoute }>('/api/routes/import/garmin', { method: 'POST', body: JSON.stringify({ courseId, type }) })
+
+/** A GPX file imported as a saved route (sent as the raw body: it can be megabytes). */
+export const postImportGpx = (gpx: string, type: RouteType, fileName: string) =>
+  request<{ route: PlannedRoute }>(
+    `/api/routes/import/gpx?type=${encodeURIComponent(type)}&name=${encodeURIComponent(fileName)}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/gpx+xml' }, body: gpx }
+  )
+
+/** A saved route renamed. */
+export const postRenameRoute = (id: number, name: string) =>
+  request<{ route: PlannedRoute; wasInGarmin: boolean }>(`/api/routes/${id}/rename`, {
+    method: 'POST', body: JSON.stringify({ name })
+  })
 
 export const deleteRoute = (id: number) =>
   request<{ success: true }>(`/api/routes/${id}`, { method: 'DELETE' })

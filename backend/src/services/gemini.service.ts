@@ -15,7 +15,8 @@ import {
   setFreeSuggestionScore,
   PlanEntry,
   PlanChange,
-  FreeSuggestion
+  FreeSuggestion,
+  routesOfRides
 } from './database.service';
 import { localDate, localDateTime, normalizeStartTime, toRpe, toFeeling, USER_TZ, APP_NAME } from '../utils';
 import { sanitizeStructure, normalizeWorkoutType } from './workout.service';
@@ -398,7 +399,11 @@ const formatActivityLines = (acts: any[]): string => {
       a.rpe     != null ? `rpe=${a.rpe}`         : null,
       a.feeling != null ? `feeling=${a.feeling}` : null
     ].filter(Boolean).join(' ') || 'unrated';
-    return `${a.date} | ${a.durationMin}min | ${a.avgHr > 0 ? `${a.avgHr}bpm` : 'hr=n/a'} | ${a.distKm}km | ${zones} | ${formatPower(a.power)} | ${feedback}`;
+    // Quotes stripped: the name is the athlete's or the AI's, and the line quotes it.
+    const route = a.route
+      ? ` | route="${String(a.route.name).replace(/["\n]/g, ' ').slice(0, 60)}"${a.route.unpaved != null ? ` unpaved=${a.route.unpaved}%` : ''}`
+      : '';
+    return `${a.date} | ${a.durationMin}min | ${a.avgHr > 0 ? `${a.avgHr}bpm` : 'hr=n/a'} | ${a.distKm}km | ${zones} | ${formatPower(a.power)} | ${feedback}${route}`;
   }).join('\n');
 };
 
@@ -825,6 +830,7 @@ const SCORING_RUBRIC = loadPrompt('shared/scoring-rubric');
 /** Recent rides shaped for the prompt: zone minutes, rpe and feeling where available. */
 const buildRecentActivities = (activityDays: number): any[] => {
   const { ftp } = getFtp();
+  const routeOf = routesOfRides();
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - activityDays);
   return getStoredActivities()
@@ -854,6 +860,8 @@ const buildRecentActivities = (activityDays: number): any[] => {
       // IF is computed here (NP / FTP) rather than asked of the model.
       const gap = hrGapMinutes(a);
       if (gap > 0) base.hrGapMin = gap;
+      const followed = routeOf.get(String(a.activityId));
+      if (followed) base.route = followed;
       const power = ridePower(a, ftp);
       if (power) base.power = power;
       if (a.perceivedExertion != null)    base.rpe     = toRpe(a.perceivedExertion);

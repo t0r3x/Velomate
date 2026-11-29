@@ -2,7 +2,7 @@
   <!-- The planner's map. Leaflet owns everything inside .rp-map-canvas; Vue only renders the
        controls on top of it. Colours come from CSS (class names on the paths), never from
        Leaflet options: a path option becomes an SVG attribute, where var() does not work. -->
-  <div class="rp-map" :class="{ 'is-picking': picking, 'is-editing': editing, 'on-light': !mapIsDark }">
+  <div class="rp-map" :class="{ 'is-picking': picking, 'is-editing': editing, 'on-light': !mapIsDark, 'is-far': zoomedOut }">
     <div ref="canvas" class="rp-map-canvas"></div>
 
     <div class="rp-map-controls">
@@ -14,21 +14,28 @@
           @click="base = b.id"
         >{{ b.label }}</button>
       </div>
-      <button
-        type="button" class="rp-map-btn" :class="{ 'is-active': showHighlights }" :aria-pressed="showHighlights"
-        title="Komoot highlights on and beside the selected route"
-        @click="showHighlights = !showHighlights"
-      >Highlights</button>
-      <button
-        type="button" class="rp-map-btn" :class="{ 'is-active': kmMarks }" :aria-pressed="kmMarks"
-        title="Kilometre marks along the selected route"
-        @click="kmMarks = !kmMarks"
-      >Km</button>
-      <button
-        type="button" class="rp-map-btn" :class="{ 'is-active': heatmap }" :aria-pressed="heatmap"
-        title="Where Garmin riders of this bike type ride most"
-        @click="heatmap = !heatmap"
-      >Popularity</button>
+      <!-- The layers behind one button: as a row of toggles they crowded the map. -->
+      <div ref="menuWrap" class="rp-map-menu-wrap">
+        <button
+          type="button" class="rp-map-btn rp-map-gear" :class="{ 'is-active': menuOpen }"
+          :aria-expanded="menuOpen" aria-haspopup="true" aria-label="Map settings" title="Map settings"
+          @click="menuOpen = !menuOpen"
+        ><i class="fa-solid fa-layer-group"></i></button>
+        <div v-if="menuOpen" class="rp-map-menu" role="group" aria-label="Map settings" @keydown.esc.stop="menuOpen = false">
+          <label class="rp-map-menu-row">
+            <input v-model="showHighlights" type="checkbox" />
+            <span>Highlights <small>what Komoot riders recommend</small></span>
+          </label>
+          <label class="rp-map-menu-row">
+            <input v-model="kmMarks" type="checkbox" />
+            <span>Kilometre marks <small>every km, fewer when zoomed out</small></span>
+          </label>
+          <label class="rp-map-menu-row">
+            <input v-model="heatmap" type="checkbox" />
+            <span>Popularity <small>where Garmin riders ride most</small></span>
+          </label>
+        </div>
+      </div>
     </div>
 
     <!-- Undo / redo while editing, where the dragging happens (also Ctrl+Z / Ctrl+Y). -->
@@ -67,8 +74,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import type { PlannedRoute, RouteHighlight, RoutePlace, RouteType } from '@/types'
-import { GARMIN_HEATMAP_TYPE } from '@/utils/routes'
+import type { HighlightDates, PlannedRoute, RouteHighlight, RoutePlace, RouteType } from '@/types'
+import { GARMIN_HEATMAP_TYPE, highlightAge, highlightTipRows } from '@/utils/routes'
 
 const props = defineProps<{
   /** Routes to draw. Every one is drawn; the selected one on top. */
@@ -96,6 +103,9 @@ const props = defineProps<{
   /** The route being edited has a change to undo / to redo. */
   canUndo?: boolean
   canRedo?: boolean
+  /** When each highlight was created and last had a tip or photo, by id (loaded on demand). */
+  dates?: Record<number, HighlightDates>
+  staleMonths?: number
 }>()
 
 const emit = defineEmits<{
@@ -126,6 +136,18 @@ const heatmap = ref(false)
 const kmMarks = ref(true)
 /** Highlight dots and the rings beside the route; they can be in the way. */
 const showHighlights = ref(true)
+/** Zoomed out this far, unpaved dashes are drawn shorter and closer together. */
+const FAR_ZOOM = 13
+const zoomedOut = ref(false)
+
+// ── Map settings menu ──
+const menuOpen = ref(false)
+const menuWrap = ref<HTMLElement | null>(null)
+/** A click outside the menu closes it. */
+function onDocPointer(e: PointerEvent) {
+  if (menuOpen.value && menuWrap.value && !menuWrap.value.contains(e.target as Node)) menuOpen.value = false
+}
+
 /** Whether the tiles on screen are dark: the overlay colours (routes.css) follow the map. */
 const mapIsDark = ref(true)
 
@@ -136,6 +158,11 @@ let startMarker: L.Marker | null = null
 let hoverMarker: L.CircleMarker | null = null
 const routeLayer     = L.layerGroup()
 const highlightLayer = L.layerGroup()
+/**
+ * The rings beside the route while editing, in a layer (and pane) of their own: they arrive as
+ * the map is panned, and redrawing every line for them made the route flicker on each move.
+ */
+const nearbyLayer    = L.layerGroup()
 /** Kilometre marks, redrawn on zoom: their spacing depends on it. */
 const kmLayer        = L.layerGroup()
 let resizeObserver: ResizeObserver | null = null
@@ -277,6 +304,8 @@ function kmMarksFor(route: PlannedRoute): L.Marker[] {
       label.textContent = String(next)
       out.push(L.marker(at, {
         interactive: false, keyboard: false,
+        // Under the edit handles, so a label never covers a point that can be dragged.
+        zIndexOffset: props.editing ? -1000 : 0,
         icon: L.divIcon({ className: 'rp-km-icon', html: label, iconSize: [24, 16], iconAnchor: [12, 8] })
       }))
       next += step
@@ -312,8 +341,37 @@ function arrowsFor(route: PlannedRoute): L.Marker[] {
  * route name built from one) is whatever someone typed on Komoot: text, never markup.
  */
 function tipText(text: string): HTMLElement {
-  const el = document.createElement('span')
-  el.textContent = text
+  const el = document.createElement('div')
+  el.className = 'trend-tooltip rp-tip-body'
+  const row = document.createElement('div')
+  row.className = 'tt-row'
+  row.textContent = text
+  el.appendChild(row)
+  return el
+}
+
+/**
+ * A highlight's map tooltip in the app's data tooltip markup (title, rows with an icon), built as
+ * DOM nodes: names come from Komoot and are not markup. Read when it opens, so dates loaded
+ * since are in it.
+ */
+function highlightTip(h: RouteHighlight, beside = false): HTMLElement {
+  const el = document.createElement('div')
+  el.className = 'trend-tooltip rp-tip-body'
+  const title = document.createElement('div')
+  title.className = 'tt-date'
+  title.textContent = beside ? 'Beside the route' : 'Highlight'
+  el.appendChild(title)
+  for (const r of highlightTipRows(beside ? { ...h, atKm: null } : h, props.dates?.[h.id], props.staleMonths)) {
+    const row = document.createElement('div')
+    row.className = 'tt-row'
+    const icon = document.createElement('i')
+    icon.className = `fa-solid tt-icon ${r.icon ?? ''}${r.warn ? ' tt-icon--warn' : ''}${r.muted ? ' tt-icon--muted' : ''}`
+    const text = document.createElement('span')
+    text.textContent = r.text
+    row.append(icon, text)
+    el.appendChild(row)
+  }
   return el
 }
 
@@ -340,6 +398,14 @@ function highlightPopup(h: RouteHighlight, beside = false): HTMLElement {
     ? `${what}, not on the route${h.close ? `; ${h.close} other${h.close === 1 ? '' : 's'} within 500 m` : ''}`
     : `${what} at km ${h.atKm.toFixed(1)}`
   el.appendChild(meta)
+  // How fresh it is: an old highlight nobody touched in a long time may be a path that is gone.
+  const age = highlightAge(props.dates?.[h.id], props.staleMonths)
+  if (age) {
+    const line = document.createElement('div')
+    line.className = age.stale ? 'rp-popup-age is-stale' : 'rp-popup-age'
+    line.textContent = age.text
+    el.appendChild(line)
+  }
   const link = document.createElement('a')
   link.href = `https://www.komoot.com/highlight/${h.id}`
   link.target = '_blank'
@@ -349,12 +415,44 @@ function highlightPopup(h: RouteHighlight, beside = false): HTMLElement {
   return el
 }
 
+/**
+ * The selected line in runs of paved and unpaved, by its surface per point (`surfaceLine`: g
+ * gravel and t unpaved count as unpaved). Neighbouring runs share their end point, so the line
+ * has no gaps. Without a surface per point it is one paved run.
+ */
+function surfaceRuns(route: PlannedRoute): Array<{ unpaved: boolean; points: L.LatLngTuple[] }> {
+  const g = route.geometry
+  const line = route.surfaceLine
+  const all = g.map(([lat, lng]) => [lat, lng] as L.LatLngTuple)
+  if (!line || line.length !== g.length) return [{ unpaved: false, points: all }]
+  const runs: Array<{ unpaved: boolean; points: L.LatLngTuple[] }> = []
+  for (let i = 0; i < g.length - 1; i++) {
+    const unpaved = line[i] === 'g' || line[i] === 't'
+    const last = runs[runs.length - 1]
+    if (last && last.unpaved === unpaved) last.points.push(all[i + 1])
+    else runs.push({ unpaved, points: [all[i], all[i + 1]] })
+  }
+  return runs
+}
+
+/** Rings for the highlights beside the route while editing, under the route's own dots. */
+function drawNearby() {
+  nearbyLayer.clearLayers()
+  if (!map || !props.editing || !showHighlights.value) return
+  for (const h of props.nearby ?? []) {
+    L.circleMarker([h.lat, h.lng], { radius: (h.close ?? 0) >= 2 ? 8 : 6, className: 'rp-hl-near', pane: 'rp-rings' })
+      .bindTooltip(() => highlightTip(h, true), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
+      .bindPopup(() => highlightPopup(h, true), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
+      .addTo(nearbyLayer)
+  }
+}
+
 /** The selected route's kilometre marks, at the spacing the zoom allows. */
 function drawKmMarks() {
   kmLayer.clearLayers()
   const selected = props.routes.find(r => r.id === props.selectedId)
-  // Not while editing: the labels look like handles and sit on top of them.
-  if (map && selected && kmMarks.value && !props.editing) kmMarksFor(selected).forEach(m => m.addTo(kmLayer))
+  // While editing they stay, set apart from the white handles (dark, below them, click-through).
+  if (map && selected && kmMarks.value) kmMarksFor(selected).forEach(m => m.addTo(kmLayer))
 }
 
 let viewTimer: ReturnType<typeof setTimeout> | null = null
@@ -395,8 +493,14 @@ function drawRoutes() {
 
   if (selected) {
     const line = selected.geometry.map(([lat, lng]) => [lat, lng] as L.LatLngTuple)
-    L.polyline(line, { className: 'rp-line-casing', interactive: false }).addTo(routeLayer)
-    L.polyline(line, { className: 'rp-line is-selected', interactive: false }).addTo(routeLayer)
+    L.polyline(line, { className: 'rp-line-casing', interactive: false, noClip: true }).addTo(routeLayer)
+    // Solid on paved, dashed on unpaved (gravel, sand, forest track): the casing under it stays
+    // whole, so the dashes read as one line with gaps rather than as pieces.
+    // Not clipped to the view: a clipped path is cut again after every pan, which restarted the
+    // dash pattern (the dashes jumped) and left the line missing beyond the edge while dragging.
+    for (const run of surfaceRuns(selected)) {
+      L.polyline(run.points, { className: run.unpaved ? 'rp-line is-selected is-unpaved' : 'rp-line is-selected', interactive: false, noClip: true }).addTo(routeLayer)
+    }
     arrowsFor(selected).forEach(m => m.addTo(routeLayer))
     // Editing: a wide grab line on top, pressed and dragged to move the route.
     if (props.editing) {
@@ -418,15 +522,6 @@ function drawRoutes() {
       })
     }
 
-    // Rings for the highlights beside the route while editing, under the route's own dots.
-    if (props.editing && showHighlights.value) {
-      for (const h of props.nearby ?? []) {
-        L.circleMarker([h.lat, h.lng], { radius: (h.close ?? 0) >= 2 ? 8 : 6, className: 'rp-hl-near' })
-          .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -6], className: 'rp-tip' })
-          .bindPopup(() => highlightPopup(h, true), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
-          .addTo(highlightLayer)
-      }
-    }
 
     // Highlights as amber badges above the line: as small blue dots they were the route's own
     // colour and the athlete could not pick them out. The ones the route was built around carry
@@ -443,7 +538,7 @@ function drawRoutes() {
         zIndexOffset: h.chosen ? 600 : 500,
         keyboard: false
       })
-        .bindTooltip(tipText(h.name), { direction: 'top', offset: [0, -size / 2], className: 'rp-tip' })
+        .bindTooltip(() => highlightTip(h), { direction: 'top', offset: [0, -size / 2], className: 'rp-tip' })
         .bindPopup(() => highlightPopup(h), { className: 'rp-popup-wrap', maxWidth: 260, minWidth: 220 })
         .addTo(highlightLayer)
     }
@@ -696,17 +791,24 @@ function applyHover() {
 }
 
 onMounted(() => {
+  document.addEventListener('pointerdown', onDocPointer)
   if (!canvas.value) return
   const first = props.start ?? props.routes[0]?.start
   map = L.map(canvas.value, { zoomControl: false, attributionControl: true })
     .setView(first ? [first.lat, first.lng] : [52.1, 5.3], first ? 12 : 8)
   map.attributionControl.setPrefix(false)
   L.control.zoom({ position: 'bottomright' }).addTo(map)
+  // The rings' own pane sits above the route lines (overlayPane is 400), so the wide grab line
+  // never covers them, and below the markers (600).
+  map.createPane('rp-rings').style.zIndex = '450'
   routeLayer.addTo(map)
+  nearbyLayer.addTo(map)
   highlightLayer.addTo(map)
   kmLayer.addTo(map)
   dragLayer.addTo(map)
   map.on('zoomend', drawKmMarks)
+  zoomedOut.value = map.getZoom() < FAR_ZOOM
+  map.on('zoomend', () => { zoomedOut.value = (map?.getZoom() ?? FAR_ZOOM) < FAR_ZOOM })
   map.on('moveend', reportView)
 
   map.on('click', e => { if (props.picking) emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng }) })
@@ -723,6 +825,7 @@ onMounted(() => {
   applyHeatmap()
   applyStart()
   drawRoutes()
+  drawNearby()
 
   // The map is laid out by CSS, and Leaflet only learns its size when told.
   resizeObserver = new ResizeObserver(() => map?.invalidateSize())
@@ -732,6 +835,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onDocPointer)
   endDrag?.()
   if (viewTimer) clearTimeout(viewTimer)
   resizeObserver?.disconnect()
@@ -743,7 +847,8 @@ onBeforeUnmount(() => {
 watch(base, applyBase)
 watch([heatmap, () => props.type], applyHeatmap)
 watch(() => props.start, applyStart, { deep: true })
-watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.nearby], drawRoutes)
+watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing], drawRoutes)
+watch([() => props.nearby, () => props.editing, showHighlights, () => props.selectedId], drawNearby)
 watch(() => props.hover, applyHover)
 // Entering edit mode: the view as it is counts too, not only the next pan.
 watch(() => props.editing, editing => { if (editing) reportView() })

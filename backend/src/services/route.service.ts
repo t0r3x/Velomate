@@ -1,17 +1,20 @@
 import {
   getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute,
-  updateRouteLine, RouteLineUpdate,
+  updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
+  saveRouteRide, getRouteRides, getActivityTrack, saveActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
   getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure
 } from './database.service';
-import { localDate } from '../utils';
-import { fetchHighlights, routeThrough, Highlight, LatLng, RoutedTour } from './komoot.service';
+import { localDate, toRpe, toFeeling } from '../utils';
+import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares } from './komoot.service';
 import {
-  garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS
+  garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS,
+  listGarminCourses, fetchGarminCourse, GarminCourseSummary, garminActivityTrack
 } from './garmin-routes.service';
 import { syncActivityTracks, buildRiddenIndex, RiddenIndex } from './ridden.service';
 import { generateJson } from './gemini.service';
+import { fallbackMinutes } from './workout.service';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
 import logger from '../logger';
 
@@ -63,6 +66,8 @@ export interface RouteRequest {
   wishes: string | null;
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean;
+  /** "Match my training": the coach's next session the route is for; `distanceKm` then comes from it. */
+  training?: TrainingTarget | null;
 }
 
 interface TypeConfig {
@@ -277,6 +282,8 @@ interface Tilt {
   /** The base loop is fitted to this share of the distance; the detours fill the rest. */
   fitAim: number;
   distanceScale: number;
+  /** A session that wants flowing road (trainingTilt()): no long second round of turn-offs either. */
+  flow?: boolean;
 }
 
 const baseTilt = (type: RouteType): Tilt => ({
@@ -1336,12 +1343,17 @@ const addDetours = async (
   return fitted;
 };
 
-/** Douglas-Peucker on the projected line, keeping the altitude of the points that stay. */
-const simplifyTour = (tour: RoutedTour): Array<[number, number, number]> => {
+/**
+ * Douglas-Peucker on the projected line: which points stay. Every point where the surface
+ * changes stays too, so the stored line can say exactly where a gravel stretch begins.
+ */
+const keptIndices = (tour: RoutedTour): Uint8Array => {
   const coords = tour.coords;
   const pts = coords.map(projector(coords[0]));
   const keep = new Uint8Array(coords.length);
   keep[0] = keep[coords.length - 1] = 1;
+  const surfaceAt = tour.surfaceAt?.length === coords.length ? tour.surfaceAt : null;
+  for (let i = 1; surfaceAt && i < coords.length; i++) if (surfaceAt[i] !== surfaceAt[i - 1]) keep[i] = 1;
   // An explicit stack: a 200 km route has thousands of points, too deep to recurse on.
   const stack: Array<[number, number]> = [[0, coords.length - 1]];
   while (stack.length > 0) {
@@ -1361,11 +1373,33 @@ const simplifyTour = (tour: RoutedTour): Array<[number, number, number]> => {
       stack.push([from, index], [index, to]);
     }
   }
-  const out: Array<[number, number, number]> = [];
-  coords.forEach((c, i) => {
-    if (keep[i]) out.push([Math.round(c.lat * 1e6) / 1e6, Math.round(c.lng * 1e6) / 1e6, Math.round(c.alt * 10) / 10]);
+  return keep;
+};
+
+/** The surface groups as stored in `surfaceLine`, one letter per point. */
+const SURFACE_LETTER: Record<SurfaceGroup, string> = { paved: 'p', cobbles: 'c', gravel: 'g', trail: 't', unknown: 'u' };
+const LETTER_SURFACE: Record<string, SurfaceGroup> = { p: 'paved', c: 'cobbles', g: 'gravel', t: 'trail', u: 'unknown' };
+
+/** A stored surface line back to one group per point; all unknown when there is none. */
+const surfacesOfLine = (line: string | null, count: number): SurfaceGroup[] =>
+  line && line.length === count ? [...line].map(ch => LETTER_SURFACE[ch] ?? 'unknown') : new Array(count).fill('unknown');
+
+/** One letter per point, or null when nothing is known. */
+const encodeSurfaceLine = (groups: SurfaceGroup[]): string | null =>
+  groups.some(g => g !== 'unknown') ? groups.map(g => SURFACE_LETTER[g] ?? 'u').join('') : null;
+
+/** The line as stored (thinned, altitude kept) plus the surface of each stored point. */
+const simplifyWithSurface = (tour: RoutedTour): { geometry: Array<[number, number, number]>; surfaceLine: string | null } => {
+  const keep = keptIndices(tour);
+  const geometry: Array<[number, number, number]> = [];
+  const groups: SurfaceGroup[] = [];
+  const surfaceAt = tour.surfaceAt?.length === tour.coords.length ? tour.surfaceAt : null;
+  tour.coords.forEach((c, i) => {
+    if (!keep[i]) return;
+    geometry.push([Math.round(c.lat * 1e6) / 1e6, Math.round(c.lng * 1e6) / 1e6, Math.round(c.alt * 10) / 10]);
+    groups.push(surfaceAt?.[i] ?? 'unknown');
   });
-  return out;
+  return { geometry, surfaceLine: surfaceAt ? encodeSurfaceLine(groups) : null };
 };
 
 // ── Riding time ──────────────────────────────────────────────────────────────
@@ -1529,7 +1563,11 @@ export const effortScale = (limits: { minKm: number; maxKm: number }): EffortSca
 // ── Training fit: the route against the coach's next session ─────────────────
 
 /** The session a route is held against: what, how long, and how to name when it is. */
-interface NextSession { type: string; minutes: number | null; when: string; restToday: boolean }
+interface NextSession {
+  type: string; minutes: number | null; when: string; restToday: boolean;
+  /** The plan's date of the session; null in free mode (the suggestion has no date until it is ridden). */
+  date: string | null;
+}
 
 const SESSION_NAMES: Record<string, string> = {
   LongRide: 'Long Ride', VO2Max: 'VO2 Max', Threshold: 'Threshold', Tempo: 'Tempo', Sprint: 'Sprint'
@@ -1550,12 +1588,12 @@ const FIT_LOOKAHEAD_DAYS = 7;
  * first one this week; in free mode the open suggestion. Null without a plan or while paused.
  * Read here, never written: a route does not change the plan, and the plan only informs this.
  */
-const nextSession = (): NextSession | null => {
+const nextSession = (onDate?: string | null): NextSession | null => {
   if (getSetting('training_paused') === '1') return null;
   if (getSetting('free_training_mode') === '1') {
     const s = getCurrentFreeSuggestion();
     if (!s || (s.status !== 'open' && s.status !== 'synced') || !SESSION_NAMES[s.workoutType]) return null;
-    return { type: s.workoutType, minutes: sessionMinutes(s.structure), when: 'your suggested', restToday: false };
+    return { type: s.workoutType, minutes: sessionMinutes(s.structure) ?? fallbackMinutes(s.workoutType), when: 'your suggested', restToday: false, date: null };
   }
   const plan: any[] = getStoredRecommendation()?.weeklyPlan ?? [];
   const today = localDate();
@@ -1567,13 +1605,20 @@ const nextSession = (): NextSession | null => {
   };
   const last = addDays(today, FIT_LOOKAHEAD_DAYS);
   const todayEntry = plan.find(e => e?.date === today);
-  const next = plan.find(e => e?.date >= today && e?.date < last && e?.status === 'planned' && SESSION_NAMES[e?.type]);
+  // A ride today means today's session is done, also before a sync has marked it completed:
+  // the planner never syncs, and planning tomorrow's ride against this morning's would mislead.
+  const rodeToday = getStoredActivities().some(a => String(a.startTime ?? '').slice(0, 10) === today && Number(a.durationMinutes) >= 10);
+  // A day asked for (the plan card's "Find a route"): that day's session while it is still to ride.
+  const next = onDate
+    ? plan.find(e => e?.date === onDate && e?.date >= today && e?.status === 'planned' && SESSION_NAMES[e?.type])
+    : plan.find(e => e?.date >= (rodeToday ? addDays(today, 1) : today) && e?.date < last && e?.status === 'planned' && SESSION_NAMES[e?.type]);
   if (!next) return null;
   const tomorrow = addDays(today, 1);
   const when = next.date === today ? "today's"
     : next.date === tomorrow ? "tomorrow's"
     : `${new Date(`${next.date}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'long' })}'s`;
-  return { type: next.type, minutes: sessionMinutes(next.structure), when, restToday: todayEntry?.type === 'Rest' && todayEntry?.status === 'planned' };
+  // A day without a structure of its own is synced as the built-in session, so that is its length.
+  return { type: next.type, minutes: sessionMinutes(next.structure) ?? fallbackMinutes(next.type), when, restToday: todayEntry?.type === 'Rest' && todayEntry?.status === 'planned', date: next.date };
 };
 
 const clock = (min: number): string => `${Math.floor(min / 60)}h${String(Math.round(min % 60)).padStart(2, '0')}`;
@@ -1602,17 +1647,169 @@ const trainingFit = (minutes: number | null, session: NextSession | null): Route
   };
 };
 
+// ── Matching the training: a route made for the next session ─────────────────
+
+/**
+ * Sessions whose efforts want a road that flows: steady stretches without stops, junctions and
+ * sand. For these the planner discovers less (fewer turn-offs, no rougher second try, an unpaved
+ * kilometre worth half) and the ranking leans less on highlights. A Long Ride, a Sprint session
+ * and a ride without a session are what the planner is for: discovering.
+ */
+const FLOW_SESSIONS = new Set(['Threshold', 'VO2Max', 'Tempo']);
+const isFlowSession = (req: RouteRequest): boolean => !!req.training && FLOW_SESSIONS.has(req.training.session.type);
+
+/** The generation's knobs for the session the route is for. */
+const trainingTilt = (req: RouteRequest): Tilt => {
+  const base = baseTilt(req.type);
+  if (!isFlowSession(req)) return base;
+  // The base loop carries nearly the whole distance (fitAim), so only a couple of short turn-offs remain.
+  return { ...base, unpavedKm: base.unpavedKm > 0 ? base.unpavedKm / 2 : base.unpavedKm, detourMax: 2, detourReachM: 800, fitAim: Math.max(base.fitAim, 0.95), flow: true };
+};
+
+/** How far down a route moves when its riding time only partly fits / does not fit the session. */
+const TRAINING_CLOSE_RANK = 0.75;
+const TRAINING_POOR_RANK = 0.45;
+/**
+ * A Long Ride is aimed a little over its planned time: its main block is open-ended (ended with
+ * Lap), and the fit counts it good up to 135%. Interval sessions are aimed at their own length.
+ */
+const LONG_RIDE_AIM = 1.1;
+
+export interface TrainingTarget {
+  session: NextSession;
+  /** "tomorrow's Threshold". */
+  label: string;
+  minutes: number;
+  /** The distance that takes that long at the athlete's pace for the bike type. */
+  km: number;
+}
+
+/** Minutes per km at the athlete's pace for a bike type (typical surface, 2 m climbing per km). */
+const minutesPerKm = (type: RouteType, activities: StoredRides = getStoredActivities()): number =>
+  ridingMinutes(type, 10, null, 10 * PLANNING_CLIMB_M_PER_KM, pavedSpeedKmh(type, activities).kmh) / 10;
+
+/** The coach's next session as a route distance, or null without one (no plan, paused, no length). */
+export const trainingTarget = (type: RouteType, activities: StoredRides = getStoredActivities(), session = nextSession()): TrainingTarget | null => {
+  if (!session || session.minutes == null || session.minutes <= 0) return null;
+  const aim = session.minutes * (session.type === 'LongRide' ? LONG_RIDE_AIM : 1);
+  const km = Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, Math.round(aim / minutesPerKm(type, activities))));
+  return { session, label: `${session.when} ${SESSION_NAMES[session.type]}`, minutes: session.minutes, km };
+};
+
+/** What the form shows for "Match my training": the session and its distance per bike type. */
+export const trainingTargets = (onDate?: string | null): { label: string; type: string; minutes: number; restToday: boolean; free: boolean; date: string | null; kmByType: Record<RouteType, number> } | null => {
+  const activities = getStoredActivities();
+  const session = nextSession(onDate);
+  const targets = (Object.keys(ROUTE_TYPES) as RouteType[]).map(t => [t, trainingTarget(t, activities, session)] as const);
+  const first = targets[0][1];
+  if (!first) return null;
+  return {
+    label: first.label, type: first.session.type, minutes: first.minutes, restToday: first.session.restToday,
+    free: getSetting('free_training_mode') === '1',
+    date: first.session.date,
+    kmByType: Object.fromEntries(targets.map(([t, target]) => [t, target?.km ?? first.km])) as Record<RouteType, number>
+  };
+};
+
+/**
+ * The session in words for the select prompt. Only what the choice of highlights can serve: an
+ * interval session wants a loop that flows, with a long stretch free of towns and stops for the
+ * efforts; a long ride an even loop. The distance is already in TARGET DISTANCE.
+ */
+const TRAINING_BRIEFS: Record<string, string> = {
+  LongRide: 'a steady Long Ride: an even, flowing loop at an easy pace',
+  Tempo: 'a Tempo session, long blocks at a steady sweet-spot effort: a loop with long, quiet stretches where the pace can be held for many minutes without stopping',
+  Threshold: 'a Threshold session, intervals of several minutes at threshold: a loop with at least one long stretch free of towns, junctions and stops where the efforts can be ridden',
+  VO2Max: 'a VO2 Max session, hard efforts of a few minutes: a loop with a few stretches of 2 km or more without stops for the efforts',
+  Sprint: 'a Sprint session, short all-out sprints with long easy recoveries in between: a flowing loop with some open, straight stretches; stops between sprints do no harm'
+};
+
+const trainingBrief = (t: TrainingTarget): string =>
+  `the ride is for ${TRAINING_BRIEFS[t.session.type] ?? `a ${SESSION_NAMES[t.session.type]} session`}, about ${clock(t.minutes)} in all.`;
+
+/**
+ * What the read of a list needs once: the rides, the next session, the sessions routes were made
+ * for, the recognised rides and the coach's scores per day / per ride.
+ */
+interface EstimateContext {
+  activities: StoredRides;
+  session: NextSession | null;
+  sessionOn: (date: string) => NextSession | null;
+  rides: Map<number, RouteRideLink[]>;
+  /**
+   * The coach's session this ride completed, with its score: the plan entry it completed (the ride
+   * bestRidePerDate() picks for that date), or the free suggestion it completed. Null for any other ride.
+   */
+  sessionOf: (activityId: string, date: string) => { type: string; score: number | null; note: string | null } | null;
+}
+
+const estimateContext = (): EstimateContext => {
+  const activities = getStoredActivities();
+  const byDay = new Map<string, NextSession | null>();
+  const rides = new Map<number, RouteRideLink[]>();
+  for (const l of getRouteRides()) rides.set(l.routeId, [...(rides.get(l.routeId) ?? []), l]);
+  const plan: any[] = getStoredRecommendation()?.weeklyPlan ?? [];
+  const free = getFreeSuggestionHistory(50);
+  // The ride that completed a plan day: the same choice classifyCompletedEntries() makes (a ride
+  // named "Velomate" wins, else the longest of that day).
+  const completerOf = (date: string): string | null => {
+    const day = activities.filter(a => String(a.startTime ?? '').slice(0, 10) === date);
+    if (day.length === 0) return null;
+    const named = day.find(a => String(a.name ?? '').includes('Velomate'));
+    const best = named ?? day.reduce((a, b) => ((Number(b.durationMinutes) || 0) > (Number(a.durationMinutes) || 0) ? b : a));
+    return String(best.activityId);
+  };
+  return {
+    activities,
+    session: nextSession(),
+    sessionOn: date => {
+      if (!byDay.has(date)) byDay.set(date, nextSession(date));
+      return byDay.get(date) ?? null;
+    },
+    rides,
+    sessionOf: (activityId, date) => {
+      const s = free.find(f => f.completedActivityId === activityId);
+      if (s) return { type: s.workoutType, score: s.executionScore ?? null, note: s.executionNote ?? null };
+      const e = plan.find(p => p?.date === date && p?.status === 'completed');
+      if (!e || completerOf(date) !== activityId) return null;
+      return { type: e.type, score: e.executionScore ?? null, note: e.executionNote ?? null };
+    }
+  };
+};
+
+/** A recognised ride as the card shows it. */
+const rideOf = (route: PlannedRoute, link: RouteRideLink, ctx: EstimateContext): RouteRide | null => {
+  const a = ctx.activities.find(x => String(x.activityId) === link.activityId);
+  if (!a) return null;
+  // Score, note and "as <session>" only when this ride completed a session of the coach.
+  const session = ctx.sessionOf(link.activityId, link.rideDate);
+  return {
+    activityId: link.activityId, date: link.rideDate,
+    minutes: Number(a.durationMinutes) || 0, distanceKm: Math.round((Number(a.distanceKm) || 0) * 10) / 10,
+    rpe: a.perceivedExertion != null ? toRpe(a.perceivedExertion) : null,
+    feeling: a.feelingAfterExercise != null ? toFeeling(a.feelingAfterExercise) : null,
+    score: session?.score ?? null, note: session?.note ?? null,
+    asSession: session ? SESSION_NAMES[session.type] ?? session.type : null
+  };
+};
+
 /**
  * A stored route with its riding time and effort as they stand today. Every route that leaves
  * the API goes through this: the time model and the athlete's rides change, the stored row
  * does not have to.
  */
-const estimate = (route: PlannedRoute, activities: StoredRides, session: NextSession | null): PlannedRoute => {
+const estimate = (route: PlannedRoute, ctx: EstimateContext): PlannedRoute => {
+  const { activities } = ctx;
   const speed = pavedSpeedKmh(route.type, activities);
   const durationMin = ridingMinutes(route.type, route.distanceKm, route.surfaces as PlannedRoute['surfaces'], route.elevationUp, speed.kmh);
+  // A route made for a day's session is held against that session while it is still to ride.
+  const own = route.forDate ? ctx.sessionOn(route.forDate) : null;
+  const session = own && own.type === route.forSession ? own : ctx.session;
+  const rides = (ctx.rides.get(route.id) ?? []).map(l => rideOf(route, l, ctx)).filter((r): r is RouteRide => r !== null);
   return {
     ...route, durationMin, durationSource: speed.source, effort: routeEffort(durationMin, activities),
     trainingFit: trainingFit(durationMin, session),
+    rides,
     // Only a saved route can be edited, so only a saved one needs its handles.
     waypoints: route.status === 'saved' ? routeWaypoints(route) : route.waypoints
   };
@@ -1712,13 +1909,12 @@ const routeWaypoints = (route: PlannedRoute): Array<[number, number]> => {
   return value;
 };
 
-export const withEstimates = (route: PlannedRoute): PlannedRoute => estimate(route, getStoredActivities(), nextSession());
+export const withEstimates = (route: PlannedRoute): PlannedRoute => estimate(route, estimateContext());
 
 /** A whole list at once: the stored rides and the plan are read once, not per route. */
 export const withEstimatesAll = (routes: PlannedRoute[]): PlannedRoute[] => {
-  const activities = getStoredActivities();
-  const session = nextSession();
-  return routes.map(r => estimate(r, activities, session));
+  const ctx = estimateContext();
+  return routes.map(r => estimate(r, ctx));
 };
 
 // ── Preferences ──────────────────────────────────────────────────────────────
@@ -1728,7 +1924,18 @@ export const DEFAULT_ROUTE_COUNT = 5;
 
 /** The form's choices, remembered as they are made, not only when routes are generated. */
 /** `effort`: the level asked for in the form, or null when the athlete leaves it to the distance. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort: RouteEffort['level'] | null }
+export interface RouteForm {
+  type: RouteType; distanceKm: number; count: number; adventure: boolean; effort: RouteEffort['level'] | null;
+  /** "Match my training": the distance follows the coach's next session. */
+  matchTraining: boolean;
+  /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
+  staleMonths: number;
+}
+
+/** The default for `staleMonths`, and its bounds. */
+export const DEFAULT_STALE_MONTHS = 18;
+const STALE_MONTHS_MIN = 1;
+const STALE_MONTHS_MAX = 60;
 
 const EFFORT_LEVELS: ReadonlyArray<RouteEffort['level']> = ['easy', 'moderate', 'hard', 'very-hard'];
 
@@ -1759,7 +1966,9 @@ export const sanitizeForm = (raw: any): RouteForm | null => {
     distanceKm: Math.round(km),
     count: Number.isFinite(count) ? Math.max(1, Math.min(MAX_ROUTE_COUNT, count)) : DEFAULT_ROUTE_COUNT,
     adventure: raw?.adventure === true,
-    effort: EFFORT_LEVELS.includes(raw?.effort) ? raw.effort : null
+    effort: EFFORT_LEVELS.includes(raw?.effort) ? raw.effort : null,
+    matchTraining: raw?.matchTraining === true,
+    staleMonths: Number.isInteger(raw?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, raw.staleMonths)) : DEFAULT_STALE_MONTHS
   };
 };
 
@@ -1802,7 +2011,19 @@ export const parseRouteRequest = (body: any): RouteRequest => {
   }
   const count = Math.round(Number(body?.count ?? DEFAULT_ROUTE_COUNT));
   const wishes = typeof body?.wishes === 'string' && body.wishes.trim() ? body.wishes.trim().slice(0, MAX_WISHES_CHARS) : null;
-  return { start, type: body.type, distanceKm: Math.round(km), count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true };
+  // Matching the training: the distance is the session's, worked out here (the form only shows it).
+  let training: TrainingTarget | null = null;
+  if (body?.matchTraining === true) {
+    const onDate = typeof body?.sessionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.sessionDate) ? body.sessionDate : null;
+    training = trainingTarget(body.type, getStoredActivities(), nextSession(onDate));
+    if (!training) throw new RouteError(400, onDate
+      ? 'That session is no longer in your plan to ride. Turn "Match my training" off, or check your plan.'
+      : 'There is no upcoming session to match. Turn "Match my training" off, or check your plan.');
+  }
+  return {
+    start, type: body.type, distanceKm: training ? training.km : Math.round(km),
+    count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true, training
+  };
 };
 
 // ── Generation ───────────────────────────────────────────────────────────────
@@ -1814,6 +2035,14 @@ export interface RouteProgress {
 }
 
 let progress: RouteProgress | null = null;
+/**
+ * Routes of the running generation that are already drawn, shown while the rest is still being
+ * made, so the athlete can look at the first while waiting for the others. Provisional: named
+ * in code (the AI names the batch at the end), negative ids, not stored. The final batch
+ * replaces them; the spare route built to drop the weakest can disappear then.
+ */
+let partials: PlannedRoute[] = [];
+export const getRoutePartials = (): PlannedRoute[] => partials;
 let inFlight: Promise<PlannedRoute[]> | null = null;
 
 /** Something the athlete should know about the last generation that is not an error, or null. */
@@ -2259,7 +2488,9 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
 };
 
 /** A measured, named loop as the row that stores it. */
-const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: number; source: 'athlete' | 'typical' }): NewPlannedRoute => ({
+const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: number; source: 'athlete' | 'typical' }): NewPlannedRoute => {
+  const { geometry, surfaceLine } = simplifyWithSurface(d.tour);
+  return {
   waypoints: viaPointsOn(d.tour.coords, d.via ?? []),
   name: naming.name,
   description: naming.description,
@@ -2275,17 +2506,21 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   durationMin: ridingMinutes(req.type, d.km, d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces, d.tour.elevationUp, speed.kmh),
   durationSource: speed.source,
   start: req.start,
-  geometry: simplifyTour(d.tour),
+  geometry,
+  surfaceLine,
   highlights: d.highlights,
   surfaces: d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces,
   highlightCount: d.highlights.length,
-  highlightsPer10Km: d.per10Km
-});
+  highlightsPer10Km: d.per10Km,
+  forSession: req.training?.session.type ?? null,
+  forDate: req.training?.session.date ?? null
+  };
+};
 
 const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   const startedAt = Date.now();
   const { config, ownSport, reachM: _reachM, pool, avoid, measured, candidates, garminAtStart, route, routerFor, finish } =
-    await prepare(req, baseTilt(req.type));
+    await prepare(req, trainingTilt(req));
 
   // Started now, so Garmin's loops arrive while the AI is still thinking.
   const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
@@ -2301,6 +2536,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       COUNT: req.count + EXTRA_ROUTES,
       WISHES: req.wishes ? `WISHES (the rider's own words): ${req.wishes.replace(/\s+/g, ' ')}\n` : '',
       ADVENTURE: avoid ? 'ADVENTURE: yes\n' : '',
+      TRAINING: req.training ? `TRAINING: ${trainingBrief(req.training)}\n` : '',
       ALREADY_USED: used.length > 0 ? `ALREADY USED: ${used.join(', ')}\n` : '',
       HIGHLIGHT_COUNT: candidates.length,
       HIGHLIGHTS: formatCandidates(candidates, avoid !== null, req.type !== 'road')
@@ -2339,6 +2575,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
 
     // Fitted side by side, then kept in the AI's own order so the first choice wins a tie.
     let done = 0;
+    const pace = pavedSpeedKmh(req.type);
     // The athlete sees the routes they asked for; the spare is built among them but not counted.
     const shown = Math.min(picks.length, req.count);
     progress = { step: 'routing', done, total: shown };
@@ -2348,12 +2585,23 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       while (next < picks.length) {
         const i = next++;
         try {
-          const loop = await fitLoop(req.start, picks[i], candidates, req.distanceKm * FIT_AIM, route);
-          const detoured = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid, baseTilt(req.type));
-          const settled = await settleDistance(req.start, detoured, pool, req.distanceKm, ownSport, route, req.type, avoid);
-          const fitted = await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
+          const tilt = trainingTilt(req);
+          const loop = await fitLoop(req.start, picks[i], candidates, req.distanceKm * tilt.fitAim, route);
+          const detoured = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid, tilt);
+          const settled = await settleDistance(req.start, detoured, pool, req.distanceKm, ownSport, route, req.type, avoid, tilt);
+          // A session that wants flowing road is not sent looking for sand.
+          const fitted = isFlowSession(req)
+            ? settled
+            : await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
           const tour = await finish(fitted.tour);
           built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours] }, tour, fitted };
+          // Shown straight away, with a name written in code until the AI names the batch.
+          const draft = built[i]!.draft;
+          const provisional: PlannedRoute = {
+            ...toNewRoute(draft, fallbackNaming(draft, req.start), req, pace),
+            id: -(i + 1), status: 'suggested', generatedAt: new Date().toISOString(), savedAt: null, garminCourseId: null, garminSyncedAt: null
+          };
+          partials = [...partials, withEstimates(provisional)];
         } catch (err: any) {
           logger.warn(`[Routes] Route ${i + 1} could not be routed: ${err.message}`);
         }
@@ -2379,12 +2627,23 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   // lone one counts a quarter), marked down for missing the asked distance, for a surface that
   // is not what the bike type is for, and for road ridden twice (beyond the first kilometre,
   // which is the way out of the start and back in).
-  const rank = (d: Draft) => d.quality
+  // For a session that wants flowing road, highlights count for less (square root): fitting the
+  // session and not riding road twice weigh more.
+  const rank = (d: Draft) => (isFlowSession(req) ? Math.sqrt(Math.max(0, d.quality)) : d.quality)
     * (1 - Math.min(0.5, Math.abs(d.km - req.distanceKm) / req.distanceKm))
     * surfaceFit(d.tour, req.type)
     * (1 - Math.min(0.6, (3 * d.twiceKm) / d.km))
     // Adventure mode: a route that is all known road counts for half.
-    * (avoid && d.newShare !== null ? 0.5 + 0.5 * d.newShare : 1);
+    * (avoid && d.newShare !== null ? 0.5 + 0.5 * d.newShare : 1)
+    // Matching the training: a route that does not fit the session's length moves down.
+    * trainingRank(d);
+  const pace = pavedSpeedKmh(req.type).kmh;
+  function trainingRank(d: Draft): number {
+    if (!req.training) return 1;
+    const minutes = ridingMinutes(req.type, d.km, d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces, d.tour.elevationUp, pace);
+    const level = trainingFit(minutes, req.training.session)?.level;
+    return level === 'good' ? 1 : level === 'close' ? TRAINING_CLOSE_RANK : TRAINING_POOR_RANK;
+  }
   // One more was built than asked for; the weakest highlight route goes now, before Garmin's
   // loops are compared against the kept ones: a loop must not be left out for repeating a
   // route that is not shown.
@@ -2489,8 +2748,10 @@ const settleDistance = async (
   // reaching further fills the distance instead, under the same rules as the first.
   if (km < targetKm * SETTLE_LOW) {
     // The caller's knobs, so a "more paved" rework does not fill up with turn-offs to sand.
-    const more = await addDetours(start, fitted, pool, targetKm, type, route, avoid,
-      { ...tilt, detourShare: 1.0, detourMax: Math.max(10, tilt.detourMax), detourReachM: Math.max(2500, tilt.detourReachM) });
+    // A session that wants flowing road keeps its few short turn-offs here too.
+    const more = await addDetours(start, fitted, pool, targetKm, type, route, avoid, tilt.flow
+      ? { ...tilt, detourShare: 1.0 }
+      : { ...tilt, detourShare: 1.0, detourMax: Math.max(10, tilt.detourMax), detourReachM: Math.max(2500, tilt.detourReachM) });
     if (more !== fitted) {
       logger.info(`[Routes] Distance filled with turn-offs: ${km.toFixed(1)} → ${(more.tour.distanceM / 1000).toFixed(1)} km`);
       // addDetours() keeps the earlier turn-offs and returns them with the new ones.
@@ -2703,6 +2964,13 @@ const runRework = async (
     distanceKm: Math.round(Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, baseKm * tilt.distanceScale))),
     count: 1, wishes: null, adventure
   };
+  // A route made for a session stays made for it. While that session is still to ride, the
+  // rework is held against it (ranking, the AI's TRAINING line); the athlete's adjustment keeps
+  // its own knobs, it is what they asked for.
+  if (original.forSession) {
+    const session = nextSession(original.forDate);
+    if (session && session.type === original.forSession) req.training = trainingTarget(original.type, getStoredActivities(), session);
+  }
   const startedAt = Date.now();
   const prepared = await prepare(req, tilt, id);
   const { ownSport, avoid, measured, routerFor, finish } = prepared;
@@ -2812,7 +3080,8 @@ const runRework = async (
 
   progress = { step: 'naming' };
   const [naming] = await nameDrafts([draft], req);
-  const next = toNewRoute(draft, naming, req, pavedSpeedKmh(req.type));
+  // The session link stays even when that session has gone meanwhile (the card says what it was made for).
+  const next = { ...toNewRoute(draft, naming, req, pavedSpeedKmh(req.type)), forSession: original.forSession ?? null, forDate: original.forDate ?? null };
   let resultId = id;
   if (original.status !== 'suggested' || !rewriteSuggestedRoute(id, next)) resultId = addSuggestedRoute(next);
   logger.info(`[Routes] Rework stored in ${((Date.now() - startedAt) / 1000).toFixed(1)}s as route ${resultId}`);
@@ -2843,7 +3112,7 @@ const lineOf = (route: PlannedRoute): RouteLineUpdate => ({
   geometry: route.geometry, distanceKm: route.distanceKm, elevationUp: route.elevationUp, elevationDown: route.elevationDown,
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
-  newShare: route.newShare, waypoints: route.waypoints ?? [],
+  newShare: route.newShare, waypoints: route.waypoints ?? [], surfaceLine: route.surfaceLine,
   router: route.router, garminShare: route.garminShare
 });
 
@@ -2943,6 +3212,10 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   // No `progress` here: it is what a reloaded planner reads as "a generation is running".
   const stretch = await routeStretch(original.type, [coords[iA], to, coords[iB]]);
   let newCoords = [...coords.slice(0, iA), ...stretch.coords, ...coords.slice(iB + 1)];
+  // The surface per point goes along: the kept parts as stored, the new stretch as its router said.
+  const oldSurface = surfacesOfLine(original.surfaceLine, coords.length);
+  const stretchSurface = stretch.surfaceAt?.length === stretch.coords.length ? stretch.surfaceAt : new Array<SurfaceGroup>(stretch.coords.length).fill('unknown');
+  let newSurface: SurfaceGroup[] = [...oldSurface.slice(0, iA), ...stretchSurface, ...oldSurface.slice(iB + 1)];
   // Riding direction: where the new stretch leaves or rejoins the old line, a router can come
   // back up the road the rider just rode (a U-turn at the via point). Those turns are cut. Not
   // cut: a turn at the dropped point itself, and one the line already had (a dead end the
@@ -2959,7 +3232,9 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   });
   if (turns.length > 0) {
     const cutLine = indexLine(newCoords);
-    newCoords = newCoords.filter((_, i) => !turns.some(st => cutLine.along[i] > st.fromM && cutLine.along[i] < st.toM));
+    const kept = (i: number) => !turns.some(st => cutLine.along[i] > st.fromM && cutLine.along[i] < st.toM);
+    newSurface = newSurface.filter((_, i) => kept(i));
+    newCoords = newCoords.filter((_, i) => kept(i));
     logger.info(`[Routes] Edit: ${turns.length} U-turn(s) at a join cut`);
   }
 
@@ -2984,7 +3259,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   // Climbing: the old line and the new one measured the same way, as they are stored (thinned),
   // and the difference applied. Komoot's own smoothed figure against a raw sum drifted with
   // every edit, and measuring only the new stretch missed what the U-turn cut took off.
-  const geometry = simplifyTour({ ...stretch, coords: newCoords });
+  const { geometry, surfaceLine } = simplifyWithSurface({ ...stretch, coords: newCoords, surfaceAt: newSurface });
   const removed = climbOf(coords);
   const added = climbOf(geometry.map(([lat, lng, alt]) => ({ lat, lng, alt })));
 
@@ -3014,7 +3289,8 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
     newShare: editedNewShare(original, newCoords),
     // The dropped point as the line passes it: off the road it would hang beside the line as
     // a handle, as Garmin's editor never shows one.
-    waypoints: newVia.map(v => roundPoint(v === to ? droppedOnLine : v))
+    waypoints: newVia.map(v => roundPoint(v === to ? droppedOnLine : v)),
+    surfaceLine
   };
   const history = historyOf(id);
   history.undo.push(lineOf(original));
@@ -3076,7 +3352,8 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
     surfaceAt: routed.surfaceAt?.filter((_, i) => keep(i))
   };
   if (made.length > 0) logger.info(`[Routes] Reverse: ${made.length} in-and-back(s) the routing made cut`);
-  let geometry = simplifyTour(tour);
+  const simplified = simplifyWithSurface(tour);
+  let geometry = simplified.geometry;
   // Garmin's line comes without altitude when its elevation call fails: the old line's
   // altitude at the nearest place, or a hilly route would be stored flat.
   if (geometry.every(([, , alt]) => !alt) && coords.some(c => c.alt)) {
@@ -3126,6 +3403,7 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
     garminSyncedAt: null,
     newShare: editedNewShare(original, newCoords),
     waypoints: vias.map(roundPoint),
+    surfaceLine: simplified.surfaceLine,
     // The whole line was drawn again, by whoever routed it now.
     router: tour.router,
     garminShare: tour.garminShare ?? (tour.router === 'garmin' ? 1 : 0)
@@ -3140,6 +3418,433 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
   const stored = getPlannedRoute(id);
   if (!stored) throw new RouteError(500, 'The reversed route could not be stored.');
   return { route: withEstimates(stored), changedKm };
+};
+
+/** Komoot is asked to follow a stored line through a point every this many metres. */
+const SURFACE_SAMPLE_M = 500;
+/** Points per Komoot request when following a line (a long route takes a few). */
+const SURFACE_CHUNK_POINTS = 40;
+/** A stored point counts as followed when Komoot's line passes within this many metres. */
+const SURFACE_MATCH_M = 25;
+/** How far along Komoot's line, beyond the last match, a stored point is looked for (metres). */
+const SURFACE_LOOKAHEAD_M = 1500;
+/**
+ * Komoot's surfaces are only taken when its line follows this share of the stored one; the
+ * points it passed by on other roads get Garmin's paved / unpaved.
+ */
+const SURFACE_MIN_COVERAGE = 0.6;
+
+/**
+ * Komoot's surface per point for a stored line: the line is routed again through a point every
+ * 500 m with the bike type's profile, and each stored point takes the surface of the stretch
+ * Komoot passes it on. Null when Komoot fails or takes other roads for much of it.
+ */
+const komootSurfaceFor = async (type: RouteType, coords: RoutePoint[]): Promise<SurfaceGroup[] | null> => {
+  const line = indexLine(coords);
+  const total = line.along[line.along.length - 1];
+  const samples: LatLng[] = [];
+  for (let m = 0; m < total; m += SURFACE_SAMPLE_M) samples.push(line.pointAt(m));
+  samples.push(coords[coords.length - 1]);
+  const pieces: RoutedTour[] = [];
+  for (let i = 0; i < samples.length - 1; i += SURFACE_CHUNK_POINTS - 1) {
+    const chunk = samples.slice(i, i + SURFACE_CHUNK_POINTS);
+    if (chunk.length < 2) break;
+    const piece = await routeThrough(ROUTE_TYPES[type].komootSport, chunk).catch(() => null);
+    if (!piece?.surfaceAt) return null;
+    pieces.push(piece);
+  }
+  const komootCoords = pieces.flatMap(p => p.coords);
+  const komootSurface = pieces.flatMap(p => p.surfaceAt!);
+  if (komootCoords.length < 2) return null;
+  // Both lines run the same way, so each stored point is looked for a little ahead of the last
+  // match only. A loop that crosses itself (out through a village, back through it 30 km later)
+  // would otherwise match a point to the later pass and lose everything in between.
+  const project = projector(komootCoords[0]);
+  const kxy = komootCoords.map(project);
+  const kAlong: number[] = [0];
+  for (let i = 1; i < kxy.length; i++) kAlong.push(kAlong[i - 1] + Math.hypot(kxy[i][0] - kxy[i - 1][0], kxy[i][1] - kxy[i - 1][1]));
+  const storedLine = indexLine(coords);
+  const out: SurfaceGroup[] = [];
+  let seg = 1;            // the Komoot segment the last match lay on
+  let lastAlong = 0;      // where along the stored line that match was
+  let matched = 0;
+  coords.forEach((p, k) => {
+    const [px, py] = project(p);
+    // How far ahead to look: the stored distance since the last match, with room to spare.
+    const ahead = SURFACE_LOOKAHEAD_M + 1.5 * (storedLine.along[k] - lastAlong);
+    const limit = kAlong[seg - 1] + ahead;
+    let best = Infinity, bestSeg = -1;
+    for (let i = seg; i < kxy.length && kAlong[i - 1] <= limit; i++) {
+      const [ax, ay] = kxy[i - 1];
+      const dx = kxy[i][0] - ax, dy = kxy[i][1] - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+      const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+      if (d < best) { best = d; bestSeg = i; }
+    }
+    if (bestSeg > 0 && best <= SURFACE_MATCH_M) {
+      matched++;
+      seg = bestSeg;
+      lastAlong = storedLine.along[k];
+      out.push(komootSurface[bestSeg - 1] ?? 'unknown');
+    } else {
+      out.push('unknown');
+    }
+  });
+  const coverage = matched / coords.length;
+  logger.info(`[Routes] Surface: Komoot followed ${Math.round(coverage * 100)}% of the line${coverage < SURFACE_MIN_COVERAGE ? ', not used' : ''}`);
+  if (coverage < SURFACE_MIN_COVERAGE) return null;
+  return out;
+};
+
+/** Shares per surface group of a stored line, by length. */
+const sharesOfLine = (coords: LatLng[], groups: SurfaceGroup[]): SurfaceShares => {
+  const shares: SurfaceShares = { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 0 };
+  let total = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const km = distanceKm(coords[i], coords[i + 1]);
+    shares[groups[i] ?? 'unknown'] += km;
+    total += km;
+  }
+  (Object.keys(shares) as SurfaceGroup[]).forEach(k => { shares[k] = total > 0 ? Math.round((shares[k] / total) * 1000) / 1000 : 0; });
+  return shares;
+};
+
+/**
+ * Whether a route needs its surface per point filled in: it has none, or mostly unknown, or only
+ * paved / unpaved while its shares (measured when it was made) know cobbles or gravel.
+ */
+const surfaceNeedsFill = (route: PlannedRoute): boolean => {
+  const line = route.surfaceLine;
+  if (!line) return true;
+  const unknown = [...line].filter(ch => ch === 'u').length;
+  if (unknown > line.length / 2) return true;
+  const finer = (route.surfaces?.cobbles ?? 0) + (route.surfaces?.gravel ?? 0) > 0.01;
+  return finer && !/[cg]/.test(line);
+};
+
+/**
+ * Fills in the surface per point of a stored route that has none (routes made before it was kept,
+ * or edited since by a router that gave none): Komoot following the line, the same detail a
+ * generated route gets; Garmin's paved / unpaved for the line itself when Komoot cannot follow
+ * it. The route's surface shares are measured again from the result, so the card and the strip
+ * under the profile always agree. Not an edit: no history, the Garmin course link stays.
+ */
+export const fillSurfaceLine = async (id: number): Promise<PlannedRoute> => {
+  const route = getPlannedRoute(id);
+  if (!route) throw new RouteError(404, 'Route not found.');
+  if (!surfaceNeedsFill(route)) return withEstimates(route);
+  const coords = route.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
+  let groups = await komootSurfaceFor(route.type, coords);
+  if (groups && groups.some(g => g === 'unknown') && await garminRoutingAvailable()) {
+    // Komoot passed a few points by on another road: Garmin says paved or unpaved for those.
+    const garmin = await withGarminSurface({
+      distanceM: route.distanceKm * 1000, durationS: 0, elevationUp: 0, elevationDown: 0,
+      coords, surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: route.router
+    });
+    if (garmin.surfaceAt?.length === coords.length) groups = groups.map((g, i) => (g === 'unknown' ? garmin.surfaceAt![i] : g));
+  }
+  if (!groups) {
+    if (!(await garminRoutingAvailable())) throw new RouteError(503, 'The surface could not be looked up right now.');
+    const garmin = await withGarminSurface({
+      distanceM: route.distanceKm * 1000, durationS: 0, elevationUp: 0, elevationDown: 0,
+      coords, surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: route.router
+    });
+    if (!garmin.surfaceAt || garmin.surfaceAt.length !== coords.length) throw new RouteError(502, 'The surface could not be looked up right now.');
+    groups = garmin.surfaceAt;
+  }
+  const line = encodeSurfaceLine(groups);
+  if (line) setRouteSurfaceLine(id, line, sharesOfLine(coords, groups));
+  const stored = getPlannedRoute(id);
+  if (!stored) throw new RouteError(404, 'Route not found.');
+  return withEstimates(stored);
+};
+
+/** Dates of a highlight are asked again after this long. */
+const HIGHLIGHT_DATES_MAX_AGE_DAYS = 30;
+/** Komoot requests at a time when looking dates up (each highlight costs three). */
+const HIGHLIGHT_DATES_CONCURRENCY = 4;
+
+/**
+ * When each highlight of a route was created and last had a tip or photo added, stored for a
+ * month. A highlight whose dates cannot be fetched is left out of the answer.
+ */
+export const highlightDates = async (id: number): Promise<Record<number, HighlightDates>> => {
+  const route = getPlannedRoute(id);
+  if (!route) throw new RouteError(404, 'Route not found.');
+  const ids = [...new Set(route.highlights.map(h => h.id).filter(n => Number.isInteger(n) && n > 0))];
+  const since = new Date(Date.now() - HIGHLIGHT_DATES_MAX_AGE_DAYS * 24 * 3600 * 1000).toISOString();
+  const found = getHighlightDates(ids, since);
+  const missing = ids.filter(n => !found.has(n));
+  for (let i = 0; i < missing.length; i += HIGHLIGHT_DATES_CONCURRENCY) {
+    const batch = missing.slice(i, i + HIGHLIGHT_DATES_CONCURRENCY);
+    const results = await Promise.allSettled(batch.map(n => fetchHighlightDates(n)));
+    results.forEach((r, k) => {
+      if (r.status !== 'fulfilled') return;
+      saveHighlightDates(batch[k], r.value);
+      found.set(batch[k], r.value);
+    });
+  }
+  return Object.fromEntries(found);
+};
+
+// ── Importing a route (a Garmin course or a GPX file) ─────────────────────────
+
+/** A GPX file bigger than this is refused (a 250 km track with a point per second is ~6 MB). */
+export const MAX_GPX_BYTES = 20 * 1024 * 1024;
+
+/** The bike type a Garmin activity type key stands for. */
+const typeFromGarmin = (key: string | null): RouteType =>
+  key && /gravel/i.test(key) ? 'gravel' : key && /mountain|mtb/i.test(key) ? 'mtb' : 'road';
+
+const decodeXml = (s: string): string =>
+  s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+    .trim();
+
+/**
+ * The line and name of a GPX file: its track points, else its route points. Read with a plain
+ * scan, no XML library: GPX from Garmin, Komoot, Strava and RideWithGPS all write `lat`/`lon`
+ * attributes and an optional `<ele>`.
+ */
+export const parseGpx = (xml: string): { name: string | null; points: RoutePoint[] } => {
+  const read = (tag: 'trkpt' | 'rtept'): RoutePoint[] => {
+    const out: RoutePoint[] = [];
+    const re = new RegExp(`<${tag}\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${tag}>)`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(xml)) !== null) {
+      const lat = Number(/\blat\s*=\s*["']([^"']+)["']/.exec(m[1])?.[1]);
+      const lng = Number(/\blon\s*=\s*["']([^"']+)["']/.exec(m[1])?.[1]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+      const ele = Number(/<ele>\s*([^<]+)<\/ele>/.exec(m[2] ?? '')?.[1]);
+      out.push({ lat, lng, alt: Number.isFinite(ele) ? ele : 0 });
+    }
+    return out;
+  };
+  const track = read('trkpt');
+  const points = track.length >= 2 ? track : read('rtept');
+  const nameMatch = /<(?:trk|rte)\b[^>]*>[\s\S]*?<name>([\s\S]*?)<\/name>/.exec(xml) ?? /<metadata\b[^>]*>[\s\S]*?<name>([\s\S]*?)<\/name>/.exec(xml);
+  const name = nameMatch ? decodeXml(nameMatch[1]).slice(0, MAX_ROUTE_NAME_CHARS) || null : null;
+  return { name, points };
+};
+
+/**
+ * A line from elsewhere stored as a saved route, measured the way a generated one is: distance,
+ * climbing, the highlights it passes, its surface (Garmin's paved / unpaved, when Garmin answers)
+ * and how much of it is new. Name and description are the athlete's or the file's; the AI is not
+ * asked. Effort and training fit follow on read, like every route.
+ */
+const importLine = async (
+  points: RoutePoint[], meta: { name: string; type: RouteType; description: string; garminCourseId: string | null }
+): Promise<PlannedRoute> => {
+  // Duplicates (a recorder standing still) carry no shape and would break the line index.
+  const coords = points.filter((p, i) => i === 0 || p.lat !== points[i - 1].lat || p.lng !== points[i - 1].lng);
+  if (coords.length < 2) throw new RouteError(400, 'There is no line in it to import.');
+  const km = lineKm(coords);
+  if (km < 0.5) throw new RouteError(400, 'The line is too short to import.');
+  if (km > 1000) throw new RouteError(400, 'The line is too long to import.');
+
+  let tour: RoutedTour = {
+    distanceM: km * 1000, durationS: 0, elevationUp: 0, elevationDown: 0, coords,
+    surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: 'komoot'
+  };
+  if (await garminRoutingAvailable()) tour = await withGarminSurface(tour);
+  const { geometry, surfaceLine } = simplifyWithSurface(tour);
+  const stored = geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
+  const climb = climbOf(stored);
+
+  const start = { lat: coords[0].lat, lng: coords[0].lng };
+  const line = indexLine(stored);
+  const reachKm = Math.max(...stored.map(p => distanceKm(start, p))) + 1.5;
+  const config = ROUTE_TYPES[meta.type];
+  const pool = await fetchHighlights(start, Math.round(reachKm * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
+    .catch(() => [] as Highlight[]);
+  markDensity(pool);
+  const highlights = pool.length > 0 ? highlightsAlong(line, pool, new Set(), config.highlightSports[0]) : [];
+
+  const others = getPlannedRoutes('saved').map(r => r.geometry.map(([lat, lng]): [number, number] => [lat, lng]));
+  const known = getTrackedActivityIds().size > 0 ? buildRiddenIndex(start, reachKm + 5, others) : null;
+  const label = await reversePlace(start).catch(() => null);
+  const distance = Math.round(km * 10) / 10;
+  const id = addImportedRoute({
+    name: meta.name,
+    description: meta.description,
+    type: meta.type,
+    source: 'import',
+    router: 'komoot',
+    garminShare: 0,
+    newShare: known ? newShareOf(line, known) : null,
+    targetKm: null,
+    distanceKm: distance,
+    elevationUp: Math.round(climb.up),
+    elevationDown: Math.round(climb.down),
+    durationMin: null,
+    durationSource: null,
+    start: { ...start, label },
+    geometry,
+    surfaceLine,
+    highlights,
+    surfaces: tour.surfaces.unknown > 0.5 ? null : tour.surfaces,
+    highlightCount: highlights.length,
+    highlightsPer10Km: Math.round((highlights.length / Math.max(distance, 1)) * 100) / 10,
+    waypoints: viaPointsOn(stored, [])
+  }, meta.garminCourseId);
+  logger.info(`[Routes] Imported "${meta.name}" (${distance} km, ${highlights.length} highlights${meta.garminCourseId ? `, Garmin course ${meta.garminCourseId}` : ', GPX'})`);
+  const route = getPlannedRoute(id);
+  if (!route) throw new RouteError(500, 'The imported route could not be stored.');
+  return withEstimates(route);
+};
+
+/** The athlete's Garmin courses, each marked when it is already among the saved routes. */
+export const garminCoursesForImport = async (): Promise<Array<GarminCourseSummary & { imported: boolean }>> => {
+  const imported = getImportedCourseIds();
+  return (await listGarminCourses()).map(c => ({ ...c, imported: imported.has(c.courseId) }));
+};
+
+/** A Garmin course as a saved route. The bike type follows the course's activity type unless given. */
+export const importGarminCourse = async (courseId: string, type?: RouteType): Promise<PlannedRoute> => {
+  if (getImportedCourseIds().has(courseId)) throw new RouteError(409, 'That course is already among your saved routes.');
+  const course = await fetchGarminCourse(courseId);
+  // The single course carries its type as a number only; the list has the key.
+  const typeKey = course.typeKey ?? (type ? null : (await listGarminCourses().catch(() => [])).find(c => c.courseId === courseId)?.typeKey ?? null);
+  return importLine(course.points, {
+    name: course.name.slice(0, MAX_ROUTE_NAME_CHARS),
+    type: type ?? typeFromGarmin(typeKey),
+    description: 'Imported from Garmin Connect.',
+    garminCourseId: courseId
+  });
+};
+
+/** A GPX file as a saved route. */
+export const importGpx = async (xml: string, type: RouteType, fileName?: string): Promise<PlannedRoute> => {
+  const { name, points } = parseGpx(xml);
+  if (points.length < 2) throw new RouteError(400, 'No track or route points found in that file.');
+  const fallback = (fileName ?? '').replace(/\.gpx$/i, '').replace(/[_-]+/g, ' ').trim().slice(0, MAX_ROUTE_NAME_CHARS);
+  return importLine(points, {
+    name: name || fallback || 'Imported route',
+    type,
+    description: 'Imported from a GPX file.',
+    garminCourseId: null
+  });
+};
+
+// ── Recognising a ridden route ───────────────────────────────────────────────
+
+/** Rides this recent are checked against the saved routes. */
+const RIDDEN_CHECK_DAYS = 30;
+/** Tracks fetched per run for that check (one Garmin call each, once per ride). */
+const RIDDEN_TRACKS_PER_RUN = 10;
+/** And at most this long fetching them; the rest comes on the next sync. */
+const RIDDEN_FETCH_BUDGET_MS = 45_000;
+/** A route counts as ridden when this share of it lies on the ride's track... */
+const RIDDEN_MIN_COVERAGE = 0.8;
+/** ...within this many metres (GPS and a thinned line) ... */
+const RIDDEN_NEAR_M = 50;
+/** ...and the ride was at least this share of the route's length (not a commute along part of it). */
+const RIDDEN_MIN_LENGTH = 0.7;
+
+/**
+ * Links recent rides to the saved routes they followed, by GPS track. Runs after a Garmin sync
+ * that succeeded. Fetches the tracks it needs (rides of the last 30 days, ten per run; adventure
+ * mode keeps the same store), so a ride that followed a route reaches the route card and the
+ * coach's ride list. Never throws.
+ */
+let linking: Promise<number> | null = null;
+export const linkRiddenRoutes = (): Promise<number> => {
+  if (!linking) linking = runLinkRiddenRoutes().finally(() => { linking = null; });
+  return linking;
+};
+
+const runLinkRiddenRoutes = async (): Promise<number> => {
+  try {
+    const routes = getPlannedRoutes('saved');
+    if (routes.length === 0) return 0;
+    const since = localDate(new Date(Date.now() - RIDDEN_CHECK_DAYS * 24 * 3600 * 1000));
+    const rides = getStoredActivities().filter(a =>
+      String(a.startTime ?? '').slice(0, 10) >= since && !/virtual|indoor/i.test(String(a.type ?? '')) && Number(a.distanceKm) >= 5);
+    if (rides.length === 0) return 0;
+
+    // Tracks first: the ones not stored yet, a few per run.
+    const known = getTrackedActivityIds();
+    const missing = rides.filter(a => !known.has(String(a.activityId))).slice(0, RIDDEN_TRACKS_PER_RUN);
+    if (missing.length > 0 && await garminRoutingAvailable()) {
+      // A time budget: a slow Garmin must not keep this running for minutes.
+      const deadline = Date.now() + RIDDEN_FETCH_BUDGET_MS;
+      for (const a of missing) {
+        if (Date.now() > deadline) break;
+        try {
+          const track = await garminActivityTrack(String(a.activityId));
+          // Thinned like adventure mode keeps them (40 m): enough to know the road.
+          const thinned: Array<[number, number]> = [];
+          for (const p of track) {
+            const last = thinned[thinned.length - 1];
+            if (!last || distanceKm({ lat: last[0], lng: last[1] }, { lat: p[0], lng: p[1] }) * 1000 >= 40) thinned.push([Math.round(p[0] * 1e5) / 1e5, Math.round(p[1] * 1e5) / 1e5]);
+          }
+          saveActivityTrack(String(a.activityId), thinned);
+        } catch (err: any) {
+          logger.warn(`[Routes] Track of ride ${a.activityId} could not be read (${err.response?.status ?? err.message})`);
+          if ([401, 403, 429].includes(err.response?.status)) break;
+          // Stored empty, as adventure mode does for a ride without GPS: asked again after a
+          // week (getTrackedActivityIds()), not on every sync.
+          saveActivityTrack(String(a.activityId), []);
+        }
+      }
+    }
+
+    const linked = new Set(getRouteRides().map(l => `${l.routeId}:${l.activityId}`));
+    let found = 0;
+    for (const a of rides) {
+      const track = getActivityTrack(String(a.activityId));
+      if (!track) continue;
+      // A grid of the track: a route point is on it when a cell near it holds a track point.
+      const cell = RIDDEN_NEAR_M / 2;
+      const origin = { lat: track[0][0], lng: track[0][1] };
+      const project = projector(origin);
+      const cells = new Set<string>();
+      for (const [lat, lng] of track) {
+        const [x, y] = project({ lat, lng });
+        cells.add(`${Math.floor(x / cell)}:${Math.floor(y / cell)}`);
+      }
+      const near = (p: LatLng): boolean => {
+        const [x, y] = project(p);
+        const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+        for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) if (cells.has(`${cx + dx}:${cy + dy}`)) return true;
+        return false;
+      };
+      for (const route of routes) {
+        if (linked.has(`${route.id}:${a.activityId}`)) continue;
+        if (Number(a.distanceKm) < route.distanceKm * RIDDEN_MIN_LENGTH) continue;
+        const line = indexLine(route.geometry.map(([lat, lng]) => ({ lat, lng })));
+        const total = line.along[line.along.length - 1];
+        let on = 0, all = 0;
+        for (let m = 0; m <= total; m += 100) { all++; if (near(line.pointAt(m))) on++; }
+        const coverage = all > 0 ? on / all : 0;
+        if (coverage < RIDDEN_MIN_COVERAGE) continue;
+        saveRouteRide({ routeId: route.id, activityId: String(a.activityId), rideDate: String(a.startTime).slice(0, 10), overlap: Math.round(coverage * 100) / 100 });
+        found++;
+        logger.info(`[Routes] Ride ${a.activityId} (${String(a.startTime).slice(0, 10)}) followed "${route.name}" (${Math.round(coverage * 100)}% of it)`);
+      }
+    }
+    return found;
+  } catch (err: any) {
+    logger.warn(`[Routes] Ridden routes not checked: ${err.message}`);
+    return 0;
+  }
+};
+
+/** Longest name a route can be given by hand (Garmin shows about this much in its course list). */
+export const MAX_ROUTE_NAME_CHARS = 80;
+
+/** A route renamed by the athlete. Its Garmin course, if any, keeps the name it was sent with. */
+export const renameRoute = (id: number, raw: unknown): PlannedRoute => {
+  const name = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim() : '';
+  if (!name) throw new RouteError(400, 'Give the route a name.');
+  if (name.length > MAX_ROUTE_NAME_CHARS) throw new RouteError(400, `Keep the name under ${MAX_ROUTE_NAME_CHARS} characters.`);
+  if (!getPlannedRoute(id)) throw new RouteError(404, 'Route not found.');
+  renamePlannedRoute(id, name);
+  const stored = getPlannedRoute(id);
+  if (!stored) throw new RouteError(404, 'Route not found.');
+  return withEstimates(stored);
 };
 
 /** Reverse a saved route. The same lock and the same history as a hand edit. */
@@ -3259,7 +3964,8 @@ export const reworkRoute = (
  */
 export const generateRoutes = (req: RouteRequest): Promise<PlannedRoute[]> => {
   if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
-  inFlight = runGeneration(req).finally(() => { inFlight = null; progress = null; });
+  partials = [];
+  inFlight = runGeneration(req).finally(() => { inFlight = null; progress = null; partials = []; });
   return inFlight;
 };
 

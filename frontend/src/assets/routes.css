@@ -485,16 +485,30 @@
   border-radius: var(--radius-pill);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
+/* While editing the handles are white circles: the labels turn dark so they cannot be taken for one. */
+.rp-map.is-editing .rp-km {
+  color: #fff;
+  background: #111827;
+  border-color: rgba(255, 255, 255, 0.6);
+  opacity: 0.85;
+}
 .rp-arrow-icon { display: flex; align-items: center; justify-content: center; font-size: 8px; color: var(--rp-casing); pointer-events: none; }
 
+/* Leaflet's tooltip is only the frame: what is inside is the app's data tooltip (premium.css),
+   the same as in the header, so the map does not have a look of its own. */
 .rp-map .leaflet-tooltip.rp-tip {
-  padding: 0.3rem 0.55rem;
-  font-size: 0.74rem;
-  color: var(--text-primary);
-  background: var(--surface-3);
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius-sm);
+  padding: 0;
+  background: none;
+  border: none;
   box-shadow: none;
+}
+.rp-map .leaflet-tooltip.rp-tip .rp-tip-body {
+  position: static;
+  width: max-content;
+  max-width: 280px;
+  white-space: normal;
+  background: var(--surface-3);
+  box-shadow: var(--shadow-overlay);
 }
 .rp-map .leaflet-tooltip.rp-tip::before { display: none; }
 
@@ -570,3 +584,127 @@
   .rp-map-warning { top: auto; bottom: 8.4rem; left: 0.5rem; right: 0.5rem; max-width: none; }
   .rp-map-hint { left: 0.5rem; right: 3.4rem; bottom: 0.5rem; transform: none; text-align: center; font-size: 0.72rem; border-radius: var(--radius-sm); }
 }
+
+/* ── Highlight age ── */
+/* A fourth column for how fresh each highlight is; amber with a triangle once it counts as old. */
+.rp-hl-list li { grid-template-columns: 2.4rem 0.9rem minmax(0, 1fr) auto; }
+.rp-hl-age { font-family: var(--font-numeric); font-size: 0.7rem; color: var(--text-muted); white-space: nowrap; cursor: help; }
+.rp-hl-age.is-stale { color: #f59e0b; }
+.rp-hl-list li .rp-hl-age i { font-size: 0.62rem; color: #f59e0b; }
+.rp-popup-age { padding: 0.25rem 0.9rem 0; font-size: 0.72rem; color: var(--text-muted); }
+.rp-popup-age.is-stale { color: #f59e0b; font-weight: 600; }
+
+/* ── Rename a saved route ── */
+.rp-rename { display: flex; gap: 0.4rem; align-items: center; margin-bottom: 0.6rem; }
+.rp-rename .input { flex: 1 1 auto; min-width: 0; }
+.rp-rename-link { display: inline-flex; align-items: center; gap: 0.35rem; margin-bottom: 0.5rem; font-size: 0.75rem; }
+.rp-rename-link i { font-size: 0.65rem; }
+
+/* ── Elevation profile while editing: highlight badges above, surface strip below ── */
+.rp-profile-block { position: relative; }
+.rp-profile-badges { position: relative; height: 22px; margin-bottom: 2px; }
+.rp-profile-badge {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 20px;
+  padding: 0 0.45rem;
+  font-family: var(--font-numeric);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  color: #3b2300;
+  background: #fbbf24;
+  border: 1px solid #fff;
+  border-radius: var(--radius-pill);
+  cursor: default;
+}
+.rp-profile-badge i { font-size: 9px; }
+.rp-profile-badge:not(.is-chosen) { background: #fde68a; }
+.rp-profile-badge.is-stale { background: var(--surface-2); color: #f59e0b; border-color: #f59e0b; }
+.rp-profile-badge:hover, .rp-profile-badge:focus-visible { z-index: 1; outline: 2px solid var(--primary-color); outline-offset: 1px; }
+.rp-profile-tip-surface { font-size: 0.72rem; color: var(--text-secondary); }
+
+/* Surface colours: their own small palette, read against the profile, away from the route blue. */
+.rp-surface-strip { position: relative; height: 8px; margin-top: 2px; }
+.rp-surface-run { position: absolute; top: 0; bottom: 0; }
+.rp-surface-run:first-child { border-radius: 4px 0 0 4px; }
+.rp-surface-run:last-child { border-radius: 0 4px 4px 0; }
+.rp-surface-run.is-p, .rp-surface-swatch.is-p { --surface-col: #94a3b8; }
+.rp-surface-run.is-c, .rp-surface-swatch.is-c { --surface-col: #a78bfa; }
+.rp-surface-run.is-g, .rp-surface-swatch.is-g { --surface-col: #d6a35c; }
+.rp-surface-run.is-t, .rp-surface-swatch.is-t { --surface-col: #65a30d; }
+.rp-surface-run.is-u, .rp-surface-swatch.is-u { --surface-col: transparent; }
+.rp-surface-run, .rp-surface-swatch { background: var(--surface-col); }
+.rp-surface-run.is-u, .rp-surface-swatch.is-u {
+  background: repeating-linear-gradient(45deg, var(--hairline-strong) 0 3px, transparent 3px 6px);
+}
+.rp-surface-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.9rem; font-size: 0.72rem; color: var(--text-muted); }
+/* Under the profile it lines up with the chart (its left axis is 38px wide). */
+.rp-profile-legend { margin-top: 0.35rem; padding-left: 38px; }
+/* On the card it reads like the other facts. */
+.rp-facts .rp-surface-legend { font-size: inherit; color: inherit; gap: 0.2rem 0.75rem; }
+.rp-surface-key { display: inline-flex; align-items: center; gap: 0.35rem; font-family: var(--font-numeric); }
+.rp-surface-swatch { width: 10px; height: 10px; border-radius: 3px; }
+
+/* ── Map settings menu (layers and outdated highlights) ── */
+.rp-map-menu-wrap { position: relative; }
+.rp-map-gear { padding-inline: 0.65rem; }
+.rp-map-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 1000;
+  width: 250px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.5rem;
+  background: var(--surface-1);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-overlay);
+}
+.rp-map-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.4rem 0.5rem;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.rp-map-menu-row:hover { background: var(--raise); }
+.rp-map-menu-row small { display: block; font-size: 0.7rem; color: var(--text-muted); white-space: nowrap; }
+/* The checkbox lines up with the title, not with the middle of title and subtext. */
+.rp-map-menu-row:has(small) { align-items: flex-start; }
+.rp-map-menu-row:has(small) input { margin-top: 0.15rem; }
+.rp-settings-line { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+
+/* Import, beside the tabs: only on the Saved tab, where imported routes arrive. */
+.rp-import-btn { margin-left: auto; display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; }
+
+/* Match my training: the distance is set by the session, so its controls rest. */
+.rp-training { margin-bottom: 0.25rem; }
+.rp-training.is-off { opacity: 0.6; }
+.is-set-by-training .rp-range, .is-set-by-training .rp-input-num { opacity: 0.55; }
+.is-set-by-training .rp-seg-btn:disabled { cursor: default; }
+.is-set-by-training .rp-seg-btn:disabled:not(.is-active) { opacity: 0.5; }
+
+/* Rides that followed a saved route: one line each, the coach's note under it. */
+.rp-rides { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.rp-rides li { display: flex; flex-direction: column; gap: 0.1rem; }
+.rp-ride-main { font-family: var(--font-numeric); }
+.rp-ride-score { color: var(--text-primary); font-weight: 600; }
+.rp-ride-note { font-size: 0.72rem; color: var(--text-muted); }
+
+/* Unpaved stretches of the selected line are dashed, paved ones solid (also while editing). The
+   dashes are screen pixels; zoomed out they are made shorter and closer, or a short unpaved
+   stretch shows one dash and reads as solid. */
+.rp-map .rp-line.is-selected.is-unpaved { stroke-dasharray: 6 4; stroke-linecap: butt; }
+.rp-map.is-far .rp-line.is-selected.is-unpaved { stroke-dasharray: 3 2.5; }

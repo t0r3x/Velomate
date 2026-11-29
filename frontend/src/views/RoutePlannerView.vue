@@ -58,9 +58,31 @@
                 the highlights a route was built around, the open ones are passed along the way.
               </dd>
 
+              <dt>How old a highlight is</dt>
+              <dd>
+                Komoot keeps when a highlight was added and when riders added tips or photos to it.
+                For the highlights on the selected route Velomate looks that up (and keeps it for a
+                month) and shows the newest of those dates in the list, on the map and above the
+                elevation profile while editing. A highlight nobody touched for longer than you set
+                under the planner's gear (18 months unless you change it) gets a warning: the path may have
+                changed, been closed or ploughed over, the kind of dead end riders call a "Komootje".
+                It is a hint, not a verdict: a quiet highlight can be fine, so check it on Komoot.
+              </dd>
+
+              <dt>Editing a saved route</dt>
+              <dd>
+                <strong>Edit</strong> lets you drag the line or its white points to other roads. Under
+                the map the elevation profile then shows each highlight as a badge at its kilometre
+                and the surface as a coloured strip with a legend. On the map the selected route is
+                a solid line on paved road and a dashed one where it is unpaved. Routes made before this was kept
+                get their surface from Garmin, which only tells paved from unpaved.
+                <strong>Rename</strong> gives a saved route your own name, which is what the course
+                is called when you send it to Garmin.
+              </dd>
+
               <dt>Adventure mode</dt>
               <dd>
-                For when you know the roads around your start. Velomate reads where your recorded
+                Switched on under the gear. For when you know the roads around your start. Velomate reads where your recorded
                 outdoor rides went (from Garmin, once per ride, and kept on this computer) and adds
                 your saved routes. With the mode on, the AI builds around highlights you have never
                 ridden past, each stretch prefers the line you have not ridden, and the turn-offs
@@ -75,7 +97,9 @@
                 which is what your own gravel and road rides show, and every 15 m of climbing adds a
                 minute. Effort compares that time with your rides of the last 90 days: easy is well
                 under your typical ride, moderate about the same, hard longer than usual but within
-                your longest lately, very hard beyond it.
+                your longest lately, very hard beyond it. Effort and the training fit are worked out
+                again every time you look, so they follow your fitness and your plan as they change;
+                they are never stored with the route.
               </dd>
 
               <dt>Start</dt>
@@ -99,8 +123,14 @@
             </template>
           </HelpPopover>
           <div class="card-header-actions">
+            <button
+              type="button" class="btn-icon-sm" aria-label="Route planner settings" title="Route planner settings"
+              @click="settingsOpen = true"
+            ><i class="fa-solid fa-gear"></i></button>
             <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/')">Dashboard</button>
           </div>
+          <RouteSettingsDialog :open="settingsOpen" @close="settingsOpen = false" />
+          <DataTip />
         </div>
 
         <div class="rp-panel-scroll">
@@ -148,18 +178,36 @@
               </div>
             </div>
 
-            <div class="rp-field">
+            <!-- Build for the coach's next session: its length at the athlete's pace sets the
+                 distance, the AI hears what the session needs, and routes that fit come first. -->
+            <label class="rp-check rp-training" :class="{ 'is-off': !store.training }">
+              <input
+                type="checkbox" :checked="store.matchTraining && !!store.training" :disabled="!store.training"
+                @change="store.matchTraining = ($event.target as HTMLInputElement).checked"
+              />
+              <span class="rp-check-text">
+                <span class="rp-check-title">Match my training</span>
+                <span v-if="store.training" class="rp-check-hint">
+                  For {{ store.training.label }}, {{ formatDuration(store.training.minutes) }}<template v-if="store.trainingKm != null">: about {{ store.trainingKm }} km at your pace</template>.
+                  <template v-if="store.training.restToday"> Today is a rest day.</template>
+                </span>
+                <span v-else class="rp-check-hint">{{ noTrainingText }}</span>
+              </span>
+            </label>
+
+            <div class="rp-field" :class="{ 'is-set-by-training': store.trainingKm != null }">
               <div class="rp-field rp-field-grow">
-                <label class="rp-label" for="rp-distance">Distance</label>
+                <label class="rp-label" for="rp-distance">Distance<template v-if="store.trainingKm != null"> <span class="rp-optional">from your training</span></template></label>
                 <div class="rp-distance">
                   <input
                     v-model.number="store.distanceKm" type="range" class="rp-range" aria-label="Distance in kilometres"
                     :min="store.limits.minKm" :max="Math.min(200, store.limits.maxKm)" step="5"
+                    :disabled="store.trainingKm != null"
                   />
                   <span class="rp-distance-num">
                     <input
                       id="rp-distance" v-model.number="store.distanceKm" type="number" class="rp-input rp-input-num"
-                      :min="store.limits.minKm" :max="store.limits.maxKm" step="1"
+                      :min="store.limits.minKm" :max="store.limits.maxKm" step="1" :disabled="store.trainingKm != null"
                     />
                     <span>km</span>
                   </span>
@@ -170,19 +218,21 @@
             <!-- Effort is riding time against the athlete's own rides, so a level is a distance at
                  their pace: picking one sets the distance (and keeps it right for another bike
                  type). Any leaves it to the distance. -->
-            <div v-if="effortLevels" class="rp-field">
-              <span class="rp-label" id="rp-effort-label">Effort</span>
+            <!-- While the training sets the distance, Effort shows how hard that session is for
+                 the athlete (the level its distance falls in) and cannot be changed, like Distance. -->
+            <div v-if="effortLevels" class="rp-field" :class="{ 'is-set-by-training': store.trainingKm != null }">
+              <span class="rp-label" id="rp-effort-label">Effort<template v-if="store.trainingKm != null"> <span class="rp-optional">from your training</span></template></span>
               <div class="rp-seg rp-effort-seg" role="radiogroup" aria-labelledby="rp-effort-label">
                 <button
-                  type="button" role="radio" :aria-checked="store.effort === null"
-                  class="rp-seg-btn" :class="{ 'is-active': store.effort === null }"
+                  type="button" role="radio" :aria-checked="shownEffort === null" :disabled="store.trainingKm != null"
+                  class="rp-seg-btn" :class="{ 'is-active': shownEffort === null }"
                   title="No preference: the distance decides"
                   @click="store.chooseEffort(null)"
                 >Any</button>
                 <button
                   v-for="e in effortLevels" :key="e.level"
-                  type="button" role="radio" :aria-checked="store.effort === e.level"
-                  class="rp-seg-btn" :class="[`is-${e.level}`, { 'is-active': store.effort === e.level }]"
+                  type="button" role="radio" :aria-checked="shownEffort === e.level" :disabled="store.trainingKm != null"
+                  class="rp-seg-btn" :class="[`is-${e.level}`, { 'is-active': shownEffort === e.level }]"
                   :title="`About ${e.targetKm} km for you`"
                   @click="store.chooseEffort(e.level)"
                 >{{ EFFORT_LABELS[e.level] }}</button>
@@ -190,19 +240,6 @@
               <p v-if="ridingTime" class="rp-field-hint">
                 About {{ ridingTime }} at your pace<template v-if="effortNow">, {{ EFFORT_LABELS[effortNow].toLowerCase() }} for you</template>
               </p>
-            </div>
-
-            <!-- A slider like the distance: up to ten routes, where four buttons used to stop. -->
-            <div class="rp-field">
-              <label class="rp-label" for="rp-count">AI routes</label>
-              <div class="rp-distance">
-                <input
-                  id="rp-count" v-model.number="store.count" type="range" class="rp-range"
-                  min="1" :max="store.limits.maxCount" step="1"
-                />
-                <span class="rp-count-num">{{ store.count }}</span>
-              </div>
-              <p v-if="store.count > 4" class="rp-field-hint">Takes a few minutes: every route is routed and checked one by one.</p>
             </div>
 
             <div class="rp-field">
@@ -213,13 +250,11 @@
               />
             </div>
 
-            <label class="rp-check">
-              <input v-model="store.adventure" type="checkbox" />
-              <span class="rp-check-text">
-                <span class="rp-check-title">Adventure mode</span>
-                <span class="rp-check-hint">Steers away from roads you have ridden and from your saved routes</span>
-              </span>
-            </label>
+            <!-- The settings behind the gear, said in one line so nothing is hidden. -->
+            <p class="rp-field-hint rp-settings-line">
+              {{ store.count }} AI {{ store.count === 1 ? 'route' : 'routes' }}<template v-if="store.adventure"> · <i class="fa-solid fa-compass"></i> adventure mode</template>
+              <button type="button" class="rp-link" @click="settingsOpen = true">Change</button>
+            </p>
 
             <button type="submit" class="btn btn-primary rp-generate" :disabled="!canGenerate">
               <i v-if="store.generating" class="fa-solid fa-spinner fa-spin"></i>
@@ -244,17 +279,23 @@
               type="button" role="tab" :aria-selected="store.tab === 'saved'"
               class="rp-tab" :class="{ 'is-active': store.tab === 'saved' }" @click="store.setTab('saved')"
             >Saved <span class="rp-tab-count">{{ store.saved.length }}</span></button>
+            <button
+              v-if="store.tab === 'saved'" type="button" class="rp-link rp-import-btn"
+              :disabled="store.generating" @click="importOpen = true"
+            ><i class="fa-solid fa-file-import"></i> Import</button>
           </div>
+          <ImportDialog :open="importOpen" @close="importOpen = false" @imported="onImported" />
 
-          <div class="rp-list" :class="{ 'is-updating': store.generating && store.tab === 'suggestions' }">
+          <div class="rp-list" :class="{ 'is-updating': store.generating && !store.batchRunning && store.tab === 'suggestions' }">
             <RouteCard
               v-for="route in store.visible" :key="route.id"
               :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
               :generating="store.generating"
-              :editing="store.editingId === route.id"
+              :editing="store.editingId === route.id" :dates="store.highlightDates" :stale-months="store.staleMonths"
+              @rename="name => rename(route, name)"
               @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()"
               @select="selectCard(route.id)"
-              @save="save(route)" @send="send(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
+              @save="save(route)" @send="send(route)" @send-with-workout="sendWithWorkout(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
             />
             <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
               <template v-if="store.tab === 'saved'">
@@ -277,6 +318,7 @@
           :nearby="store.nearby" :busy="store.editingId !== null && !!store.busy[store.editingId]"
           :rerouting="store.editingId !== null && store.busy[store.editingId] === 'edit'"
           :nearby-failed="store.nearbyFailed"
+          :dates="store.highlightDates" :stale-months="store.staleMonths"
           :can-undo="store.editingId !== null && !store.generating && store.canUndo(store.editingId)"
           :can-redo="store.editingId !== null && !store.generating && store.canRedo(store.editingId)"
           :locked="store.generating"
@@ -289,7 +331,11 @@
               {{ formatKm(store.selected.distanceKm) }} km · {{ store.selected.elevationUp }} m up
             </span>
           </div>
-          <ElevationProfile :route="store.selected" @hover="hoverPoint = $event" />
+          <ElevationProfile
+            :route="store.selected" :editing="store.editingId === store.selected.id"
+            :dates="store.highlightDates" :stale-months="store.staleMonths" :surface-loading="store.surfaceLoading"
+            @hover="hoverPoint = $event"
+          />
         </div>
       </section>
     </div>
@@ -298,15 +344,19 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import AppHeader        from '@/components/layout/AppHeader.vue'
 import HelpPopover      from '@/components/ui/HelpPopover.vue'
 import RouteMap         from '@/components/routes/RouteMap.vue'
 import RouteCard        from '@/components/routes/RouteCard.vue'
 import ElevationProfile from '@/components/routes/ElevationProfile.vue'
+import RouteSettingsDialog from '@/components/routes/RouteSettingsDialog.vue'
+import ImportDialog from '@/components/routes/ImportDialog.vue'
+import DataTip from '@/components/ui/DataTip.vue'
 import { useRoutesStore } from '@/stores/routes.store'
 import { useAuthStore }       from '@/stores/auth.store'
 import { useActivitiesStore } from '@/stores/activities.store'
+import { useSettingsStore }   from '@/stores/settings.store'
 import { useToast }       from '@/composables/useToast'
 import { useConfirm }     from '@/composables/useConfirm'
 import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
@@ -316,6 +366,7 @@ import type { RouteEditChange } from '@/api/client'
 import '@/assets/routes.css'
 
 const router = useRouter()
+const routeQuery = useRoute()
 const store  = useRoutesStore()
 const { show: toast } = useToast()
 const { confirm }     = useConfirm()
@@ -444,6 +495,21 @@ async function save(route: PlannedRoute) {
   else if (result.error) toast('error', 'Not saved', result.error)
 }
 
+/** A route made for a session: the course and that day's workout together. */
+async function sendWithWorkout(route: PlannedRoute) {
+  const result = await store.sendWithWorkout(route.id)
+  if (!result.ok) {
+    if (result.error) toast('error', 'Not sent to Garmin', result.error, 8000)
+    return
+  }
+  const day = result.day ? new Date(`${result.day}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }) : 'the day'
+  if (result.workoutError) {
+    toast('info', 'Route sent, workout not', `The course is in Garmin Connect, but the workout could not be synced: ${result.workoutError}. Sync it from the training card.`, 10000)
+  } else {
+    toast('success', 'Sent to Garmin', `The course and the workout for ${day} are in Garmin Connect. They reach your device on its next sync.`, 7000)
+  }
+}
+
 async function send(route: PlannedRoute) {
   const result = await store.sendToGarmin(route.id)
   if (result.ok) {
@@ -493,10 +559,27 @@ async function reshape(change: RouteEditChange) {
   }
 }
 
+/** A saved route given the athlete's own name. */
+async function rename(route: PlannedRoute, name: string) {
+  const result = await store.rename(route.id, name)
+  if (!result.ok) {
+    if (result.error) toast('error', 'Not renamed', result.error)
+    return
+  }
+  if (result.wasInGarmin) toast('info', 'Route renamed', 'The course in Garmin Connect keeps its old name: rename it there too.', 8000)
+}
+
 /** The route being edited, the other way round. Says how much had to take another road. */
 async function reverseEditing() {
   const id = store.editingId
   if (id === null) return
+  const ok = await confirm({
+    title: 'Reverse this route?',
+    message: 'The route is recalculated the other way round, so one-way streets and turns are respected. '
+      + 'Where the way out cannot be ridden in reverse, it takes another road. You can undo this afterwards.',
+    confirmLabel: 'Reverse'
+  })
+  if (!ok) return
   const result = await store.reverse(id)
   if (!result.ok) {
     if (result.error) toast('error', 'Not reversed', result.error)
@@ -562,6 +645,13 @@ async function remove(route: PlannedRoute) {
 // ── Map ──────────────────────────────────────────────────────────────────────
 
 const hoverPoint = ref<{ lat: number; lng: number } | null>(null)
+/** The planner's settings dialog (AI routes, adventure mode). */
+const settingsOpen = ref(false)
+/** The import dialog (a Garmin course or a GPX file). */
+const importOpen = ref(false)
+function onImported(name: string) {
+  toast('success', 'Route imported', `"${name}" is among your saved routes, with its highlights, effort and training fit.`)
+}
 
 /**
  * Suggestions are all drawn, so they can be compared. Saved routes are from different days
@@ -578,6 +668,12 @@ const effortNow = computed(() => {
   const km = Number(store.distanceKm)
   return effortLevels.value?.find(e => e.maxKm == null || km <= e.maxKm)?.level ?? null
 })
+/** The level shown as chosen: the athlete's own, or while the training sets the distance, the one it falls in. */
+const shownEffort = computed(() => (store.trainingKm != null ? effortNow.value : store.effort))
+/** Why "Match my training" cannot be switched on, in the words of the mode in use. */
+const noTrainingText = computed(() => settingsStore.freeTrainingMode
+  ? 'No open suggestion with a set length (or training is paused).'
+  : 'No upcoming session in your plan this week (or training is paused).')
 const ridingTime = computed(() => {
   const scale = store.effortScale?.[store.type]
   const km = Number(store.distanceKm)
@@ -586,9 +682,16 @@ const ridingTime = computed(() => {
 
 const authStore       = useAuthStore()
 const activitiesStore = useActivitiesStore()
+const settingsStore   = useSettingsStore()
 
 onMounted(() => {
-  void store.load()
+  void store.load().then(async () => {
+    // Opened from a session on the training card ("Find a route"): match that session.
+    const session = typeof routeQuery.query.session === 'string' ? routeQuery.query.session : null
+    if (!session) return
+    void router.replace({ path: '/routes' })
+    if (!(await store.useSession(session))) toast('info', 'No session to match', 'That session is no longer in your plan to ride. Set the distance yourself.', 6000)
+  })
   authStore.startPolling()
   // Opened directly (a reload on this view), the header above has nothing to show yet: its
   // sync time, heart rate and power all come from what the dashboard normally loads.

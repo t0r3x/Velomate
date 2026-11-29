@@ -47,7 +47,12 @@
     <p v-else-if="entry.reason" class="wdp-reason">{{ entry.reason }}</p>
 
     <!-- Action buttons -->
-    <div v-if="canSkip || canMove" class="wdp-actions">
+    <div v-if="canSkip || canMove || canRoute" class="wdp-actions">
+      <!-- Where to ride it: the route planner, built for this session. -->
+      <button v-if="canRoute" class="btn btn-secondary btn-sm" @click="findRoute">
+        <i class="fa-solid fa-route"></i>
+        <span>Find a route</span>
+      </button>
       <button v-if="canSkip" class="btn btn-secondary btn-sm" @click="emit('skip', entry.date)">
         <i class="fa-solid fa-forward-step"></i>
         <span>Skip</span>
@@ -62,6 +67,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useRouter } from 'vue-router'
 import type { PlanEntry } from '@/types'
 import { workoutTypeIcon as iconMap, workoutTypeLabel as labelMap, DAY_NAMES, isoDate } from '@/utils'
 
@@ -96,6 +102,24 @@ const steps        = computed(() => props.entry.structure?.steps ?? [])
 const durationText = computed(() =>
   props.entry.structure?.totalMinutes ? `${props.entry.structure.totalMinutes} min` : ''
 )
+
+/**
+ * A session still to ride can get a route made for it: today or a later day of this week in the
+ * plan, or free mode's suggestion (dateless). The planner opens with "Match my training" on.
+ */
+const ROUTABLE = ['Sprint', 'VO2Max', 'Threshold', 'Tempo', 'LongRide']
+const canRoute = computed(() => {
+  const e = props.entry
+  if (isPlaceholder.value || !ROUTABLE.includes(e.type)) return false
+  if (props.dateless) return true
+  const today = isoDate(new Date())
+  const weekEnd = new Date(); weekEnd.setDate(weekEnd.getDate() + 6)
+  return e.status === 'planned' && e.date >= today && e.date <= isoDate(weekEnd)
+})
+const router = useRouter()
+function findRoute() {
+  void router.push({ path: '/routes', query: { session: props.dateless ? 'free' : props.entry.date } })
+}
 
 const canSkip = computed(() =>
   !props.dateless && !isPlaceholder.value && props.entry.status === 'planned'

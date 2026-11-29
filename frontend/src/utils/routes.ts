@@ -1,4 +1,4 @@
-import type { PlannedRoute, RouteProgress, RouteType } from '@/types'
+import type { HighlightDates, PlannedRoute, RouteHighlight, RouteProgress, RouteType } from '@/types'
 
 /** The three bike types, in the order the form shows them. */
 export const ROUTE_TYPES: Array<{ id: RouteType; label: string; icon: string; hint: string }> = [
@@ -37,18 +37,10 @@ export const progressText = (p: RouteProgress | null): string => {
   }
 }
 
-const SURFACE_WORDS: Array<[keyof NonNullable<PlannedRoute['surfaces']>, string]> = [
-  ['paved', 'paved'], ['cobbles', 'cobbles'], ['gravel', 'gravel'], ['trail', 'unpaved']
-]
-
-/** "92% paved, 8% cobbles", or null when the surface is not known. Shares under 3% are left out. */
+/** "92% paved, 8% cobbles", or null when the surface is not known: the same shares as the legend. */
 export const surfaceText = (route: PlannedRoute): string | null => {
-  const s = route.surfaces
-  if (!s) return null
-  const parts = SURFACE_WORDS
-    .filter(([key]) => s[key] >= 0.03)
-    .map(([key, word]) => `${Math.round(s[key] * 100)}% ${word}`)
-  return parts.length > 0 ? parts.join(', ') : null
+  const items = surfaceShares(route)
+  return items ? items.map(l => `${l.share}% ${l.label.toLowerCase()}`).join(', ') : null
 }
 
 export const FIT_LABELS: Record<'good' | 'close' | 'poor', string> = {
@@ -75,10 +67,13 @@ export const effortText = (route: PlannedRoute): string | null => {
 }
 
 export const sourceLabel = (route: PlannedRoute): string =>
-  route.source === 'garmin' ? 'Garmin popular loop' : route.source === 'highlights' ? 'Highlight route' : 'AI route'
+  route.source === 'garmin' ? 'Garmin popular loop'
+    : route.source === 'highlights' ? 'Highlight route'
+      : route.source === 'import' ? 'Imported' : 'AI route'
 
 /** Who drew the line. A mixed line names both shares: it was put together stretch by stretch. */
 export const routerText = (route: PlannedRoute): string => {
+  if (route.source === 'import') return route.garminCourseId ? 'Imported from Garmin Connect' : 'Imported from a GPX file'
   if (route.router === 'mixed') {
     const garmin = Math.round(route.garminShare * 100)
     return `${garmin}% Garmin's popular roads, ${100 - garmin}% Komoot's routing`
@@ -101,4 +96,94 @@ export const cumulativeKm = (geometry: PlannedRoute['geometry']): number[] => {
     out.push(out[i - 1] + 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h))))
   }
   return out
+}
+
+/**
+ * A highlight nobody added a tip or photo to for this long may describe a path that is gone or
+ * closed (a "Komootje"): marked as possibly outdated.
+ */
+export const HIGHLIGHT_STALE_MONTHS = 18
+
+export interface HighlightAge {
+  /** "2019" or "Mar 2021": the newest sign of life. */
+  short: string
+  /** The full sentence for a tooltip. */
+  text: string
+  stale: boolean
+}
+
+const monthYear = (iso: string): string =>
+  new Date(iso).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' })
+
+/** "8 months", "2 years". */
+const quietFor = (months: number): string => {
+  if (months < 24) { const m = Math.floor(months); return `${m} ${m === 1 ? 'month' : 'months'}` }
+  return `${Math.floor(months / 12)} years`
+}
+
+/** How fresh a highlight is, from when it was created and its newest tip or photo. */
+export const highlightAge = (d: HighlightDates | undefined, staleMonths = HIGHLIGHT_STALE_MONTHS, now = Date.now()): HighlightAge | null => {
+  if (!d) return null
+  const last = d.lastActivityAt ?? d.createdAt
+  if (!last) return null
+  const months = (now - Date.parse(last)) / (30.44 * 24 * 3600 * 1000)
+  const stale = months >= staleMonths
+  const created = d.createdAt ? `Added ${monthYear(d.createdAt)}` : null
+  const newest = d.lastActivityAt && d.lastActivityAt !== d.createdAt ? `newest tip or photo ${monthYear(d.lastActivityAt)}` : null
+  const facts = [created, newest].filter(Boolean).join(', ') || `Last seen ${monthYear(last)}`
+  return {
+    short: new Date(last).getFullYear() === new Date(now).getFullYear() ? monthYear(last) : String(new Date(last).getFullYear()),
+    text: stale ? `${facts}. Nothing new in ${quietFor(months)}: the path may have changed or be closed.` : `${facts}.`,
+    stale
+  }
+}
+
+/** The surface groups of `surfaceLine`, in legend order, with their labels. */
+export const SURFACE_LEGEND: Array<{ code: string; label: string }> = [
+  { code: 'p', label: 'Paved' },
+  { code: 'c', label: 'Cobbles' },
+  { code: 'g', label: 'Gravel' },
+  { code: 't', label: 'Unpaved' },
+  { code: 'u', label: 'Unknown' }
+]
+
+/** Which letter of `surfaceLine` each share key of `surfaces` stands for. */
+const SHARE_KEYS: Record<string, keyof NonNullable<PlannedRoute['surfaces']>> = { p: 'paved', c: 'cobbles', g: 'gravel', t: 'trail', u: 'unknown' }
+
+/**
+ * A route's surface as legend items with whole-percent shares, or null when unknown. Measured
+ * on the surface per point when the route has it (what the strip under the profile draws), else
+ * from the stored shares. The card and the profile both use this, so they always agree.
+ */
+export const surfaceShares = (route: PlannedRoute): Array<{ code: string; label: string; share: number }> | null => {
+  const line = route.surfaceLine
+  let byCode: Record<string, number>
+  if (line && line.length === route.geometry.length) {
+    const km = cumulativeKm(route.geometry)
+    byCode = {}
+    for (let i = 0; i < line.length - 1; i++) byCode[line[i]] = (byCode[line[i]] ?? 0) + (km[i + 1] - km[i])
+  } else if (route.surfaces) {
+    byCode = Object.fromEntries(Object.entries(SHARE_KEYS).map(([code, key]) => [code, route.surfaces![key] ?? 0]))
+  } else {
+    return null
+  }
+  const total = Object.values(byCode).reduce((a, b) => a + b, 0)
+  if (total <= 0) return null
+  const items = SURFACE_LEGEND
+    .map(l => ({ ...l, share: Math.round(((byCode[l.code] ?? 0) / total) * 100) }))
+    .filter(l => l.share > 0)
+  return items.length ? items : null
+}
+
+/** One highlight as rows of the data tooltip: what and where, then how fresh it is. */
+export const highlightTipRows = (
+  h: Pick<RouteHighlight, 'name' | 'kind' | 'chosen'> & { atKm?: number | null },
+  dates: HighlightDates | undefined, staleMonths?: number
+): Array<{ icon?: string; text: string; warn?: boolean; muted?: boolean }> => {
+  const age = highlightAge(dates, staleMonths)
+  const rows: Array<{ icon?: string; text: string; warn?: boolean; muted?: boolean }> = [
+    { icon: h.chosen ? 'fa-star tt-icon--warn' : h.kind === 'segment' ? 'fa-route' : 'fa-location-dot', text: h.atKm != null ? `km ${h.atKm.toFixed(1)} · ${h.name}` : h.name, muted: !h.chosen }
+  ]
+  if (age) rows.push({ icon: age.stale ? 'fa-triangle-exclamation' : 'fa-clock', text: age.text, warn: age.stale, muted: !age.stale })
+  return rows
 }

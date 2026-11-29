@@ -1,6 +1,20 @@
 <template>
   <!-- Altitude along the selected route: one series, so no legend. Hovering shows the value
-       and tells the map which point of the line it is. -->
+       and tells the map which point of the line it is. While editing, the highlights sit above
+       it as badges at their kilometre and the surface runs under it as a strip with a legend. -->
+  <div class="rp-profile-block">
+  <div v-if="editing && width > 0" class="rp-profile-badges" aria-label="Highlights along the route">
+    <button
+      v-for="b in badges" :key="b.key" type="button"
+      class="rp-profile-badge" :class="{ 'is-chosen': b.chosen, 'is-stale': b.stale }"
+      :style="{ left: `${b.left}px` }" :aria-label="b.label + ': ' + b.names"
+      @pointerenter="onBadge($event, b)" @pointerleave="offBadge"
+      @focus="onBadge($event, b)" @blur="offBadge"
+    >
+      <i class="fa-solid" :class="b.stale ? 'fa-triangle-exclamation' : b.chosen ? 'fa-star' : 'fa-location-dot'"></i>
+      {{ b.label }}
+    </button>
+  </div>
   <div ref="wrap" class="rp-profile" @pointermove="onMove" @pointerleave="onLeave">
     <svg v-if="width > 0" :width="width" :height="HEIGHT" role="img" :aria-label="summary">
       <!-- Recessive grid: three altitude lines, labelled on the left. -->
@@ -30,16 +44,40 @@
     >
       <div class="tt-date">km {{ km[hoverIndex].toFixed(1) }}</div>
       <div class="rp-profile-tip-val">{{ Math.round(route.geometry[hoverIndex][2]) }} m</div>
+      <div v-if="editing && hoverSurface" class="rp-profile-tip-surface">{{ hoverSurface }}</div>
     </div>
+  </div>
+  <template v-if="editing && width > 0">
+    <div v-if="runs.length" class="rp-surface-strip" role="img" :aria-label="surfaceSummary">
+      <span
+        v-for="(r, i) in runs" :key="i" class="rp-surface-run" :class="`is-${r.code}`"
+        :style="{ left: `${x(r.from)}px`, width: `${Math.max(1, x(r.to) - x(r.from))}px` }"
+      ></span>
+    </div>
+    <SurfaceLegend v-if="runs.length && !surfaceLoading" class="rp-profile-legend" :route="route" />
+    <div v-else class="rp-surface-legend rp-profile-legend">
+      <span class="rp-surface-key">{{ surfaceLoading ? 'Looking up the surface…' : 'Surface not known for this line' }}</span>
+    </div>
+  </template>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { PlannedRoute } from '@/types'
-import { cumulativeKm } from '@/utils/routes'
+import type { HighlightDates, PlannedRoute } from '@/types'
+import { SURFACE_LEGEND, cumulativeKm, highlightAge, highlightTipRows, surfaceText } from '@/utils/routes'
+import { useDataTip } from '@/composables/useDataTip'
+import SurfaceLegend from './SurfaceLegend.vue'
 
-const props = defineProps<{ route: PlannedRoute }>()
+const props = defineProps<{
+  route: PlannedRoute
+  /** Editing the route: show the highlight badges and the surface strip. */
+  editing?: boolean
+  dates?: Record<number, HighlightDates>
+  staleMonths?: number
+  /** The surface per point is being looked up. */
+  surfaceLoading?: boolean
+}>()
 const emit = defineEmits<{ hover: [point: { lat: number; lng: number } | null] }>()
 
 const HEIGHT = 104
@@ -106,6 +144,69 @@ const xTicks = computed(() => {
   return ticks
 })
 
+// ── Surface strip ──
+/** Runs of one surface along the line, in km. Empty when the line has no surface per point. */
+const runs = computed(() => {
+  const line = props.route.surfaceLine
+  const g = props.route.geometry
+  if (!line || line.length !== g.length) return []
+  const out: Array<{ code: string; from: number; to: number }> = []
+  for (let i = 0; i < g.length - 1; i++) {
+    const code = line[i]
+    const last = out[out.length - 1]
+    if (last && last.code === code) last.to = km.value[i + 1]
+    else out.push({ code, from: km.value[i], to: km.value[i + 1] })
+  }
+  return out
+})
+const surfaceSummary = computed(() => `Surface: ${surfaceText(props.route) ?? 'unknown'}`)
+const hoverSurface = computed(() => {
+  const line = props.route.surfaceLine
+  const i = hoverIndex.value
+  if (i === null || !line || line.length !== props.route.geometry.length) return null
+  return SURFACE_LEGEND.find(l => l.code === line[i])?.label ?? null
+})
+
+// ── Highlight badges ──
+/** Badges closer than this (px) are merged into one, which lists them all. */
+const BADGE_MIN_PX = 58
+const badges = computed(() => {
+  const list = [...props.route.highlights].sort((a, b) => a.atKm - b.atKm)
+  const groups: Array<typeof list> = []
+  // A badge stands at its first highlight, so the next one needs room from there.
+  for (const h of list) {
+    const last = groups[groups.length - 1]
+    if (last && x(h.atKm) - x(last[0].atKm) < BADGE_MIN_PX) last.push(h)
+    else groups.push([h])
+  }
+  return groups.map(group => {
+    const first = group[0]
+    const ages = group.map(h => highlightAge(props.dates?.[h.id], props.staleMonths))
+    return {
+      key: group.map(h => h.id).join('-'),
+      left: x(first.atKm),
+      label: group.length > 1 ? `${first.atKm.toFixed(0)} +${group.length - 1}` : first.atKm.toFixed(1),
+      chosen: group.some(h => h.chosen),
+      stale: ages.some(a => a?.stale),
+      names: group.map(h => h.name).join(', '),
+      rows: group.flatMap(h => highlightTipRows(h, props.dates?.[h.id], props.staleMonths)),
+      count: group.length,
+      point: { lat: first.lat, lng: first.lng }
+    }
+  })
+})
+
+// Hovering a badge: the app's own data tooltip, and the place on the map.
+const dataTip = useDataTip()
+function onBadge(e: Event, b: (typeof badges.value)[number]) {
+  dataTip.show(e.currentTarget as Element, { title: b.count > 1 ? `${b.count} highlights` : 'Highlight', rows: b.rows })
+  emit('hover', b.point)
+}
+function offBadge() {
+  dataTip.hide()
+  emit('hover', null)
+}
+
 const hoverX = computed(() => (hoverIndex.value === null ? 0 : x(km.value[hoverIndex.value])))
 const hoverY = computed(() => (hoverIndex.value === null ? 0 : y(props.route.geometry[hoverIndex.value][2])))
 const tipLeft = computed(() => Math.min(Math.max(hoverX.value + 10, 4), Math.max(4, width.value - 96)))
@@ -145,6 +246,7 @@ onMounted(() => {
   observer.observe(wrap.value)
 })
 onBeforeUnmount(() => {
+  dataTip.hide()
   observer?.disconnect()
   emit('hover', null)
 })
