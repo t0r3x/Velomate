@@ -27,10 +27,11 @@ Tempo (ideal for moderate fatigue — sweet spot, Z3):
   Cool-down [Cooldown]: 480 sec Z1
   Long Z3 blocks build fatigue resistance and muscular endurance. Perfect when athlete is too tired for Z4 Threshold but too fresh for Z2 only.
 
-LongRide (aerobic endurance — the right call when the athlete is NOT READY for intensity, or as a genuinely long ride):
+LongRide (aerobic endurance — the right call when the athlete is NOT READY for intensity, as a genuinely long ride, or as the easy ride between quality days):
   Single steady block [Run]: 1800-14400 sec Z2 — Z2 throughout, no Z3+ blocks. An easy WarmUp/Cooldown may be added; if you add one, give it a real duration, otherwise leave it out.
   Scale to the athlete's average ride duration (TRAINING ANALYSIS) — a beginner averaging 40 min rides should get a 50-70 min long ride, not 2+ hours.
-  A pro averaging 90 min rides may go 2.5-4 hours. When the athlete is READY, a LongRide is at least as long as their average ride — one shorter than their normal ride is not a long ride. Go shorter only when they are NOT READY.
+  A pro averaging 90 min rides may go 2.5-4 hours. When the athlete is READY, the week's long ride is at least the LONG RIDE figure in the TRAINING LOAD block (1.25 × their average ride) — one about as long as their normal ride is not a long ride. Go shorter only when they are NOT READY.
+  It is also the only easy-ride type there is. In a plan for an athlete riding 4 or more times a week, the days between quality sessions are easy LongRides of about 60-100% of their average ride, not Rest days: that is how a high-frequency week holds its usual number of rides while keeping quality sessions apart. Only one LongRide a week needs to be the long one.
 
 Rest: no structure needed — set structure to null.
 

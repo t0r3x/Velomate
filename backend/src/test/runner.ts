@@ -52,6 +52,8 @@ interface AthleteResult {
   ridesCount:    number;
   analysis:      any;
   recommendation: any;
+  /** Route planner checks (route-checks.ts); absent in results from before they existed. */
+  routePlanner?: { session: any; effort: any; checks: Array<{ label: string; status: string; detail: string }>; error?: string } | null;
 }
 
 async function main() {
@@ -103,7 +105,16 @@ async function main() {
   // two athletes. A pause between them keeps a run inside it. TEST_ATHLETE_DELAY_MS overrides.
   const delayMs = Number(process.env.TEST_ATHLETE_DELAY_MS ?? 15_000);
 
-  for (const [index, athlete] of ATHLETES.entries()) {
+  // `npm test -- --only=sarah,thomas` runs just those athletes and keeps the others' results,
+  // so a timeout on one does not cost a whole new run. The report covers every stored result.
+  const onlyArg = process.argv.find(a => a.startsWith('--only='));
+  const only = onlyArg ? new Set(onlyArg.slice('--only='.length).split(',').map(s => s.trim()).filter(Boolean)) : null;
+  const toRun = only ? ATHLETES.filter(a => only.has(a.id)) : ATHLETES;
+  // As long as the app itself gives a slow model (GEMINI_TIMEOUT_MS is 7 minutes). 120s failed
+  // athletes on gemini-3.6-flash that the app would simply have waited for.
+  const timeoutMs = Number(process.env.TEST_ATHLETE_TIMEOUT_MS ?? 420_000);
+
+  for (const [index, athlete] of toRun.entries()) {
     if (index > 0 && delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
     const dbPath     = path.join(testDataDir, `${athlete.id}.db`);
     const resultPath = path.join(testDataDir, `${athlete.id}.json`);
@@ -117,7 +128,7 @@ async function main() {
     const child = spawnSync(process.execPath, [tsxCli, runAthletePath, athlete.id], {
       shell: false,
       encoding: 'utf8',
-      timeout: 120_000,
+      timeout: timeoutMs,
       cwd: backendDir,
       env: {
         ...process.env,
@@ -156,7 +167,16 @@ async function main() {
     console.log('done');
   }
 
-  console.log(`\n${results.length}/${ATHLETES.length} athletes completed.\n`);
+  console.log(`\n${results.length}/${toRun.length} athletes completed.\n`);
+  // With --only, the athletes not run this time keep their stored results in the report.
+  if (only) {
+    for (const athlete of ATHLETES) {
+      if (only.has(athlete.id)) continue;
+      const stored = path.join(testDataDir, `${athlete.id}.json`);
+      if (fs.existsSync(stored)) results.push(JSON.parse(fs.readFileSync(stored, 'utf8')));
+    }
+    results.sort((a, b) => ATHLETES.findIndex(x => x.id === a.athleteId) - ATHLETES.findIndex(x => x.id === b.athleteId));
+  }
 
   // ── HTML report ─────────────────────────────────────────────────────────────
   const reportPath = path.join(testDataDir, 'report.html');
@@ -313,9 +333,40 @@ function athleteSection(r: AthleteResult): string {
       </table>
       ${loadHtml}
       ${evaluationHtml(evaluate(r))}
+      ${routePlannerHtml(r)}
     </div>
   </section>`;
 }
+
+/** The route planner's checks for this athlete: what it makes of their plan and their rides. */
+function routePlannerHtml(r: AthleteResult): string {
+  const rp = r.routePlanner;
+  if (!rp) return '';
+  if (rp.error) return `<div style="margin-top:14px;color:${STATUS_COLOR.fail}"><strong>Route planner:</strong> ${rp.error.replace(/</g, '&lt;')}</div>`;
+  const rows = rp.checks.map(c => `
+    <tr>
+      <td>${c.label}</td>
+      <td style="color:#555">${c.detail.replace(/</g, '&lt;')}</td>
+      <td style="color:${STATUS_COLOR[c.status]};font-weight:bold;text-transform:uppercase;font-size:11px">${c.status}</td>
+    </tr>`).join('');
+  return `
+    <div style="margin-top:14px">
+      <h3 style="margin:0 0 6px;font-size:15px">Route planner — ${routePlannerVerdict(rp.checks)}</h3>
+      <div style="font-size:12px;color:#666;margin-bottom:6px">Match my training, Find a route and the effort scale against this athlete's plan and rides. A real route needs Garmin and Komoot, which the test has no session for.</div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr style="background:#f0f0f0;font-size:11px;text-transform:uppercase;letter-spacing:.4px">
+          <th style="text-align:left">Check</th><th style="text-align:left">Result</th><th style="text-align:left">Status</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+const routePlannerVerdict = (checks: Array<{ status: string }>): string => {
+  const fails = checks.filter(c => c.status === 'fail').length;
+  const warns = checks.filter(c => c.status === 'warn').length;
+  return fails ? `${fails} failed` : warns ? `${warns} warning(s)` : 'all ok';
+};
 
 function generateReport(results: AthleteResult[], failures: { name: string; reason: string }[] = []): string {
   const now = new Date().toLocaleString('nl-NL', { timeZone: 'Europe/Amsterdam' });

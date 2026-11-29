@@ -21,6 +21,7 @@ import { assessProgression } from '../services/activity.service';
 import { calculateDefaultZones } from '../services/profile.service';
 import { generateRecommendation } from '../services/gemini.service';
 import { applyGarminFtp } from '../services/power.service';
+import { checkRoutePlanner } from './route-checks';
 
 const athleteId = process.argv[2];
 if (!athleteId) {
@@ -87,6 +88,14 @@ async function main(athlete: AthleteDefinition) {
   // ── Generate plan ─────────────────────────────────────────────────────────────
   const recommendation = await generateRecommendation();
 
+  // ── Route planner (what can be checked without Garmin, Komoot or the AI) ─────
+  let routePlanner: unknown = null;
+  try {
+    routePlanner = checkRoutePlanner();
+  } catch (err: any) {
+    routePlanner = { error: err.message };
+  }
+
   // ── Output ────────────────────────────────────────────────────────────────────
   const output = {
     athleteId:     athlete.id,
@@ -99,6 +108,7 @@ async function main(athlete: AthleteDefinition) {
     ridesCount:    activities.length,
     analysis,
     recommendation,
+    routePlanner,
   };
 
   const resultPath = process.env.TEST_RESULT_PATH;

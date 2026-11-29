@@ -419,7 +419,8 @@ const formatActivityLines = (acts: any[]): string => {
  *  Roughly where a Threshold session lands with its warm-up and recoveries included. */
 const HARD_RIDE_IF = 0.85;
 
-const buildTrainingLoadBlock = (): string => {
+/** `freeMode`: no weekly plan there, so no RIDES PER WEEK line (the FREQUENCY rule is plan-only). */
+const buildTrainingLoadBlock = (freeMode = false): string => {
   const today = localDate();
   const dayOffset = (n: number): string => {
     const d = new Date(today + 'T12:00:00');
@@ -455,8 +456,13 @@ const buildTrainingLoadBlock = (): string => {
     ? Math.round((new Date(today + 'T12:00:00').getTime() - new Date(oldestRide + 'T12:00:00').getTime()) / 86_400_000)
     : 0;
   const blocksCovered = Math.max(1, Math.min(weeks.length, Math.ceil((historyDays + 1) / 7)));
+  // Divided by the weeks the history really spans, not by whole blocks: an oldest ride on day
+  // 21 starts a fourth block holding one day, and dividing by 4 read 9 rides in 22 days (2.9 a
+  // week) as 2.25, which the plan then followed as "2 rides a week". At least one week, so two
+  // days of history do not read as a week's worth times three.
+  const weeksCovered = Math.max(1, Math.min(weeks.length * 7, historyDays + 1) / 7);
   const avgPerWeek = Math.round(
-    weeks.slice(0, blocksCovered).reduce((s, w) => s + w.minutes, 0) / blocksCovered
+    weeks.slice(0, blocksCovered).reduce((s, w) => s + w.minutes, 0) / weeksCovered
   );
 
   // "Hard" = at least 10 minutes above threshold, which is what actually needs recovering
@@ -503,15 +509,24 @@ const buildTrainingLoadBlock = (): string => {
   // Rides per week over the same covered blocks — the FREQUENCY rule in the plan prompt is
   // keyed on this number, so it has to be stated rather than left for the model to count.
   const avgRidesPerWeek = Math.round(
-    (weeks.slice(0, blocksCovered).reduce((s, w) => s + w.rides, 0) / blocksCovered) * 10
+    (weeks.slice(0, blocksCovered).reduce((s, w) => s + w.rides, 0) / weeksCovered) * 10
   ) / 10;
 
   const withZones = acts.filter(a => parseZones(a.timeInZones)).length;
 
+  // The two numbers the volume rules key on, stated rather than left to the model (rule 20):
+  // how many rides a week to plan (FREQUENCY), and how long the week's long ride is when READY
+  // (1.25 × the average ride of TRAINING ANALYSIS, the same yardstick the test evaluator uses).
+  const ridesToPlan = Math.max(1, Math.round(avgRidesPerWeek));
+  const avgRideMin = Number(getStoredAnalysis()?.averageRideDurationMinutes) || 0;
+  const longRideMin = avgRideMin > 0 ? Math.max(45, Math.round((avgRideMin * 1.25) / 5) * 5) : null;
+
   return `TRAINING LOAD (pre-computed from the full ride history — use these figures, do not re-derive them):
 - Last 7 days: ${weeks[0].rides} ride(s), ${fmt(weeks[0].minutes)} total, ${weeks[0].z3plus} min in Z3+
 - Preceding 7-day blocks (most recent first): ${weeks.slice(1).map(w => `${fmt(w.minutes)} (${w.rides} rides)`).join(', ')}
-- ${blocksCovered}-week average: ${fmt(avgPerWeek)} and ${avgRidesPerWeek} rides per week${blocksCovered < weeks.length ? ` (only ${historyDays} days of ride history are stored — do not read this as a long-term baseline)` : ''}
+- ${blocksCovered}-week average: ${fmt(avgPerWeek)} and ${avgRidesPerWeek} rides per week${blocksCovered < weeks.length ? ` (only ${historyDays} days of ride history are stored — do not read this as a long-term baseline)` : ''}${freeMode ? '' : `
+- RIDES PER WEEK to plan (FREQUENCY): ${ridesToPlan}`}${longRideMin ? `
+- LONG RIDE when READY: at least ${fmt(longRideMin)} (1.25 × the average ride of ${avgRideMin} min)` : ''}
 - Days since last hard effort (>=10 min in Z4/Z5${powerOnly.length > 0 && ftp ? `, or if >= ${HARD_RIDE_IF} on a ride without HR zones` : ''}): ${daysSinceHard ?? 'no such effort in stored history'}
 - Consecutive training days: ${streak}${lastRide ? ` (most recent ride ${lastRide})` : ''}
 - Most recent day without a ride: ${lastRestDay ?? 'none in the last 28 days'}
@@ -906,7 +921,7 @@ const buildPreferenceLines = (freeMode = false): { prefLine: string; goalsBlock:
  * The athlete-data placeholders both per-call templates (plan/athlete.md, free/athlete.md)
  * share: HR profile, 90-day analysis, check-ins, training load and the ride table.
  */
-const buildAthleteDataVars = (profile: any, analysis: any, recentActivities: any[], activityDays: number) => ({
+const buildAthleteDataVars = (profile: any, analysis: any, recentActivities: any[], activityDays: number, freeMode = false) => ({
   MAX_HR:           profile?.maxHr ?? 'unknown',
   LTHR:             profile?.lthr ?? 'unknown',
   ZONES:            buildZoneString(profile),
@@ -917,7 +932,7 @@ const buildAthleteDataVars = (profile: any, analysis: any, recentActivities: any
   PEAK_HR:          analysis?.maxRecordedHr ?? 0,
   AVG_RIDE_MINUTES: analysis?.averageRideDurationMinutes ?? 0,
   CHECKINS:         buildCheckinBlock(),
-  TRAINING_LOAD:    buildTrainingLoadBlock(),
+  TRAINING_LOAD:    buildTrainingLoadBlock(freeMode),
   ACTIVITY_DAYS:    activityDays,
   ACTIVITIES:       formatActivityLines(recentActivities),
 });
@@ -1531,7 +1546,7 @@ const buildFreePrompt = (
     GOALS_BLOCK:        goalsBlock,
     PAUSE_BLOCK:        pauseBlock,
     SUGGESTION_HISTORY: historyBlock,
-    ...buildAthleteDataVars(profile, analysis, recentActivities, activityDays),
+    ...buildAthleteDataVars(profile, analysis, recentActivities, activityDays, true),
   });
 };
 
