@@ -9,7 +9,7 @@
       <span class="ah-brand-name">Velomate</span>
     </div>
 
-    <div class="ah-status">
+    <div ref="statusEl" class="ah-status">
       <button
         v-for="item in items" :key="item.key"
         type="button"
@@ -76,7 +76,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore }           from '@/stores/auth.store'
 import { useProfileStore }        from '@/stores/profile.store'
@@ -261,9 +261,9 @@ const items = computed<Item[]>(() => {
     },
   ]
   // Only for an athlete with a power meter (an FTP, or power on a recent ride): without one
-  // the header stays exactly as it was. Left out on phones, where the row has no room for a
-  // fourth item and the FTP is the least urgent of them.
-  if (hasPower.value && !compact.value) {
+  // the header stays exactly as it was. Left out on phones, and wherever else the row has no
+  // room for it (powerCrowded): the FTP is the least urgent item.
+  if (hasPower.value && !compact.value && !powerCrowded.value) {
     list.push({
       key: 'power',
       label: 'Power',
@@ -278,6 +278,37 @@ const items = computed<Item[]>(() => {
   }
   return list
 })
+
+/**
+ * Power is dropped when the row does not fit, measured rather than guessed by a breakpoint: below
+ * 820px the row never wraps, and between the phone breakpoint and the width where four items fit
+ * (narrower still with a warning icon, "Updating…" or the paused item) Power stuck out of the card.
+ * The width the row needed with Power is kept, so it only comes back once that fits.
+ */
+const statusEl = ref<HTMLElement | null>(null)
+const powerCrowded = ref(false)
+let powerNeed = 0
+function fitStatus() {
+  const el = statusEl.value
+  if (!el) return
+  if (!powerCrowded.value) {
+    if (el.scrollWidth > el.clientWidth + 1 && items.value.some(i => i.key === 'power')) {
+      powerNeed = el.scrollWidth
+      powerCrowded.value = true
+    }
+  } else if (el.clientWidth >= powerNeed) {
+    powerCrowded.value = false
+  }
+}
+let statusObserver: ResizeObserver | null = null
+onMounted(() => {
+  if (!statusEl.value) return
+  statusObserver = new ResizeObserver(() => fitStatus())
+  statusObserver.observe(statusEl.value)
+})
+onBeforeUnmount(() => statusObserver?.disconnect())
+// Values change width too (a warning icon, "Updating…", the paused item): measure after they render.
+watch(items, () => nextTick(fitStatus))
 
 // ── Tooltip ──────────────────────────────────────────────────────────────────
 const tipKey = ref<Item['key'] | null>(null)
@@ -446,13 +477,15 @@ const tip = computed(() => {
 }
 .ah-action:hover { color: var(--text-primary); background: var(--raise); }
 /* The way between the two views: a labelled pill with the accent edge, so it reads as a place
-   to go rather than one more setting. Outlined, not filled: the screens keep their own primary. */
+   to go rather than one more setting. Outlined, not filled: the screens keep their own primary.
+   The edge is half-strength (the icon carries the full accent) and full on hover: at full
+   strength it stood out harder than anything else on screen. */
 .ah-action.ah-nav {
   width: auto;
   gap: 0.45rem;
   padding: 0 0.9rem;
   margin-right: 0.35rem;
-  border: 1px solid var(--primary-color);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 45%, transparent);
   border-radius: var(--radius-pill);
   color: var(--text-primary);
   font-size: 0.8rem;
@@ -460,6 +493,7 @@ const tip = computed(() => {
   white-space: nowrap;
 }
 .ah-action.ah-nav i { color: var(--primary-color); }
+.ah-action.ah-nav:hover { border-color: var(--primary-color); }
 .ah-action:focus-visible { outline: none; }
 .kbd-nav .ah-action:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
 

@@ -120,28 +120,6 @@
       </div>
 
       <div class="card-header-actions">
-        <div v-if="!collapsed && !coachOpen && today" class="trend-range" role="group" aria-label="Time range">
-          <button
-            v-for="r in RANGES" :key="r.id"
-            type="button"
-            class="trend-range-btn"
-            :class="{ 'is-active': range === r.id }"
-            :aria-pressed="range === r.id"
-            @click="setRange(r.id)"
-          >{{ r.label }}</button>
-        </div>
-        <button
-          v-if="!collapsed && !coachOpen && today"
-          type="button"
-          class="btn-icon-sm"
-          :class="{ 'is-active': tableView }"
-          :aria-pressed="tableView"
-          :title="tableView ? 'Show charts' : 'Show as table'"
-          :aria-label="tableView ? 'Show charts' : 'Show as table'"
-          @click="setTable(!tableView)"
-        >
-          <i class="fa-solid" :class="tableView ? 'fa-chart-line' : 'fa-table'"></i>
-        </button>
         <button
           type="button"
           class="btn-icon-sm"
@@ -163,16 +141,41 @@
     />
 
     <div v-else-if="!collapsed" ref="bodyEl" class="trend-body">
-      <!-- A custom range is two dates, chosen here; the chart and table follow them. -->
-      <div v-if="today && range === 'custom'" class="trend-custom" role="group" aria-label="Custom range">
-        <label class="trend-custom-field">
-          <span>From</span>
-          <input type="date" class="trend-date" :min="firstDay" :max="customTo" :value="customFrom" @change="setCustom('from', $event)">
-        </label>
-        <label class="trend-custom-field">
-          <span>To</span>
-          <input type="date" class="trend-date" :min="customFrom" :max="lastDay" :value="customTo" @change="setCustom('to', $event)">
-        </label>
+      <!-- What the chart and table show: the range (and a custom range's two dates) and chart or
+           table. Here rather than in the header, beside what they change: in the header they read as
+           controls for the whole card, and on a phone they ended up alone in its corner. -->
+      <div v-if="today" class="trend-toolbar">
+        <div class="trend-range" role="group" aria-label="Time range">
+          <button
+            v-for="r in RANGES" :key="r.id"
+            type="button"
+            class="trend-range-btn"
+            :class="{ 'is-active': range === r.id }"
+            :aria-pressed="range === r.id"
+            @click="setRange(r.id)"
+          >{{ r.label }}</button>
+        </div>
+        <div v-if="range === 'custom'" class="trend-custom" role="group" aria-label="Custom range">
+          <label class="trend-custom-field">
+            <span>From</span>
+            <input type="date" class="trend-date" :min="firstDay" :max="customTo" :value="customFrom" @change="setCustom('from', $event)">
+          </label>
+          <label class="trend-custom-field">
+            <span>To</span>
+            <input type="date" class="trend-date" :min="customFrom" :max="lastDay" :value="customTo" @change="setCustom('to', $event)">
+          </label>
+        </div>
+        <button
+          type="button"
+          class="btn-icon-sm trend-table-btn"
+          :class="{ 'is-active': tableView }"
+          :aria-pressed="tableView"
+          :title="tableView ? 'Show charts' : 'Show as table'"
+          :aria-label="tableView ? 'Show charts' : 'Show as table'"
+          @click="setTable(!tableView)"
+        >
+          <i class="fa-solid" :class="tableView ? 'fa-chart-line' : 'fa-table'"></i>
+        </button>
       </div>
 
       <p v-if="!today" class="helper-text trend-empty-state">
@@ -546,14 +549,15 @@ const formatDay = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('e
   white-space: nowrap;
   color: var(--text-primary);
   background: transparent;
-  border: 1px solid var(--primary-color);
+  /* Half-strength edge, full on hover and while open: same as the header's Route planner pill. */
+  border: 1px solid color-mix(in srgb, var(--primary-color) 45%, transparent);
   border-radius: var(--radius-pill);
   cursor: pointer;
-  transition: background var(--transition-fast);
+  transition: background var(--transition-fast), border-color var(--transition-fast);
 }
 .trend-coach-btn i { color: var(--primary-color); }
 .trend-coach-btn:hover:not(:disabled),
-.trend-coach-btn.is-active { background: var(--raise); }
+.trend-coach-btn.is-active { background: var(--raise); border-color: var(--primary-color); }
 .trend-coach-btn:disabled { cursor: default; opacity: 0.45; }
 .trend-stat-label {
   display: inline-flex;
@@ -598,8 +602,10 @@ const formatDay = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('e
 .trend-range-btn:hover { color: var(--text-primary); background: var(--raise); }
 .trend-range-btn.is-active { color: var(--text-primary); border-color: var(--primary-color); }
 
-/* Custom range: two dates above the chart, set like the card's other quiet controls. */
-.trend-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; margin-bottom: 1rem; }
+/* Range, custom dates and the table toggle: one quiet row on top of what they change. */
+.trend-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; }
+.trend-table-btn { margin-left: auto; }
+.trend-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; }
 .trend-custom-field {
   display: inline-flex;
   align-items: center;

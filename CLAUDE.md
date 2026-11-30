@@ -318,7 +318,7 @@ GET    *                                    ← SPA catch-all
 - **`premium.css` is loaded after `style.css`** and wins: `style.css` owns layout and tokens, `premium.css` the look. Modern sans, space, no animation, skew, glow, control gradients, all-caps titles or serif (all tried and rejected). `--font-numeric` (Inter Tight) for titles (600, card titles 1.1rem) and numerals (400); `--font-main` (Inter) for UI; eyebrow labels Inter 600 ~0.68rem uppercase tracked.
 - **Radius tokens** only (`--radius-xs/sm/md/lg/pill`); `50%` for circles.
 - **Metadata is typography**: workout types, RPE, feeling, scores carry only `color:`, no filled pills. Exception: `.zone-badge`.
-- **One filled button per screen** (route cards are a deliberate exception). Text buttons carry no trailing icon; use Font Awesome, never literal glyphs like `✓`.
+- **One filled button per screen** (route cards are a deliberate exception). Labelled outline pills (Route planner, Coach's view) get a half-strength accent edge (`color-mix(... 45%, transparent)`) with the icon in full accent, full edge on hover / while open: a full-strength edge shouted. Text buttons carry no trailing icon; use Font Awesome, never literal glyphs like `✓`.
 - The accent is for actionable things only, and must not collide with the zone ramp (no green/cyan/orange/red). Zone hue order is fixed per theme; only lightness moves.
 - `font-variant-numeric: tabular-nums` on `body`. Positive letter-spacing only on small uppercase labels.
 - Week cells carry no type colour of their own (icon + label only); selection is an outline.
@@ -329,7 +329,7 @@ GET    *                                    ← SPA catch-all
 
 - Browser: a card above the dashboard. **Electron: teleported into the title bar** (`#titlebar-menu-slot` in `TitleBar.vue`), height `--titlebar-h` (56px) on `body.is-electron`, used by every offset. macOS `trafficLightPosition { x: 16, y: 21 }`. Empty header space stays draggable.
 - Focus ring and tooltip only after keyboard navigation (`keyboardNav`), because something outside the app focuses the first button at launch.
-- Status items (label over value, each a button with a data tooltip): **Garmin** (warns when disconnected or last sync > `STALE_SYNC_HOURS` 48), **AI coach** (preset name, "Updating…", fallback model in tooltip), **Heart rate** (warns by the same rules as backend `buildHrCalibrationLines()`, shared frontend logic in `utils/hrCalibration.ts`), **Power** (FTP; only with an FTP or recent power ride; hidden on phones), **Training · Paused**.
+- Status items (label over value, each a button with a data tooltip): **Garmin** (warns when disconnected or last sync > `STALE_SYNC_HOURS` 48), **AI coach** (preset name, "Updating…", fallback model in tooltip), **Heart rate** (warns by the same rules as backend `buildHrCalibrationLines()`, shared frontend logic in `utils/hrCalibration.ts`), **Power** (FTP; only with an FTP or recent power ride; hidden on phones and whenever the status row overflows: `fitStatus()` measures it with a ResizeObserver and brings Power back only once the width it needed fits), **Training · Paused**.
 - Actions: `fa-user-gear` (Training Profile), `fa-wrench` (Preferences), plus a labelled "Route planner" / "Dashboard" pill.
 - ≤820px: status row under brand, never wraps (`flex-basis: 100%`, not `width`).
 
@@ -342,7 +342,7 @@ On Trend, AI Training Plan, Free Training and Recent Rides. Teleported, `positio
 - **The athlete's own view, computed client-side in `utils/trainingLoad.ts`.** The backend computes the same numbers in `ride-metrics.ts` (a mirror: change both together) for one purpose only, the COACH'S VIEW DATA block of the plan / free prompt, as percentages of base. **Never the form word or the card's advice for it** ("Recovery comes first" would be a back-off signal outside READINESS, gotcha 18). The prompt tells the model that block never changes the training; don't feed these numbers to any other part of the prompt without deciding that on purpose.
 - **Load = Edwards zone TRIMP from Garmin's zone split** (not the Velomate HR profile, so a miscalibrated profile cannot inflate it). No split → whole ride in the zone of its average HR; no HR at all → zone by power IF (`zoneFromIntensity()`), else Z2. HR dropout (`hrGapMinutes()`: split < 90% of ride and ≥ 10 min missing) fills the gap the same way; the backend mirrors this (`hr-dropout=N`).
 - Fitness/Fatigue = EWMA over 42/7 days from the first stored ride. **Form = yesterday's fitness − yesterday's fatigue**, labelled by intervals.icu bands as % of fitness (`FORM_BANDS`, also used by the help text). "Early days" before 42 days of history; at ≤2 rides/week the outer bands are renamed (`LOW_VOLUME_LABELS`).
-- One chart (`TrendChart.vue`): fitness/fatigue lines over weekly stacked zone bars in **average daily load** (same unit as the lines, one y-axis). Form is the shaded gap between the lines. Feel and Plan rows under it. Click a series to hide it (persisted in `trend_hidden`); range (3M/6M/1Y/Custom), table toggle and fold are persisted too. The header's three numbers always show today.
+- One chart (`TrendChart.vue`): fitness/fatigue lines over weekly stacked zone bars in **average daily load** (same unit as the lines, one y-axis). Form is the shaded gap between the lines. Feel and Plan rows under it. Click a series to hide it (persisted in `trend_hidden`); range (3M/6M/1Y/Custom), table toggle and fold are persisted too. Range and table toggle sit in a toolbar on top of the chart (they change only the chart/table, so not in the header); the header holds today's three numbers, the Coach's view pill and the fold.
 - One data tooltip style for the whole app (`.trend-tooltip`, in `premium.css`). The card is `z-index: 2`. Elsewhere it is `components/ui/DataTip.vue` + `useDataTip()` (one shared, teleported instance that flips above its element when there is no room below); the route map's Leaflet tooltips carry the same markup inside a bare `.rp-tip` frame. Never a native `title` for data.
 - **Rides have an inline details block** (`ActivityItem.vue`), not hover tooltips: power, zones, HR warning, feeling, coach score. A ride with power gets a fourth stat on the card.
 
@@ -415,9 +415,10 @@ When no update is coming (paused, no plan yet, a synced free suggestion) the pan
 - `storeCoachView()` after a successful generation; a missing or empty `coachView` keeps the previous one. The
   block's data failing (`coachViewContext()` catches) never costs the plan.
 - **UI**: a labelled pill beside Fitness / Fatigue / Form **replaces the chart in place, at the chart's measured
-  height** (range and table buttons hide meanwhile; folding closes it). Three columns (Your progress / Going well /
+  height**, toolbar included (folding closes it). Three columns (Your progress / Going well /
   From here); "Show the figures" swaps the text for the ride figures (three columns, "Last 6 weeks" against the
-  dated period before) in the same space.
+  dated period before) in the same space. Both are laid out in one grid cell (the hidden one invisible), so
+  switching never changes the height, also when the view opened without a measured chart height (card folded).
 - **"How am I doing", not a restatement**: the card already shows today's numbers and form word, so the rules
   forbid repeating them. Insight comes from development: base 1, 3 and 6 months back, % of the year's best,
   last 6 weeks vs the 182 days before (`periodStats()`, `RECENT_DAYS` 42 = fitness's window), incl. speed at heart

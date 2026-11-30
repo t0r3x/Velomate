@@ -8,28 +8,32 @@
     </div>
 
     <template v-if="review">
-      <!-- The coach's words or the figures behind them, in the same space. -->
-      <div v-if="!showFigures" class="trend-coach-body">
-        <h3 class="trend-coach-headline">{{ review.headline }}</h3>
-        <div class="trend-coach-cols">
-          <div v-for="part in parts" :key="part.label" class="trend-coach-col">
-            <span class="trend-coach-col-label">{{ part.label }}</span>
-            <p class="trend-coach-text">{{ part.text }}</p>
+      <!-- The coach's words or the figures behind them, in the same space: both are always laid out
+           on top of each other (the hidden one invisible), so the panel is as tall as the taller of
+           the two and switching never changes its height. -->
+      <div class="trend-coach-stack">
+        <div class="trend-coach-body" :class="{ 'is-hidden': showFigures }" :aria-hidden="showFigures" :inert="showFigures || undefined">
+          <h3 class="trend-coach-headline">{{ review.headline }}</h3>
+          <div class="trend-coach-cols">
+            <div v-for="part in parts" :key="part.label" class="trend-coach-col">
+              <span class="trend-coach-col-label">{{ part.label }}</span>
+              <p class="trend-coach-text">{{ part.text }}</p>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div v-else class="trend-coach-body">
-        <div class="trend-coach-fig-cols">
-          <div v-for="block in figureBlocks" :key="block.key" class="trend-coach-figures">
-            <span></span>
-            <span class="trend-coach-fig-head">{{ block.now }}</span>
-            <span class="trend-coach-fig-head">{{ block.before }}</span>
-            <template v-for="f in block.rows" :key="f.label">
-              <span class="trend-coach-fig-label">{{ f.label }}</span>
-              <span class="trend-coach-fig-value">{{ f.recent }}</span>
-              <span class="trend-coach-fig-value is-before">{{ f.baseline }}</span>
-            </template>
+        <div class="trend-coach-body" :class="{ 'is-hidden': !showFigures }" :aria-hidden="!showFigures" :inert="!showFigures || undefined">
+          <div class="trend-coach-fig-cols">
+            <div v-for="block in figureBlocks" :key="block.key" class="trend-coach-figures">
+              <span></span>
+              <span class="trend-coach-fig-head">{{ block.now }}</span>
+              <span class="trend-coach-fig-head">{{ block.before }}</span>
+              <template v-for="f in block.rows" :key="f.label">
+                <span class="trend-coach-fig-label">{{ f.label }}</span>
+                <span class="trend-coach-fig-value">{{ f.recent }}</span>
+                <span class="trend-coach-fig-value is-before">{{ f.baseline }}</span>
+              </template>
+            </div>
           </div>
         </div>
       </div>
@@ -165,9 +169,18 @@ onMounted(() => { store.fetch() })
 }
 .trend-coach-eyebrow i { color: var(--primary-color); letter-spacing: 0; }
 
+/* Text and figures share one grid cell: the panel takes the taller of the two. */
+.trend-coach-stack {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.trend-coach-body.is-hidden { visibility: hidden; }
+
 /* The part that scrolls when the text or the figures are taller than the chart was. */
 .trend-coach-body {
-  flex: 1;
+  grid-area: 1 / 1;
   min-height: 0;
   overflow-y: auto;
   display: flex;
