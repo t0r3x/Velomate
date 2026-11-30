@@ -7,11 +7,7 @@
       </button>
     </div>
 
-    <div v-if="store.generating" class="trend-coach-busy" role="status">
-      <i class="fa-solid fa-spinner fa-spin"></i>The coach is looking at your trend…
-    </div>
-
-    <template v-else-if="review">
+    <template v-if="review">
       <!-- The coach's words or the figures behind them, in the same space. -->
       <div v-if="!showFigures" class="trend-coach-body">
         <h3 class="trend-coach-headline">{{ review.headline }}</h3>
@@ -43,45 +39,71 @@
           {{ showFigures ? "Back to the coach's view" : 'Show the figures' }}
         </button>
         <span class="trend-coach-meta">
-          {{ timeAgo(review.generatedAt) }}<template v-if="newRides > 0"> · {{ newRides }} new {{ newRides === 1 ? 'ride' : 'rides' }} since</template>
+          <template v-if="updating"><i class="fa-solid fa-spinner fa-spin"></i> Updating with your {{ planWord }}</template>
+          <template v-else>Written with your {{ planWord }} {{ timeAgo(review.generatedAt) }}<template v-if="waiting"> · {{ waiting.meta }}</template></template>
         </span>
-        <button class="btn btn-secondary btn-sm" :disabled="!trend" @click="ask">Ask again</button>
       </div>
     </template>
 
     <div v-else class="trend-coach-empty">
       <h3 class="trend-coach-headline">How am I doing?</h3>
-      <p>The coach tells you how you are doing as a rider: what is improving, what is working and where it is heading. Uses one AI request.</p>
-      <button class="btn btn-secondary btn-sm" :disabled="!trend" @click="ask">Ask the coach</button>
+      <p>
+        The coach tells you how you are doing as a rider: what is improving, what is working and where
+        it is heading. It is written with your {{ planWord }}, so {{ waiting?.empty ?? 'it arrives with the next update' }}.
+      </p>
+      <span v-if="updating" class="trend-coach-meta"><i class="fa-solid fa-spinner fa-spin"></i> Updating with your {{ planWord }}</span>
     </div>
-
-    <p v-if="store.error && !store.generating" class="trend-coach-error" role="alert">
-      <i class="fa-solid fa-triangle-exclamation"></i>{{ store.error }}
-    </p>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useReviewStore } from '@/stores/review.store'
+import { useRecommendationStore } from '@/stores/recommendation.store'
+import { useFreeTrainingStore } from '@/stores/freeTraining.store'
+import { useSettingsStore } from '@/stores/settings.store'
 import { useTimeAgo } from '@/composables/useTimeAgo'
-import type { TrendSnapshot } from '@/types'
 
 /**
- * The coach's view on the Trend card: where your form is, which way it is heading and what is
- * going well, as a few encouraging sentences. The card passes its own numbers (`trend`), so the
- * coach speaks about the form you see; the backend's figures are one click away.
- * The last view is kept server-side: opening this costs nothing until you ask again.
+ * The coach's view on the Trend card: how you are doing as a rider over the months, as a few
+ * encouraging sentences, with the backend's figures one click away.
+ *
+ * The coach writes it in the same call as the plan (or free suggestion), so there is no button:
+ * it is read again whenever the active mode's plan has been updated.
  */
-const props = defineProps<{ trend: TrendSnapshot | null }>()
 const emit = defineEmits<{ close: [] }>()
 
 const store = useReviewStore()
+const recStore = useRecommendationStore()
+const freeStore = useFreeTrainingStore()
+const settingsStore = useSettingsStore()
 const { timeAgo } = useTimeAgo()
+
+/** The active mode's plan: when it changes, so may the view; while it is being made, so is the view. */
+const planStamp = computed(() =>
+  settingsStore.freeTrainingMode ? freeStore.suggestion?.generatedAt : recStore.recommendation?.generatedAt)
+const updating = computed(() =>
+  settingsStore.freeTrainingMode ? freeStore.isRegenerating : recStore.isRegenerating)
+watch(planStamp, (now, before) => { if (now && now !== before) store.fetch() })
+
+const planWord = computed(() => (settingsStore.freeTrainingMode ? 'suggestion' : 'plan'))
+/**
+ * When no update is coming soon, say what brings the next one: nothing writes the view while
+ * training is paused or before the first plan, and a synced free suggestion is only replaced
+ * after its ride.
+ */
+const waiting = computed<{ empty: string; meta: string } | null>(() => {
+  const free = settingsStore.freeTrainingMode
+  const state = free ? freeStore.state : recStore.state
+  if (state === 'paused') return { empty: 'it arrives when you resume training', meta: 'updates when you resume training' }
+  if (state === 'no-plan' || state === 'no-suggestion')
+    return { empty: `it arrives with your first ${planWord.value}`, meta: `updates with your next ${planWord.value}` }
+  if (free && freeStore.isSynced) return { empty: 'it arrives after you ride this workout', meta: 'updates after your next ride' }
+  return null
+})
 
 const showFigures = ref(false)
 const review   = computed(() => store.state?.review ?? null)
-const newRides = computed(() => store.state?.newRides ?? 0)
 /** Rows of the card's own numbers in reviews written before they were left out: already on screen. */
 const TREND_LABELS = ['Fitness', 'Fatigue', 'Form']
 const shortDate = (date: string) => {
@@ -110,12 +132,6 @@ const parts = computed(() => [
 ].filter(p => p.text))
 
 onMounted(() => { store.fetch() })
-
-function ask() {
-  if (!props.trend) return
-  showFigures.value = false
-  store.generate(props.trend)
-}
 </script>
 
 <style scoped>
@@ -157,15 +173,6 @@ function ask() {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-}
-
-.trend-coach-busy {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  padding: 0.5rem 0;
-  font-size: 0.85rem;
-  color: var(--text-secondary);
 }
 
 .trend-coach-headline {
@@ -248,7 +255,6 @@ function ask() {
   align-items: flex-start;
   gap: 0.6rem;
 }
-.trend-coach-empty .btn { margin-top: 0.25rem; }
 .trend-coach-empty p {
   margin: 0;
   max-width: 60ch;
@@ -257,15 +263,6 @@ function ask() {
   color: var(--text-secondary);
 }
 
-.trend-coach-error {
-  display: flex;
-  align-items: baseline;
-  gap: 0.5rem;
-  margin: 0;
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-}
-.trend-coach-error i { color: #f59e0b; } /* the amber of the app's other warnings */
 
 @media (max-width: 900px) {
   .trend-coach-cols,

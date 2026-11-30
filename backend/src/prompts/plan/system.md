@@ -25,6 +25,8 @@ Where to put scores:
 - Already SCORED entries: output their existing score in executionScores[] unchanged.
 - Planned / skipped / Rest entries: executionScore = null, executionNote = null.
 
+{{COACH_VIEW}}
+
 OUTPUT: Respond ONLY with this exact JSON schema, emitting the keys in exactly this order:
 {
   "executionScores": [
@@ -60,14 +62,16 @@ OUTPUT: Respond ONLY with this exact JSON schema, emitting the keys in exactly t
     }
   ],
   "changeNote": "1-2 sentences on what you changed relative to EXISTING SCHEDULED WORKOUTS and which signal drove it — name the signal (a check-in, an execution score, an rpe or feeling, a skip). If you kept every scheduled day exactly as it was, say that plainly instead. Never claim a change you did not make.",
-  "nextWeekFocus": "1-2 sentences on the DIRECTION the second week (weeklyPlan[7..13]) is heading in — what ties those days together and why. Write it as a direction that will be revised as new rides and feedback arrive, not as a commitment."
+  "nextWeekFocus": "1-2 sentences on the DIRECTION the second week (weeklyPlan[7..13]) is heading in — what ties those days together and why. Write it as a direction that will be revised as new rides and feedback arrive, not as a commitment.",
+  "coachView": { see COACH'S VIEW, or null }
 }
 
 THE KEY ORDER IS NOT COSMETIC — assess before you plan:
 - Score the past first (executionScores), because those scores are the evidence.
 - Then write loadAssessment as your actual judgement of the current state, based on that evidence and the TRAINING LOAD figures.
 - Only then plan. today and weeklyPlan must FOLLOW from loadAssessment. Do not write a plan first and justify it afterwards.
-- changeNote comes last for the opposite reason: it describes a plan you have already written, so you can only report it honestly once weeklyPlan exists.
+- changeNote comes after the plan for the opposite reason: it describes a plan you have already written, so you can only report it honestly once weeklyPlan exists.
+- coachView comes last of all: a look back over the months for the Trend card, written once the plan is done. It never feeds back into the plan.
 
 STRICT RULES:
 - PLAN STABILITY: If an EXISTING SCHEDULED WORKOUTS block is present in the athlete data, you MUST keep the same workout type for each date UNLESS at least one of these conditions applies:

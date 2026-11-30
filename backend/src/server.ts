@@ -55,7 +55,7 @@ import {
   isSaneFtp, FTP_MIN, FTP_MAX,
 } from './services/power.service';
 import { getAgeProfile, getAge, setAgeFromAthlete, applyGarminBirthDate, isSaneAge, AGE_MIN, AGE_MAX } from './services/age.service';
-import { generateReview, getStoredReview, ridesSinceReview, isReviewInFlight, parseTrendSnapshot, ReviewError, MIN_REVIEW_RIDES } from './services/review.service';
+import { getStoredReview } from './services/review.service';
 import { UserHRProfile } from './types';
 import { localDate, localDateTime, normalizeStartTime, APP_NAME, fromRpe, fromFeeling } from './utils';
 import logger from './logger';
@@ -655,34 +655,11 @@ app.delete('/api/checkin', (_req: Request, res: Response) => {
 
 // ── Coach's view (Trend card) ─────────────────────────────────────────────────
 //
-// The athlete asks the coach where their form is, which way it is heading and what is going well.
-// Asked for, never automatic, and it changes nothing: not read by the plan or free-mode prompts.
-// The card sends its own fitness / fatigue / form (computed client-side). The last view is kept,
-// so reopening the panel costs no AI quota.
-
-const reviewState = () => ({
-  review:      getStoredReview(),
-  newRides:    ridesSinceReview(getStoredReview()),
-  minRides:    MIN_REVIEW_RIDES,
-  rideCount:   getStoredActivities().length,
-  generating:  isReviewInFlight(),
-});
+// "How am I doing?", written by the coach in the same call as the plan or free suggestion (see
+// review.service.ts). This only reads the last one; it changes with every regeneration.
 
 app.get('/api/review', (_req: Request, res: Response) => {
-  res.json(reviewState());
-});
-
-app.post('/api/review', async (req: Request, res: Response) => {
-  const trend = parseTrendSnapshot(req.body?.trend);
-  if (!trend) return res.status(400).json({ error: "trend must be the Trend card's fitness, fatigue and form." });
-  try {
-    await generateReview(trend);
-    res.json(reviewState());
-  } catch (err: any) {
-    if (err instanceof ReviewError) return res.status(err.status).json({ error: err.message });
-    logger.error(`[Review] ${err?.message ?? err}`);
-    res.status(500).json({ error: 'The review could not be written.' });
-  }
+  res.json({ review: getStoredReview() });
 });
 
 // ── Activity feedback (RPE / feeling) ─────────────────────────────────────────

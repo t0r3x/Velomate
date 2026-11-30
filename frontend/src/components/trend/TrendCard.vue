@@ -69,10 +69,10 @@
 
           <dt><i class="fa-solid fa-comments"></i>Coach's view</dt>
           <dd>
-            <i class="fa-solid fa-comments"></i> asks the AI coach how you are doing as a rider: what is
-            improving, what is working and where it is heading, from your last six weeks of rides against
-            the months before and your fitness over the past year. For this, and only this, the coach gets the numbers on this card.
-            The last view is kept; asking again uses one AI request. It never changes your plan.
+            How you are doing as a rider, in the coach's words: what is improving, what is working and where
+            it is heading, from your last six weeks of rides against the months before and your base over the
+            past year. The coach writes it with every plan update, so it costs nothing extra and stays current.
+            It takes the chart's place while open; <em>Show the figures</em> shows the numbers behind it.
           </dd>
 
           <dt>Showing and hiding</dt>
@@ -158,7 +158,6 @@
     <!-- The coach's view takes the chart's place, at the chart's height, so the card never grows. -->
     <TrendCoachView
       v-if="coachOpen && today"
-      :trend="coachTrend"
       :style="coachHeight ? { height: `${coachHeight}px` } : undefined"
       @close="coachOpen = false"
     />
@@ -288,7 +287,7 @@ import { getCheckinsSince } from '@/api/client'
 import { useCheckinStore }        from '@/stores/checkin.store'
 import { useRecommendationStore } from '@/stores/recommendation.store'
 import { useFreeTrainingStore }   from '@/stores/freeTraining.store'
-import type { DailyCheckin, TrendRange, TrendSnapshot } from '@/types'
+import type { DailyCheckin, TrendRange } from '@/types'
 import TrendChart from './TrendChart.vue'
 import HelpPopover from '@/components/ui/HelpPopover.vue'
 import TrendCoachView from './TrendCoachView.vue'
@@ -399,8 +398,8 @@ const formWord = computed(() =>
   today.value ? formLabel(today.value.form, today.value.fitness, today.value.ridesPerWeek, today.value.historyDays) : ''
 )
 
-// The coach's view gets this card's own numbers, so it speaks about the form shown here (and only
-// for that view: the plan never sees them). Today and 1, 2, 4 and 6 weeks back.
+// The coach's view: written with the plan, from this card's own numbers (computed again in the
+// backend, ride-metrics.ts mirrors trainingLoad.ts). It takes the chart's place while open.
 const coachOpen = ref(false)
 const bodyEl = ref<HTMLElement | null>(null)
 /** The chart's height when the view opened (null while collapsed: the view then takes what it needs). */
@@ -411,19 +410,6 @@ function toggleCoach() {
 }
 const coachAvailable = computed(() => settingsStore.geminiConfigured && activitiesStore.activities.length >= 3)
 const coachTitle = computed(() => (coachAvailable.value ? "Coach's view" : "Add an AI key and a few rides for the coach's view"))
-const coachTrend = computed<TrendSnapshot | null>(() => {
-  const d = daily.value
-  if (!today.value) return null
-  const points = [0, 7, 14, 28, 42, 91, 182].flatMap(daysAgo => {
-    const p = d[d.length - 1 - daysAgo]
-    return p ? [{ daysAgo, fitness: p.fitness, fatigue: p.fatigue, form: p.form, label: formLabel(p.form, p.fitness, p.ridesPerWeek, p.historyDays) }] : []
-  })
-  // The year's best fitness, for "the fittest you have been since…".
-  const year = d.slice(-365)
-  const best = year.reduce((b, p, i) => (p.fitness > b.fitness ? { fitness: p.fitness, i } : b), { fitness: -1, i: -1 })
-  const peak = best.i >= 0 ? { fitness: best.fitness, daysAgo: year.length - 1 - best.i } : null
-  return { points, meaning: formExplanation(formWord.value), ridesPerWeek: today.value.ridesPerWeek, peak }
-})
 
 const rangePoints = computed(() => {
   if (range.value === 'custom') {

@@ -1,18 +1,16 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { getRideReview, postRideReview } from '@/api/client'
-import type { RideReviewState, TrendSnapshot } from '@/types'
+import { getRideReview } from '@/api/client'
+import type { RideReviewState } from '@/types'
 
 /**
- * The coach's view on the Trend card: where your form is, which way it is heading, what is going well.
+ * The coach's view on the Trend card: how you are doing as a rider over the months.
  *
- * Asked for by the athlete and kept by the backend, so opening the panel shows the last view
- * without spending AI quota. It changes nothing about the plan.
+ * Written by the coach in the same call as the plan (or free suggestion), so there is nothing to
+ * ask for: this only reads the last one, again whenever the plan has been updated.
  */
 export const useReviewStore = defineStore('review', () => {
-  const state      = ref<RideReviewState | null>(null)
-  const generating = ref(false)
-  const error      = ref<string | null>(null)
+  const state = ref<RideReviewState | null>(null)
 
   async function fetch() {
     try {
@@ -22,17 +20,5 @@ export const useReviewStore = defineStore('review', () => {
     }
   }
 
-  async function generate(trend: TrendSnapshot) {
-    generating.value = true
-    error.value = null
-    try {
-      state.value = await postRideReview(trend)
-    } catch (err: any) {
-      error.value = err?.details ?? 'Could not reach the backend.'
-    } finally {
-      generating.value = false
-    }
-  }
-
-  return { state, generating, error, fetch, generate }
+  return { state, fetch }
 })

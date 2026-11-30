@@ -52,6 +52,8 @@ interface AthleteResult {
   ridesCount:    number;
   analysis:      any;
   recommendation: any;
+  /** The Coach's view written with the plan; absent in results from before it existed. */
+  coachView?: { headline: string; progress: string; goingWell: string; ahead: string } | null;
   /** Route planner checks (route-checks.ts); absent in results from before they existed. */
   routePlanner?: { session: any; effort: any; checks: Array<{ label: string; status: string; detail: string }>; error?: string } | null;
 }
@@ -299,6 +301,14 @@ function athleteSection(r: AthleteResult): string {
       <span style="color:#555">${(loadAssessment.insight || '').replace(/</g, '&lt;')}</span>
     </div>` : '';
 
+  const esc = (t: string) => (t || '').replace(/</g, '&lt;');
+  const cv = r.coachView;
+  const coachHtml = r.coachView === undefined ? '' : `
+    <div style="margin-top:12px;padding:10px 14px;background:#f5f3ff;border-left:3px solid #7c6fd6;border-radius:6px;font-size:13px">
+      <strong>Coach's view:</strong> ${cv ? `<em>${esc(cv.headline)}</em><br>
+      <span style="color:#555">${esc(cv.progress)}<br>${esc(cv.goingWell)}<br>${esc(cv.ahead)}</span>` : '<span style="color:#a00">none written</span>'}
+    </div>`;
+
   const phase = r.trainingPhase || 'unknown';
 
   return `
@@ -332,6 +342,7 @@ function athleteSection(r: AthleteResult): string {
         <tbody>${planEntries.map(planRow).join('')}</tbody>
       </table>
       ${loadHtml}
+      ${coachHtml}
       ${evaluationHtml(evaluate(r))}
       ${routePlannerHtml(r)}
     </div>

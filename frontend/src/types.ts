@@ -512,18 +512,4 @@ export interface RideReview {
 
 export interface RideReviewState {
   review: RideReview | null
-  /** Rides stored since the view was written. */
-  newRides: number
-  minRides: number
-  rideCount: number
-  generating: boolean
-}
-
-/** The Trend card's own numbers, sent with the request so the coach talks about the form you see. */
-export interface TrendSnapshot {
-  points: { daysAgo: number; fitness: number; fatigue: number; form: number; label: string }[]
-  meaning: string
-  ridesPerWeek: number
-  /** Highest fitness of the last year, and how long ago. */
-  peak: { fitness: number; daysAgo: number } | null
 }

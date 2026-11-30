@@ -1,98 +1,52 @@
 import {
-  getStoredActivities, getStoredProfile, getStoredAnalysis, getStoredRecommendation,
-  getFreeSuggestionHistory, getCheckinsSince, getSetting, setSetting
+  getStoredActivities, getStoredProfile, getStoredAnalysis, getCheckinsSince, getSetting, setSetting
 } from './database.service';
-import {
-  generateJson, getGeminiKey, formatActivityLines, shapeRidesForPrompt, parseZones, hrGapMinutes,
-  bestRidePerDate, buildHrCalibrationLines, buildPowerProfileLines, buildAgeLine, isFreeTrainingMode
-} from './gemini.service';
+import { parseZones, hrGapMinutes, buildDailySeries, formLabel, DayPoint } from './ride-metrics';
 import { getFtp, intensityFactor } from './power.service';
+import { loadProfile } from './profile.service';
 import { localDate, toRpe, toFeeling } from '../utils';
-import { loadPrompt, renderPrompt } from '../prompts/loader';
+import { renderPrompt } from '../prompts/loader';
 import logger from '../logger';
 
 /**
- * The coach's view on the Trend card: where the athlete's form is, which way it is heading and what
- * is going well, in a few warm, motivating sentences.
+ * The Coach's view on the Trend card: how the athlete is doing as a rider, written by the coach in
+ * the SAME call that makes the plan (or the free suggestion), as its last output key `coachView`.
+ * No extra AI request, and it follows every regeneration: daily, after a ride, a rating or a check-in.
  *
- * Asked for by the athlete (Trend card → Coach's view), never automatic, and it changes nothing: not
- * the plan, not the free suggestion, and nothing it says reaches either prompt.
+ * This module builds the COACH'S VIEW DATA block for that call and stores the answer:
+ * - FITNESS OVER TIME: the Trend card's fitness, computed here (ride-metrics.ts mirrors the card),
+ *   sent as percentages only (no form word, see trendLines()). The index numbers themselves never reach the model:
+ *   with them in the prompt it kept writing "to reach 48", which tells the athlete nothing.
+ * - COMPARISON: the last six weeks (fitness's own window) against the 182 days before, computed
+ *   here (the AI decides, code computes) and stored with the view for "Show the figures".
  *
- * The Trend card's fitness / fatigue / form are computed client-side (utils/trainingLoad.ts) and are
- * otherwise never sent to the AI. Here they are, on purpose: the coach has to speak about the form the
- * athlete sees, so the card sends its own numbers and band words (parseTrendSnapshot() checks them).
- * The ride figures are computed here (the AI decides, code computes) and returned with the review,
- * behind "Show the figures", so every sentence can be checked.
- *
- * One review is kept (settings key `ride_review`), so reopening the panel costs no AI quota.
+ * One view is kept (settings key `ride_review`). A generation whose answer has no usable coachView
+ * leaves the previous one in place.
  */
 
 /** The recent period: the six weeks fitness is measured over. */
 export const RECENT_DAYS = 42;
-/** Fewer rides than this and there is nothing to review. */
+/** Fewer rides than this and there is nothing to look back on. */
 export const MIN_REVIEW_RIDES = 3;
 /** How far before the recent period the comparison reaches. */
 const BASELINE_DAYS = 182;
-/** Below this many rides the baseline is said to be too small to compare against. */
+/** Below this many rides the comparison is said to be too small. */
 const MIN_BASELINE_RIDES = 3;
-/** Check-in lines in the prompt, newest first. */
-const MAX_CHECKIN_LINES = 30;
-/** Someone is watching: each model with a successor gets this long. */
-const REVIEW_STEP_MS = 60_000;
 
 const SETTING_KEY = 'ride_review';
 
 /** Groups of figures, in the order the comparison lists them. */
 type FigureGroup = 'volume' | 'intensity' | 'consistency' | 'execution' | 'feel' | 'power';
 
-/** `trend`: the card's numbers, today against six weeks ago. `rides`: the last six weeks against the months before. */
+/** The last six weeks against the months before; `group` is always 'rides' now (older views had 'trend' rows). */
 export interface ReviewFigure { label: string; recent: string; baseline: string; group?: 'trend' | 'rides' }
 export interface ReviewPeriod { from: string; to: string; days: number; rides: number }
-
-/** The Trend card's numbers on the days the coach looks at: today, 1, 2, 4 and 6 weeks, 3 and 6 months back. */
-export const TREND_DAYS_AGO = [0, 7, 14, 28, 42, 91, 182] as const;
-export interface TrendPoint { daysAgo: number; fitness: number; fatigue: number; form: number; label: string }
-export interface TrendSnapshot {
-  points: TrendPoint[];
-  /** The card's own explanation of today's form word (formExplanation()). */
-  meaning: string;
-  ridesPerWeek: number;
-  /** Highest fitness of the last year, and how long ago: "the fittest you have been since…". */
-  peak: { fitness: number; daysAgo: number } | null;
-}
-/** Every word formLabel() can give: FORM_BANDS, LOW_VOLUME_LABELS, EARLY_DAYS and "No base yet". */
-const FORM_WORDS = ['Transition', 'Fresh', 'Neutral', 'Building', 'Overreaching', 'Recovering', 'Rested', 'Early days', 'No base yet'];
-
-/** The card's snapshot, checked: numbers in range, words from the card's own list. Null when unusable. */
-export const parseTrendSnapshot = (raw: any): TrendSnapshot | null => {
-  const num = (v: any, min: number, max: number): number | null =>
-    typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? Math.round(v * 10) / 10 : null;
-  if (!raw || !Array.isArray(raw.points)) return null;
-  const points: TrendPoint[] = [];
-  for (const p of raw.points) {
-    const daysAgo = num(p?.daysAgo, 0, 400);
-    const fitness = num(p?.fitness, 0, 2000);
-    const fatigue = num(p?.fatigue, 0, 2000);
-    const form = num(p?.form, -2000, 2000);
-    if (daysAgo == null || fitness == null || fatigue == null || form == null || !FORM_WORDS.includes(p?.label)) return null;
-    if (!(TREND_DAYS_AGO as readonly number[]).includes(daysAgo)) return null;
-    points.push({ daysAgo, fitness, fatigue, form, label: p.label });
-  }
-  if (!points.some(p => p.daysAgo === 0)) return null;
-  const ridesPerWeek = num(raw.ridesPerWeek, 0, 50);
-  if (ridesPerWeek == null) return null;
-  const meaning = typeof raw.meaning === 'string' ? raw.meaning.replace(/[\r\n"]+/g, ' ').trim().slice(0, 240) : '';
-  const peakFitness = num(raw.peak?.fitness, 0, 2000);
-  const peakAgo = num(raw.peak?.daysAgo, 0, 400);
-  const peak = peakFitness != null && peakAgo != null ? { fitness: peakFitness, daysAgo: Math.round(peakAgo) } : null;
-  return { points: points.sort((a, b) => a.daysAgo - b.daysAgo), meaning, ridesPerWeek, peak };
-};
 
 /** A headline and three short paragraphs; the figures behind them are code's, shown when asked for. */
 export interface RideReview {
   generatedAt: string;
   model: string | null;
-  /** Start of the newest ride the review saw, to count the rides since. */
+  /** Start of the newest ride the view saw, to count the rides since. */
   newestRideStart: string;
   recent: ReviewPeriod;
   baseline: ReviewPeriod | null;
@@ -103,10 +57,6 @@ export interface RideReview {
   /** Looking ahead: encouragement and the one thing that would help most. */
   ahead: string;
   figures: ReviewFigure[];
-}
-
-export class ReviewError extends Error {
-  constructor(public status: number, message: string) { super(message); }
 }
 
 // ── Dates ────────────────────────────────────────────────────────────────────
@@ -264,105 +214,59 @@ const groupsFor = (r: PeriodStats, b: PeriodStats | null): FigureGroup[] => {
   return keys;
 };
 
-// ── Prompt ───────────────────────────────────────────────────────────────────
-
-const REVIEW_SYSTEM_INSTRUCTION = renderPrompt('review/system', {
-  ACTIVITY_DATA_NOTES: loadPrompt('shared/activity-data-notes'),
-});
-
-const FEELING_WORDS: Record<number, string> = { 1: 'exhausted', 2: 'tired', 3: 'normal', 4: 'good', 5: 'strong' };
-
-const periodLabel = (p: ReviewPeriod, what: string): string =>
-  `${what}: ${p.rides} ride${p.rides === 1 ? '' : 's'} from ${p.from} to ${p.to} (${p.days} days)`;
-
-/** Plan days (or free suggestions) in the recent period and what became of them. Empty when none. */
-const followThroughBlock = (from: string, today: string): string => {
-  if (isFreeTrainingMode()) {
-    const counts: Record<string, number> = {};
-    for (const s of getFreeSuggestionHistory(50)) {
-      if (s.generatedAt.slice(0, 10) < from || s.status === 'open' || s.status === 'synced') continue;
-      counts[s.status] = (counts[s.status] ?? 0) + 1;
-    }
-    const parts = Object.entries(counts).map(([k, v]) => `${v} ${k}`);
-    return parts.length
-      ? `FOLLOW-THROUGH (free training suggestions made in the recent period: completed = ridden, dismissed = rejected or synced and never ridden, superseded = the athlete asked for another, expired = replaced automatically): ${parts.join(', ')}\n\n`
-      : '';
-  }
-  const plan: any[] = getStoredRecommendation()?.weeklyPlan ?? [];
-  const past = plan.filter(e => e?.date >= from && e.date < today && e.type !== 'Rest');
-  if (past.length === 0) return '';
-  const counts: Record<string, number> = {};
-  for (const e of past) counts[e.status] = (counts[e.status] ?? 0) + 1;
-  const first = past.map(e => e.date).sort()[0];
-  return `FOLLOW-THROUGH (planned training days from ${first} to yesterday, Rest days left out; the stored plan keeps only the last 14 days; auto-skipped = no ride that day, skipped = the athlete skipped it): ${Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(', ')}\n\n`;
-};
-
-const checkinBlock = (from: string, checkins: { date: string; feeling: number; note: string | null }[]): string => {
-  const recent = checkins.filter(c => c.date >= from).sort((a, b) => b.date.localeCompare(a.date)).slice(0, MAX_CHECKIN_LINES);
-  if (recent.length === 0) return '';
-  const lines = recent.map(c => `- ${c.date}: ${c.feeling}/5 ${FEELING_WORDS[c.feeling] ?? ''}${c.note ? ` "${c.note.replace(/"/g, "'")}"` : ''}`);
-  return `DAILY CHECK-INS in the recent period (self-reported, independent of any ride, newest first):\n${lines.join('\n')}\n\n`;
-};
-
-// ── Generation ───────────────────────────────────────────────────────────────
-
-let inFlight: Promise<RideReview> | null = null;
-
-export const isReviewInFlight = (): boolean => inFlight !== null;
-
-export const getStoredReview = (): RideReview | null => {
-  const raw = getSetting(SETTING_KEY);
-  if (!raw) return null;
-  try {
-    const review = JSON.parse(raw);
-    // A review in an earlier format (per ride count, bullets) is not shown: asking again replaces it.
-    return typeof review?.progress === 'string' ? review as RideReview : null;
-  } catch { return null; }
-};
-
-/** Rides stored after the newest ride the review saw. */
-export const ridesSinceReview = (review: RideReview | null): number =>
-  review ? getStoredActivities().filter(a => a.startTime && String(a.startTime) > review.newestRideStart).length : 0;
-
-/** Single-flight: a second request joins the running one. */
-export const generateReview = (trend: TrendSnapshot): Promise<RideReview> => {
-  if (inFlight) return inFlight;
-  inFlight = runReview(trend).finally(() => { inFlight = null; });
-  return inFlight;
-};
+// ── The block for the plan / free prompt ──────────────────────────────────────
 
 const signed = (n: number): string => (n > 0 ? `+${Math.round(n)}` : `${Math.round(n)}`);
 
+/** What generation needs from here: the prompt block, and what to store with the answer. */
+export interface CoachViewContext {
+  block: string;
+  figures: ReviewFigure[];
+  recent: ReviewPeriod;
+  baseline: ReviewPeriod | null;
+  newestRideStart: string;
+  formToday: string;
+}
+
 /**
- * The Trend card as prompt lines, in percentages and words only. The card's index numbers (48, -50)
- * mean nothing to the athlete in a sentence, and a number the model never sees is one it cannot
- * quote: every attempt to have it put them in brackets still left "to reach 48" in the text.
+ * The trend as prompt lines: percentages only, never the card's index numbers. Today's form word
+ * is left out on purpose: this block sits in the plan's own prompt, and the card's advice for a
+ * form band ("Recovery comes first") would be a back-off signal outside READINESS. The view is
+ * not meant to repeat it anyway.
  */
-const trendBlock = (t: TrendSnapshot): string => {
-  const when = (d: number) => (d >= 91 ? `${Math.round(d / 30.4)} months ago` : `${d / 7} week${d === 7 ? '' : 's'} ago`);
-  const today = t.points[0];
+const trendLines = (series: DayPoint[]): string => {
+  const today = series[series.length - 1];
+  const at = (daysAgo: number): DayPoint | null => series[series.length - 1 - daysAgo] ?? null;
   const pct = (then: number): string => {
     if (then < 1) return 'no base yet then';
     const p = Math.round(((today.fitness - then) / then) * 100);
     return p === 0 ? 'the same base as then' : `${Math.abs(p)}% ${p > 0 ? 'more' : 'less'} base than then`;
   };
-  const at = (d: number) => t.points.find(p => p.daysAgo === d);
+  const year = series.slice(-365);
+  const best = year.reduce((b, p, i) => (p.fitness > b.fitness ? { fitness: p.fitness, i } : b), { fitness: -1, i: -1 });
   const month = at(28);
   return [
-    month ? `- CHANGE IN BASE OVER THE LAST MONTH: ${pct(month.fitness)}` : null,
-    ...[91, 182].map(at).filter((p): p is TrendPoint => !!p).map(p => `- ${when(p.daysAgo)}: ${pct(p.fitness)}`),
-    t.peak ? `- Best base of the last year: ${t.peak.daysAgo === 0 ? 'today' : `${t.peak.daysAgo} days ago`}; today's base is ${Math.round((today.fitness / Math.max(1, t.peak.fitness)) * 100)}% of that best` : null,
-    `- Form today: ${today.label}${t.meaning ? ` (the card explains it as: "${t.meaning}")` : ''}`,
-    `- Rides per week over the last 4 weeks: ${t.ridesPerWeek.toFixed(1)}`,
+    month
+      ? `- CHANGE IN BASE OVER THE LAST MONTH: ${pct(month.fitness)}`
+      : '- CHANGE IN BASE OVER THE LAST MONTH: none yet, the stored rides do not reach a month back',
+    ...[91, 182].map(d => ({ d, p: at(d) })).filter(x => x.p).map(x => `- ${Math.round(x.d / 30.4)} months ago: ${pct(x.p!.fitness)}`),
+    best.i >= 0 && best.fitness >= 1
+      ? `- Best base of the last year: ${best.i === year.length - 1 ? 'today' : year.length - 2 === best.i ? 'yesterday' : `${year.length - 1 - best.i} days ago`}; today's base is ${Math.round((today.fitness / best.fitness) * 100)}% of that best`
+      : null,
+    `- Rides per week over the last 4 weeks: ${today.ridesPerWeek.toFixed(1)}`,
   ].filter(Boolean).join('\n');
 };
 
-const runReview = async (trend: TrendSnapshot): Promise<RideReview> => {
-  if (!getGeminiKey()) throw new ReviewError(400, 'Add an AI key first.');
-
+/**
+ * The COACH'S VIEW DATA block and what goes with it. `scoreOf` is the coach's score for a ride
+ * (the plan day or free suggestion it completed), passed in by gemini.service, which knows how a
+ * ride is matched. Null with fewer than MIN_REVIEW_RIDES rides: the block then says so and the
+ * model writes no view.
+ */
+export const buildCoachViewContext = (scoreOf: (a: any) => number | null): CoachViewContext | null => {
   const today = localDate();
   const all = getStoredActivities().filter(a => a.startTime);   // newest first
-  if (all.length < MIN_REVIEW_RIDES) throw new ReviewError(400, `There are only ${all.length} rides to look at; ${MIN_REVIEW_RIDES} is the least.`);
+  if (all.length < MIN_REVIEW_RIDES) return null;
 
   const recentFrom = addDays(today, -(RECENT_DAYS - 1));
   const recentRides = all.filter(a => dateOf(a) >= recentFrom);
@@ -372,27 +276,6 @@ const runReview = async (trend: TrendSnapshot): Promise<RideReview> => {
   const oldest = dateOf(all[all.length - 1]);
   const baselineFrom = [addDays(recentFrom, -BASELINE_DAYS), oldest].sort()[1];
 
-  // The coach's score per ride: the free suggestion it completed, or the plan day it completed
-  // (the ride bestRidePerDate() picks for that date, as classifyCompletedEntries() does).
-  const scores = new Map<string, number>();
-  for (const s of getFreeSuggestionHistory(50)) {
-    if (s.completedActivityId && s.executionScore != null) scores.set(String(s.completedActivityId), s.executionScore);
-  }
-  const plan: any[] = getStoredRecommendation()?.weeklyPlan ?? [];
-  const best = bestRidePerDate(all);
-  const typeOf = new Map<string, string>();
-  for (const e of plan) {
-    if (e?.status !== 'completed' || e.executionScore == null) continue;
-    const ride = best.get(e.date);
-    if (!ride) continue;
-    scores.set(String(ride.activityId), e.executionScore);
-    typeOf.set(String(ride.activityId), e.type);
-  }
-  for (const s of getFreeSuggestionHistory(50)) {
-    if (s.completedActivityId && s.executionScore != null) typeOf.set(String(s.completedActivityId), s.workoutType);
-  }
-  const scoreOf = (a: any): number | null => scores.get(String(a.activityId)) ?? null;
-
   const checkins = getCheckinsSince(baselineFrom);
   const r = periodStats(recentRides, recentFrom, today, scoreOf, checkins, today);
   const hasBaseline = baselineRides.length > 0 && baselineFrom <= baselineEnd;
@@ -401,84 +284,87 @@ const runReview = async (trend: TrendSnapshot): Promise<RideReview> => {
   const rideFigures = groupsFor(r, b).flatMap(k => figuresFor(k, r, b));
   // "last 6 weeks" / "before", not RECENT / BASELINE: the model repeated "baseline" to the athlete.
   const table = rideFigures.map(f => `- ${f.label}: last 6 weeks ${f.recent} | before ${f.baseline}`);
-  if (r.longest) table.push(`- Longest recent ride: ${r.longest.date}${b?.longest ? `; longest baseline ride: ${b.longest.date}` : ''}`);
+  if (r.longest) table.push(`- Longest ride of the last 6 weeks: ${r.longest.date}${b?.longest ? `; longest before: ${b.longest.date}` : ''}`);
   table.push(`- Days since the last ride: ${daysBetween(dateOf(all[0]), today)}`);
   // Said outright: without this the model praised "strong power" on a first power meter.
   if (r.power && !b?.power) table.push('- Power: there are no rides with power before the last six weeks, so power cannot show any change: do not call it a gain or strong.');
 
-  // "Show the figures": the ride figures only. The card's own numbers are already on screen.
-  const now = trend.points[0];
-  const figures: ReviewFigure[] = rideFigures.map(f => ({ ...f, group: 'rides' as const }));
-
   const baselineNote = !b
-    ? 'BEFORE: there are no stored rides before the last six weeks, so nothing to compare against: look at the last six weeks on their own.'
+    ? 'BEFORE: there are no stored rides before the last six weeks, so there is no comparison: write coachView about the last six weeks on their own.'
     : b.period.rides < MIN_BASELINE_RIDES
     ? `BEFORE is too small to compare against (${b.period.rides} ride${b.period.rides === 1 ? '' : 's'}). Compare only where the last six weeks settle it on their own.`
     : b.period.days < 42
     ? `BEFORE covers only ${b.period.days} days of stored history: a short comparison, say so where it matters.`
     : '';
 
-  const rideLines = recentRides.length === 0 ? '(no rides in the last six weeks)' : shapeRidesForPrompt(recentRides).map((shaped, i) => {
-    const a = recentRides[i];
-    const score = scoreOf(a);
-    const type = typeOf.get(String(a.activityId));
-    return formatActivityLines([shaped]) + (score != null ? ` | coach=${score}${type ? ` ${type}` : ''}` : '');
-  }).join('\n');
+  // The same profile as the card's (getActiveProfile(): DB, else config.json).
+  const profile = getStoredProfile() ?? loadProfile();
+  const maxHr = Math.max(Number(profile?.maxHr) || 0, Number(getStoredAnalysis()?.maxRecordedHr) || 0) || 190;
+  const series = buildDailySeries(all, maxHr, getFtp().ftp ?? null, today);
 
-  const goals = (getSetting('user_goals') || '').trim();
-  const profile = getStoredProfile();
-  const prompt = renderPrompt('review/request', {
-    TODAY:          today,
-    MODE:           isFreeTrainingMode() ? 'free training (one suggested workout at a time, no weekly plan)' : 'a rolling 14-day training plan',
-    ATHLETE_AGE:    buildAgeLine(),
-    GOALS:          goals ? `ATHLETE GOALS (their own words): "${goals.replace(/"/g, "'")}"\n\n` : '',
-    MAX_HR:         profile?.maxHr ?? 'unknown',
-    LTHR:           profile?.lthr ?? 'unknown',
-    HR_CALIBRATION: buildHrCalibrationLines(profile, getStoredAnalysis()),
-    POWER_PROFILE:  buildPowerProfileLines(),
-    TREND:          trendBlock(trend),
-    RECENT_LABEL:   periodLabel(r.period, 'LAST 6 WEEKS'),
-    BASELINE_LABEL: b ? periodLabel(b.period, 'BEFORE') : 'BEFORE: none',
+  const label = (p: ReviewPeriod, what: string): string =>
+    `${what}: ${p.rides} ride${p.rides === 1 ? '' : 's'} from ${p.from} to ${p.to} (${p.days} days)`;
+
+  const block = renderPrompt('shared/coach-view-data', {
+    TREND:          series.length ? trendLines(series) : '- (no rides stored)',
+    RECENT_LABEL:   label(r.period, 'LAST 6 WEEKS'),
+    BASELINE_LABEL: b ? label(b.period, 'BEFORE') : 'BEFORE: none',
     COMPARISON:     table.join('\n'),
-    BASELINE_NOTE:  baselineNote ? `${baselineNote}\n` : '',
-    FOLLOW_THROUGH: followThroughBlock(recentFrom, today),
-    CHECKINS:       checkinBlock(recentFrom, checkins),
-    RIDES:          rideLines,
+    BASELINE_NOTE:  baselineNote ? `\n${baselineNote}` : '',
   });
 
-  let model: string | null = null;
-  let answer: any;
-  try {
-    answer = await generateJson('Ride review', REVIEW_SYSTEM_INSTRUCTION, prompt, {
-      temperature: 0.4, maxOutputTokens: 8192, stepMs: REVIEW_STEP_MS, onModel: m => { model = m; }
-    });
-  } catch (err: any) {
-    const status = err?.response?.status;
-    logger.warn(`[Review] failed: ${status ?? ''} ${err?.message ?? err}`);
-    if (status === 429) throw new ReviewError(429, 'The AI quota is used up for now. Try again later.');
-    throw new ReviewError(502, 'The coach could not write a review just now. Try again in a moment.');
-  }
-
-  const text = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-  const headline = text(answer?.headline, 90);
-  const progress = text(answer?.progress, 450);
-  const goingWell = text(answer?.goingWell, 400);
-  const ahead = text(answer?.ahead, 300);
-  if (!headline && !progress && !goingWell) throw new ReviewError(502, "The coach's answer was empty. Try again in a moment.");
-
-  const review: RideReview = {
-    generatedAt: new Date().toISOString(),
-    model,
-    newestRideStart: String(all[0].startTime),
+  return {
+    block: `${block}\n\n`,
+    figures: rideFigures.map(f => ({ ...f, group: 'rides' as const })),
     recent: r.period,
     baseline: b?.period ?? null,
-    headline,
-    progress,
-    goingWell,
-    ahead,
-    figures
+    newestRideStart: String(all[0].startTime),
+    formToday: series.length ? `${signed(series[series.length - 1].form)} ${formLabel(series[series.length - 1])}` : 'n/a',
   };
-  setSetting(SETTING_KEY, JSON.stringify(review));
-  logger.info(`[Review] ${r.period.rides} rides in the last ${RECENT_DAYS} days (form ${signed(now.form)} ${now.label}) vs ${b ? `${b.period.rides} rides from ${b.period.from}` : 'no baseline'}: "${headline}"`);
-  return review;
+};
+
+/** A block that tells the model to leave coachView out, and why. */
+export const coachViewOffBlock = (why: string): string => `COACH'S VIEW DATA: none, ${why}. Set "coachView" to null.\n\n`;
+
+/** The block for an athlete with too few rides. */
+export const NO_COACH_VIEW_BLOCK = coachViewOffBlock(`fewer than ${MIN_REVIEW_RIDES} rides are stored, so there is nothing to look back on yet`);
+
+/**
+ * Store the coachView a generation returned. Anything unusable (missing, not an object, empty)
+ * leaves the previous view in place: a plan is not worth failing over its side note.
+ */
+export const storeCoachView = (raw: any, ctx: CoachViewContext | null, model: string | null): void => {
+  if (!ctx || !raw || typeof raw !== 'object') {
+    if (ctx) logger.warn('[Coach view] the answer had no coachView, keeping the previous one');
+    return;
+  }
+  const text = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const view: RideReview = {
+    generatedAt: new Date().toISOString(),
+    model,
+    newestRideStart: ctx.newestRideStart,
+    recent: ctx.recent,
+    baseline: ctx.baseline,
+    headline: text(raw.headline, 90),
+    progress: text(raw.progress, 450),
+    goingWell: text(raw.goingWell, 400),
+    ahead: text(raw.ahead, 300),
+    figures: ctx.figures,
+  };
+  if (!view.headline && !view.progress && !view.goingWell) {
+    logger.warn('[Coach view] the coachView was empty, keeping the previous one');
+    return;
+  }
+  setSetting(SETTING_KEY, JSON.stringify(view));
+  logger.info(`[Coach view] ${ctx.recent.rides} rides in the last ${RECENT_DAYS} days (form ${ctx.formToday}): "${view.headline}"`);
+};
+
+export const getStoredReview = (): RideReview | null => {
+  const raw = getSetting(SETTING_KEY);
+  if (!raw) return null;
+  try {
+    const review = JSON.parse(raw);
+    // A view in an earlier format (per ride count, bullets) is not shown: the next plan update replaces it.
+    return typeof review?.progress === 'string' ? review as RideReview : null;
+  } catch { return null; }
 };

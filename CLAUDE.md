@@ -36,11 +36,12 @@ velomate/
 │   │   ├── server.ts                  ← Express app + all API routes + runGeminiAutoCheck()
 │   │   ├── route-planner.router.ts    ← the route planner's router (/api/routes*), mounted by server.ts
 │   │   ├── types.ts / logger.ts / utils.ts (localDate(), APP_NAME)
-│   │   ├── prompts/                   ← ALL prompt text as .md files (shared/, plan/, free/, routes/, review/) + loader.ts
+│   │   ├── prompts/                   ← ALL prompt text as .md files (shared/, plan/, free/, routes/) + loader.ts
 │   │   └── services/
 │   │       ├── database.service.ts    ← SQLite CRUD (sync) + PlanEntry/WorkoutStep types
 │   │       ├── gemini.service.ts      ← Gemini API, prompt building, auto-skip detection, parseZones()
-│   │       ├── review.service.ts      ← Trend card "Coach's view": form, direction, what goes well
+│   │       ├── review.service.ts      ← Trend card "Coach's view": its prompt data block + storing the answer
+│   │       ├── ride-metrics.ts        ← parseZones, hrGapMinutes, fitness/fatigue/form (mirrors trainingLoad.ts)
 │   │       ├── activity.service.ts    ← Garmin activity fetch + mapping
 │   │       ├── garmin.service.ts / sso.service.ts ← OAuth2/session, SSO login + MFA
 │   │       ├── profile.service.ts     ← HR profile calc + config.json fallback
@@ -229,7 +230,7 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `ftp_watts` / `ftp_source` / `garmin_ftp` | FTP, `'garmin'` or `'manual'`, and Garmin's last value |
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | Age, same Garmin/manual pattern as FTP (`age.service.ts`). Prompt gets `ATHLETE: N years old` and the AGE bullet in `calibration.md` |
 | `ui_theme` / `mintberry_unlocked` | Theme (validated server-side) and easter-egg discovery flag |
-| `ride_review` | JSON: the last Coach's view (`RideReview`), so reopening the panel costs no AI call. Earlier formats (no `goingWell`) read as none |
+| `ride_review` | JSON: the last Coach's view (`RideReview`), written by every plan / free generation. Earlier formats (no `progress`) read as none |
 | `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining` and `staleMonths` (1-60, default 18) |
 
 ---
@@ -251,9 +252,7 @@ POST   /api/activities/refresh              ← Garmin sync + analysis + classif
 POST   /api/activities/:activityId/feedback ← { rpe?: 1-10, feeling?: 1-5 } → Garmin FIRST, then local;
                                                triggerAdaptiveRegen (not gated)
 
-GET    /api/review                          ← { review, newRides, minRides, rideCount, generating }
-POST   /api/review                          ← { trend: TrendSnapshot } (the Trend card's own numbers) → writes a new
-                                               Coach's view (one AI call), same shape back; joins a running one; 429 on quota
+GET    /api/review                          ← { review }: the Coach's view the last plan generation wrote
 GET    /api/checkin                         ← { today, history[] } (last 10 rows)
 GET    /api/checkins?from=YYYY-MM-DD        ← every check-in since a date (Trend card)
 POST   /api/checkin                         ← { feeling: 1-5, note? } → upsert today, re-plan if changed
@@ -340,7 +339,7 @@ On Trend, AI Training Plan, Free Training and Recent Rides. Teleported, `positio
 
 ## Trend card (`components/trend/`)
 
-- **The athlete's own view, computed client-side in `utils/trainingLoad.ts`, never sent to the plan or free-mode AI.** The one deliberate exception is the Coach's view (below), which gets the card's numbers so it talks about the form the athlete sees. Don't reuse them anywhere else without deciding that on purpose.
+- **The athlete's own view, computed client-side in `utils/trainingLoad.ts`.** The backend computes the same numbers in `ride-metrics.ts` (a mirror: change both together) for one purpose only, the COACH'S VIEW DATA block of the plan / free prompt, as percentages of base. **Never the form word or the card's advice for it** ("Recovery comes first" would be a back-off signal outside READINESS, gotcha 18). The prompt tells the model that block never changes the training; don't feed these numbers to any other part of the prompt without deciding that on purpose.
 - **Load = Edwards zone TRIMP from Garmin's zone split** (not the Velomate HR profile, so a miscalibrated profile cannot inflate it). No split → whole ride in the zone of its average HR; no HR at all → zone by power IF (`zoneFromIntensity()`), else Z2. HR dropout (`hrGapMinutes()`: split < 90% of ride and ≥ 10 min missing) fills the gap the same way; the backend mirrors this (`hr-dropout=N`).
 - Fitness/Fatigue = EWMA over 42/7 days from the first stored ride. **Form = yesterday's fitness − yesterday's fatigue**, labelled by intervals.icu bands as % of fitness (`FORM_BANDS`, also used by the help text). "Early days" before 42 days of history; at ≤2 rides/week the outer bands are renamed (`LOW_VOLUME_LABELS`).
 - One chart (`TrendChart.vue`): fitness/fatigue lines over weekly stacked zone bars in **average daily load** (same unit as the lines, one y-axis). Form is the shaded gap between the lines. Feel and Plan rows under it. Click a series to hide it (persisted in `trend_hidden`); range (3M/6M/1Y/Custom), table toggle and fold are persisted too. The header's three numbers always show today.
@@ -403,30 +402,34 @@ Power is **supplementary to heart rate, never a replacement**: the athlete rides
 
 ## Coach's view (Trend card; `review.service.ts`, `TrendCoachView.vue`)
 
-A labelled pill ("Coach's view", `fa-comments`) beside Fitness / Fatigue / Form **replaces the chart in place, at
-the chart's measured height** (the card never grows; range and table buttons hide meanwhile; folding closes it).
-It shows a headline and three columns (Your progress / Going well / From here); "Show the figures" swaps the text
-for the figures (three columns) in the same space. **Asked for only, and it changes nothing**: not read by the plan
-or free-mode prompts.
-- **"How am I doing", not a restatement**: the athlete sees the card, so the prompt forbids repeating today's
-  numbers, the form word or how recovered they are. Insight comes from development: fitness 3 and 6 months back,
-  the year's peak (`peak`), RECENT vs BASELINE figures incl. average speed at average HR. Every claim of
-  improvement needs both sides (then and now); flash-lite invented "power gains" without a baseline before that rule.
-- **Everyday words**: fitness / fatigue / form are unitless index numbers, so **the prompt never gets them**:
-  `trendBlock()` sends the change in base as percentages ("CHANGE IN BASE OVER THE LAST MONTH: 29% more base",
-  3 and 6 months, % of the year's best) and form words only. With the numbers in the prompt the model kept writing
-  "to reach 48" whatever the rules said. Percentages, not fractions (the athlete's preference). The ride table says
-  "last 6 weeks" / "before", not RECENT / BASELINE, which the model repeated as jargon. The figures show ride rows only.
-- **The card sends its own numbers** (`TrendSnapshot`: fitness/fatigue/form + `formLabel()` word today and 7/14/28/42/91/182
-  days back, `formExplanation()`, rides/week, the year's peak fitness). `parseTrendSnapshot()` checks ranges and that every word is one
-  `formLabel()` can give. The ride figures are computed in code: the last 42 days (`RECENT_DAYS`, fitness's window)
-  vs the 182 days before (`periodStats()`). No ride-count choice: the athlete rejected 5/10/20 rides.
-- **Tone is load-bearing** (the athlete's rule, after three rejected versions: graded aspects, then bullets): motivating
-  flowing prose, positive wording, honest substance, one or two figures, never blame or a guessed reason. No
-  copyable example sentences in `review/system.md`: flash-lite pasted one verbatim when it was untrue.
-- `generateJson('Ride review', …, { stepMs: 60s, onModel })`, single-flight, does not write `gemini_last_model`.
-  Reuses `shapeRidesForPrompt()` / `formatActivityLines()` (ride lines get `| coach=N Type`) and the HR/power
-  calibration lines; `ACTIVITY_DATA_NOTES` is included with a remap of `loadAssessment.insight` to `ahead`.
+"How am I doing?" as a rider, over the months. **Written in the same call as the plan or free suggestion**, as the
+last output key `coachView` (headline, progress, goingWell, ahead): no extra AI request, and it follows every
+regeneration (daily, after a ride, a rating or a check-in). No button asks for it; the panel re-reads it
+(`GET /api/review`) when the active mode's `generatedAt` changes and says "Updating with your plan" meanwhile.
+When no update is coming (paused, no plan yet, a synced free suggestion) the panel says what brings the next one.
+- **Static rules** in `shared/coach-view.md` (`{{COACH_VIEW}}` in both system instructions, so the cached prefix
+  stays byte-identical). **Data** per call in the athlete turn: `{{COACH_VIEW_DATA}}` from `buildCoachViewContext()`
+  (`shared/coach-view-data.md`), or a `coachViewOffBlock(why)` (then `coachView` is null): under 3 rides, when its data
+  fails, and on an `ACTIVITY_WINDOWS` retry after truncation (the whole output budget goes to the plan). The block
+  says it never changes the training; the key-order note says coachView is written after the plan.
+- `storeCoachView()` after a successful generation; a missing or empty `coachView` keeps the previous one. The
+  block's data failing (`coachViewContext()` catches) never costs the plan.
+- **UI**: a labelled pill beside Fitness / Fatigue / Form **replaces the chart in place, at the chart's measured
+  height** (range and table buttons hide meanwhile; folding closes it). Three columns (Your progress / Going well /
+  From here); "Show the figures" swaps the text for the ride figures (three columns, "Last 6 weeks" against the
+  dated period before) in the same space.
+- **"How am I doing", not a restatement**: the card already shows today's numbers and form word, so the rules
+  forbid repeating them. Insight comes from development: base 1, 3 and 6 months back, % of the year's best,
+  last 6 weeks vs the 182 days before (`periodStats()`, `RECENT_DAYS` 42 = fitness's window), incl. speed at heart
+  rate. Every claim of improvement needs both sides; a first power meter is said outright to show no change.
+- **Everyday words**: the card's index numbers never reach the model (it kept writing "to reach 48"); changes go
+  as percentages ("CHANGE IN BASE OVER THE LAST MONTH: 29% more base"), not fractions (the athlete's preference).
+  The comparison says "last 6 weeks" / "before", not RECENT / BASELINE (the model repeated "baseline").
+- **Tone is load-bearing** (the athlete's rule, after rejected versions: graded aspects, bullets, a recap of the
+  card): motivating flowing prose, positive wording, honest substance, never blame or a guessed reason. No
+  copyable example sentences in the rules: flash-lite pasted one verbatim when it was untrue.
+- The coach scores in the figures come from `coachViewContext()` in gemini.service (plan day via
+  `bestRidePerDate()`, or the free suggestion a ride completed). The test report shows each athlete's view.
 
 ## Daily check-in
 

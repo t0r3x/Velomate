@@ -24,6 +24,8 @@ import { getFtp, getBest20MinPower, hasRecentPowerRides, intensityFactor, FTP_FR
 import { getAge } from './age.service';
 import logger from '../logger';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
+import { parseZones, hrGapMinutes } from './ride-metrics';
+import { buildCoachViewContext, storeCoachView, coachViewOffBlock, NO_COACH_VIEW_BLOCK, CoachViewContext } from './review.service';
 
 // ── Key helpers ───────────────────────────────────────────────────────────────
 
@@ -316,25 +318,9 @@ export const generateJson = async (
 // ── Zone helpers ──────────────────────────────────────────────────────────────
 
 /** Guard against short/malformed zone arrays from a stored activity row. */
-// An all-zero split is what a ride without a heart rate monitor can come back with: no data,
-// not five minutes of nothing. Treating it as data would make that ride count as zero load.
-export const parseZones = (raw: any): number[] | null =>
-  Array.isArray(raw) && raw.length >= 5 && raw.slice(0, 5).some((s: any) => Number(s) > 0) ? raw : null;
-
-/**
- * Minutes of a ride its heart rate split does not cover: the strap dropped out. A complete split
- * covers 92-100% of the ride (a few minutes below Z1 at stops); a real 178-minute ride came back
- * with 23 minutes, and every zone figure then read it as a short ride. 0 when complete or absent.
- * The frontend's hrGapMinutes() (utils/trainingLoad.ts) uses the same thresholds.
- */
-export const hrGapMinutes = (act: any): number => {
-  const zones = parseZones(act.timeInZones);
-  const duration = act.durationMinutes ?? 0;
-  if (!zones || !duration) return 0;
-  const covered = zones.slice(0, 5).reduce((s: number, z: any) => s + (Number(z) || 0), 0) / 60;
-  const gap = Math.round(duration - covered);
-  return covered < duration * 0.9 && gap >= 10 ? gap : 0;
-};
+// parseZones() and hrGapMinutes() live in ride-metrics.ts (the Coach's view needs them too);
+// re-exported here for the callers that always imported them from this module.
+export { parseZones, hrGapMinutes };
 
 /** Format zone seconds array as a readable string for the prompt, e.g. "z1=8m z2=32m z3=6m z4=14m z5=3m" */
 const fmtZones = (zones: number[]): string =>
@@ -960,6 +946,13 @@ const buildPauseBlock = (pauseContext: PauseContext | undefined, today: string):
 };
 
 /**
+ * The Coach's view on the Trend card ("How am I doing?") is written in the same call as the plan
+ * or suggestion, as its last output key: no extra AI request, and it follows every regeneration.
+ * Shared by both modes; its data block (review.service.ts) goes in the athlete turn.
+ */
+const COACH_VIEW = loadPrompt('shared/coach-view');
+
+/**
  * Everything in the plan prompt that never changes: the coaching role, how to read the data,
  * the workout vocabulary, the scoring rubric, the output schema and the rules.
  *
@@ -971,6 +964,7 @@ const buildPauseBlock = (pauseContext: PauseContext | undefined, today: string):
  */
 const PLAN_SYSTEM_INSTRUCTION = renderPrompt('plan/system', {
   ACTIVITY_DATA_NOTES,
+  COACH_VIEW,
   CHECKIN_NOTES:       buildCheckinNotes(false),
   WORKOUT_TYPE_GUIDELINES,
   CALIBRATION_GUIDELINES,
@@ -981,7 +975,7 @@ const PLAN_SYSTEM_INSTRUCTION = renderPrompt('plan/system', {
   PLAN_LAST_DAY:       PLAN_WINDOW_DAYS - 1,
 });
 
-const buildPrompt = (previousPlan?: PlanEntry[], pauseContext?: PauseContext, activityDays = 21, pinnedTodayType?: string): string => {
+const buildPrompt = (previousPlan?: PlanEntry[], pauseContext?: PauseContext, activityDays = 21, pinnedTodayType?: string, coachViewBlock = NO_COACH_VIEW_BLOCK): string => {
   const today     = localDate();
   const dayOfWeek = new Date().toLocaleDateString('en-GB', { weekday: 'long', timeZone: USER_TZ });
 
@@ -1088,8 +1082,38 @@ const buildPrompt = (previousPlan?: PlanEntry[], pauseContext?: PauseContext, ac
     PINNED_TODAY:        pinnedTodayBlock,
     SCHEDULED:           plannedBlock,
     ...buildAthleteDataVars(profile, analysis, recentActivities, activityDays),
+    COACH_VIEW_DATA:     coachViewBlock,
     PINNED_REMINDER:     pinnedTail,
   });
+};
+
+/**
+ * The COACH'S VIEW DATA block for this generation. Its coach-score figures need the score of each
+ * ride: the free suggestion it completed, or the plan day it completed (the ride bestRidePerDate()
+ * picks, as classifyCompletedEntries() does).
+ *
+ * `include` is false on a retry after a truncated answer: the view is then left out (the previous
+ * one stays) so the whole output budget goes to the plan. A failure here never costs the plan
+ * either; the block then says the data is unavailable, never that there are too few rides.
+ */
+const coachViewContext = (include = true): { ctx: CoachViewContext | null; block: string } => {
+  if (!include) return { ctx: null, block: coachViewOffBlock('it is left out of this answer to keep it short') };
+  try {
+    const scores = new Map<string, number>();
+    for (const s of getFreeSuggestionHistory(50)) {
+      if (s.completedActivityId && s.executionScore != null) scores.set(String(s.completedActivityId), s.executionScore);
+    }
+    const best = bestRidePerDate(getStoredActivities());
+    for (const e of (getStoredRecommendation()?.weeklyPlan ?? []) as PlanEntry[]) {
+      const ride = e?.status === 'completed' && e.executionScore != null ? best.get(e.date) : null;
+      if (ride) scores.set(String(ride.activityId), e.executionScore!);
+    }
+    const ctx = buildCoachViewContext(a => scores.get(String(a.activityId)) ?? null);
+    return { ctx, block: ctx?.block ?? NO_COACH_VIEW_BLOCK };
+  } catch (err: any) {
+    logger.warn(`[Coach view] could not build its data: ${err?.message ?? err}`);
+    return { ctx: null, block: coachViewOffBlock('its data is not available this time') };
+  }
 };
 
 // ── Main generation function ──────────────────────────────────────────────────
@@ -1158,7 +1182,7 @@ const _generatePlan = async (previousPlan?: PlanEntry[], pauseContext?: PauseCon
   const models = getModelChain();
 
   for (const activityDays of ACTIVITY_WINDOWS) {
-    const result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType);
+    const result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0]);
     if (result.truncated) {
       logger.warn(`[Gemini] Response truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
       continue;
@@ -1173,10 +1197,12 @@ const _attemptGeneration = async (
   pauseContext: PauseContext | undefined,
   activityDays: number,
   models: string[],
-  pinnedTodayType?: string
+  pinnedTodayType?: string,
+  withCoachView = true
 ): Promise<{ truncated: true } | { truncated: false; value: any }> => {
   const key = getGeminiKey()!;
-  const prompt = buildPrompt(previousPlan, pauseContext, activityDays, pinnedTodayType);
+  const coachView = coachViewContext(withCoachView);
+  const prompt = buildPrompt(previousPlan, pauseContext, activityDays, pinnedTodayType, coachView.block);
 
   // ── Log outgoing prompt ───────────────────────────────────────────────────────
   logger.info('\n' + '═'.repeat(72));
@@ -1187,7 +1213,7 @@ const _attemptGeneration = async (
 
   logger.info(`[Gemini] Model: ${models.join(' → ')} | system instruction: ${PLAN_SYSTEM_INSTRUCTION.length} chars (static, not repeated here)`);
 
-  const { response } = await callGeminiWithFallback('Plan generation', models, key, model => ({
+  const { response, model: answeredBy } = await callGeminiWithFallback('Plan generation', models, key, model => ({
     systemInstruction: { parts: [{ text: PLAN_SYSTEM_INSTRUCTION }] },
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
@@ -1399,6 +1425,7 @@ const _attemptGeneration = async (
     changedEntries,
     loadAssessment: parsed.loadAssessment
   });
+  storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
 
   // ── Log parsed result summary ─────────────────────────────────────────────────
   logger.info('[Gemini] ── PARSED RESULT ───────────────────────────────────────────');
@@ -1520,6 +1547,7 @@ const buildFreeHistoryBlock = (
  */
 const FREE_SYSTEM_INSTRUCTION = renderPrompt('free/system', {
   ACTIVITY_DATA_NOTES,
+  COACH_VIEW,
   CHECKIN_NOTES: buildCheckinNotes(true),
   WORKOUT_TYPE_GUIDELINES,
   CALIBRATION_GUIDELINES,
@@ -1530,7 +1558,8 @@ const buildFreePrompt = (
   history: FreeSuggestion[],
   current: FreeSuggestion | null,
   pauseContext: PauseContext | undefined,
-  activityDays: number
+  activityDays: number,
+  coachViewBlock = NO_COACH_VIEW_BLOCK
 ): string => {
   const today     = localDate();
   const dayOfWeek = new Date().toLocaleDateString('en-GB', { weekday: 'long', timeZone: USER_TZ });
@@ -1551,6 +1580,7 @@ const buildFreePrompt = (
     PAUSE_BLOCK:        pauseBlock,
     SUGGESTION_HISTORY: historyBlock,
     ...buildAthleteDataVars(profile, analysis, recentActivities, activityDays, true),
+    COACH_VIEW_DATA:    coachViewBlock,
   });
 };
 
@@ -1612,7 +1642,7 @@ const _generateFree = async (pauseContext?: PauseContext, athleteRequested = fal
   const models = getModelChain();
 
   for (const activityDays of ACTIVITY_WINDOWS) {
-    const result = await _attemptFreeGeneration(pauseContext, activityDays, models, athleteRequested);
+    const result = await _attemptFreeGeneration(pauseContext, activityDays, models, athleteRequested, activityDays === ACTIVITY_WINDOWS[0]);
     if (result.truncated) {
       logger.warn(`[Gemini] Free suggestion truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
       continue;
@@ -1626,12 +1656,14 @@ const _attemptFreeGeneration = async (
   pauseContext: PauseContext | undefined,
   activityDays: number,
   models: string[],
-  athleteRequested = false
+  athleteRequested = false,
+  withCoachView = true
 ): Promise<{ truncated: true } | { truncated: false; value: FreeSuggestion | null }> => {
   const key     = getGeminiKey()!;
   const current = getCurrentFreeSuggestion();
   const history = getFreeSuggestionHistory(FREE_HISTORY_DEPTH, true);
-  const prompt  = buildFreePrompt(history, current, pauseContext, activityDays);
+  const coachView = coachViewContext(withCoachView);
+  const prompt  = buildFreePrompt(history, current, pauseContext, activityDays, coachView.block);
 
   logger.info('\n' + '═'.repeat(72));
   logger.info('[Gemini] ── FREE SUGGESTION PROMPT SENT ────────────────────────────');
@@ -1641,7 +1673,7 @@ const _attemptFreeGeneration = async (
 
   logger.info(`[Gemini] Model: ${models.join(' → ')} (free training mode) | system instruction: ${FREE_SYSTEM_INSTRUCTION.length} chars (static, not repeated here)`);
 
-  const { response } = await callGeminiWithFallback('Free suggestion', models, key, model => ({
+  const { response, model: answeredBy } = await callGeminiWithFallback('Free suggestion', models, key, model => ({
     systemInstruction: { parts: [{ text: FREE_SYSTEM_INSTRUCTION }] },
     contents: [{ parts: [{ text: prompt }] }],
     generationConfig: {
@@ -1712,6 +1744,7 @@ const _attemptFreeGeneration = async (
     structure,
     loadAssessment: parsed.loadAssessment ?? null
   }, athleteRequested ? 'superseded' : 'expired');
+  storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
 
   logger.info('[Gemini] ── FREE SUGGESTION PARSED ──────────────────────────────────');
   logger.info(`  Suggestion #${newId}: ${s.type} (priority: ${s.priority})`);

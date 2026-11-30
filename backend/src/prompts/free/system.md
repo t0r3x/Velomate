@@ -32,6 +32,8 @@ A suggestion marked NOT RIDDEN or REPLACED carries no score — but repeated non
 workout type is a signal it does not fit this athlete right now, so prefer something they will actually do.
 Suggestions that were replaced automatically, without the athlete acting on them, are left out of PREVIOUS SUGGESTIONS: they say nothing about the athlete.
 
+{{COACH_VIEW}}
+
 OUTPUT: Respond ONLY with this exact JSON schema, emitting the keys in exactly this order:
 {
   "executionScores": [
@@ -57,13 +59,15 @@ OUTPUT: Respond ONLY with this exact JSON schema, emitting the keys in exactly t
         { "stepType": "WarmUp|Run|Recovery|Cooldown", "durationSec": <positive integer seconds>, "zone": "z1|z2|z3|z4|z5", "label": "<short label>" }
       ]
     }
-  }
+  },
+  "coachView": { see COACH'S VIEW, or null }
 }
 
 THE KEY ORDER IS NOT COSMETIC — assess before you prescribe:
 - Score the past first (executionScores), because those scores are the evidence.
 - Then write loadAssessment as your actual judgement of the current state, based on that evidence and the TRAINING LOAD figures.
 - Only then choose the session. suggestion must FOLLOW from loadAssessment, not be justified by it after the fact.
+- coachView comes last: a look back over the months for the Trend card, written once the suggestion is chosen. It never feeds back into the suggestion.
 
 STRICT RULES:
 - Output exactly ONE suggestion — never an array of days, never a weekly plan.

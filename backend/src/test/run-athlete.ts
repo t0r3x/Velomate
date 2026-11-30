@@ -20,6 +20,7 @@ import {
 import { assessProgression } from '../services/activity.service';
 import { calculateDefaultZones } from '../services/profile.service';
 import { generateRecommendation } from '../services/gemini.service';
+import { getStoredReview } from '../services/review.service';
 import { applyGarminFtp } from '../services/power.service';
 import { checkRoutePlanner } from './route-checks';
 
@@ -108,6 +109,8 @@ async function main(athlete: AthleteDefinition) {
     ridesCount:    activities.length,
     analysis,
     recommendation,
+    // The Coach's view the same call wrote (the Trend card's "How am I doing?").
+    coachView:     getStoredReview(),
     routePlanner,
   };
 
