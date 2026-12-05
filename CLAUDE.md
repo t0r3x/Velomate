@@ -494,7 +494,7 @@ The final batch (AI names, ranking, the spare dropped, Garmin's loops) replaces 
 selected (matched by its line).
 
 **The AI decides, code computes**: never asked for geometry, returns ids only.
-1. **Select** (`prompts/routes/system.md` + `request.md`, temperature 0.7, 30s per model with a successor). `ALREADY USED` lists earlier highlights. **Must never fail silently**: ids as bare numbers at line start, `generateJson()` `repair`, one retry on the fastest model, then `fallbackPicks()` in code.
+1. **Select** (`prompts/routes/system.md` + `request.md`, temperature 0.7, 45s per model with a successor: Hydrogen needs 21-29s). `ALREADY USED` lists earlier highlights. **Must never fail silently**: ids as bare numbers at line start, `generateJson()` `repair`, one retry on the fastest model, then `fallbackPicks()` in code.
 2. **Name and describe** (`describe-*.md`) last, from what each finished line passes. `quickMs` 25s, `fallbackNaming()` on failure, matched by number or order. **`borrowed()`** re-asks (then computes) a name that uses words from another route's highlights.
 
 `generateJson()` (gemini.service.ts) does not write `gemini_last_model`.

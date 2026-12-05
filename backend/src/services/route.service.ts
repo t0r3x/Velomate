@@ -2247,8 +2247,13 @@ const EXTRA_ROUTES = 1;
  */
 const FIT_CONCURRENCY = 3;
 
-/** How long each model in the chain may take over choosing highlights: someone is watching. */
-const SELECT_STEP_MS = 30_000;
+/**
+ * How long each model in the chain may take over choosing highlights: someone is watching.
+ * Gemini 4 Hydrogen thinks 3-4k tokens on this prompt and took 21-29s (Dec 2026), so 30s made
+ * it fall back to the fast model about one run in three. Every second here is a second the
+ * whole generation waits, as routing starts only once the highlights are chosen.
+ */
+const SELECT_STEP_MS = 45_000;
 
 /** Highlights the athlete has already been shown around here: the last batch and everything saved. */
 const alreadyUsedIds = (candidates: Candidate[]): number[] => {
