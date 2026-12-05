@@ -131,6 +131,7 @@
           <p v-if="statusText" class="ai-rec-regenerating">
             <i class="fa-solid fa-spinner fa-spin"></i><span>{{ statusText }}</span>
           </p>
+          <AiFallbackNote v-else :fallback="suggestion.aiFallback" what="This suggestion" class="ai-rec-fallback" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <div class="week-preview-header">
@@ -202,6 +203,7 @@
 
 <script setup lang="ts">
 import HelpPopover from '@/components/ui/HelpPopover.vue'
+import AiFallbackNote from '@/components/ui/AiFallbackNote.vue'
 import { computed, ref } from 'vue'
 import { useFreeTrainingStore } from '@/stores/freeTraining.store'
 import { useToast }             from '@/composables/useToast'

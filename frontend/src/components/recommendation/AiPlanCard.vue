@@ -140,6 +140,8 @@
           <p v-if="statusText" class="ai-rec-regenerating">
             <i class="fa-solid fa-spinner fa-spin"></i><span>{{ statusText }}</span>
           </p>
+          <!-- Not the chosen model: the athlete should know who wrote this plan and its scores. -->
+          <AiFallbackNote v-else :fallback="rec.aiFallback" what="This plan" class="ai-rec-fallback" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <!-- This week: rolling "today onwards" window — always shows the next 7 days in
@@ -193,6 +195,7 @@
 
 <script setup lang="ts">
 import HelpPopover from '@/components/ui/HelpPopover.vue'
+import AiFallbackNote from '@/components/ui/AiFallbackNote.vue'
 import { computed, ref } from 'vue'
 import { useRecommendationStore } from '@/stores/recommendation.store'
 import { useToast }               from '@/composables/useToast'

@@ -77,6 +77,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { modelLabel } from '@/utils/aiModel'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore }           from '@/stores/auth.store'
 import { useProfileStore }        from '@/stores/profile.store'
@@ -145,11 +146,6 @@ const { timeAgo }   = useTimeAgo()
 /** Garmin data older than this reads as stale: the plan is then built on rides that may be missing. */
 const STALE_SYNC_HOURS = 48
 
-const MODEL_LABELS: Record<string, string> = {
-  'gemini-4-hydrogen': 'Accurate',
-  'gemini-3.5-flash-lite': 'Super fast',
-}
-const modelLabel = (id: string | null | undefined) => (id ? MODEL_LABELS[id] ?? id : '')
 
 // ── Garmin ───────────────────────────────────────────────────────────────────
 const dotState = computed<'pulsing' | 'connected' | 'disconnected'>(() => {

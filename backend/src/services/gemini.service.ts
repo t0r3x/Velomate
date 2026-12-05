@@ -16,7 +16,10 @@ import {
   PlanEntry,
   PlanChange,
   FreeSuggestion,
-  routesOfRides
+  routesOfRides,
+  AiFallback,
+  AiFailure,
+  AiFailReason,
 } from './database.service';
 import { localDate, localDateTime, normalizeStartTime, toRpe, toFeeling, USER_TZ, APP_NAME } from '../utils';
 import { sanitizeStructure, normalizeWorkoutType } from './workout.service';
@@ -109,6 +112,48 @@ export const getModelChain = (): string[] => {
   if (!isModelFallbackEnabled() || selected === FAST_MODEL) return [selected];
   if (selected === ACCURATE_MODEL) return [ACCURATE_MODEL, FAST_MODEL];
   return [selected, ACCURATE_MODEL, FAST_MODEL];
+};
+
+/**
+ * What a result records when a fallback model answered instead of the one the athlete chose;
+ * null when the chosen model answered. Stored with the plan, the free suggestion and a route, so
+ * the UI can say beside that result which model wrote it and what happened to the others.
+ */
+export const aiFallbackOf = (used: string | null | undefined, failed: AiFailure[] = []): AiFallback | null => {
+  const wanted = getGeminiModel();
+  return used && used !== wanted ? { used, wanted, failed: uniqueFailures(failed) } : null;
+};
+
+/** The same model failing the same way twice (a retry) is said once. */
+export const uniqueFailures = (failed: AiFailure[]): AiFailure[] =>
+  failed.filter((f, i) => failed.findIndex(g => g.model === f.model && g.reason === f.reason) === i);
+
+/** Why a call to a model failed, in the few kinds the athlete is told about. */
+export const aiFailReason = (err: any): AiFailReason => {
+  if (err?.aiReason) return err.aiReason;
+  const status = err?.response?.status;
+  if (status === 429) return 'quota';
+  if (status >= 500) return 'busy';
+  if (err?.code === 'ECONNABORTED' || /timeout/i.test(String(err?.message ?? ''))) return 'timeout';
+  return status ? 'refused' : 'unreachable';
+};
+
+/**
+ * The failed attempts of one model chain, kept beside the chain array itself: a plan generation
+ * passes its chain through several calls (the MAX_TOKENS window retries), and a model dropped in
+ * the first is the reason a fallback answered the last.
+ */
+const chainFailures = new WeakMap<string[], AiFailure[]>();
+export const failuresOf = (models: string[]): AiFailure[] => {
+  let list = chainFailures.get(models);
+  if (!list) chainFailures.set(models, (list = []));
+  return list;
+};
+
+/** An error that says which attempts failed and why, for a caller that records it. */
+const withFailures = (err: any, failures: AiFailure[]): any => {
+  if (err && typeof err === 'object') err.aiFailures = uniqueFailures(failures);
+  return err;
 };
 
 /**
@@ -232,7 +277,8 @@ const callGeminiWithFallback = async (
       if (recordModel) setSetting('gemini_last_model', model);
       return { response, model };
     } catch (err: any) {
-      if (!next) throw err;
+      failuresOf(models).push({ model, reason: aiFailReason(err) });
+      if (!next) throw withFailures(err, failuresOf(models));
       const status = err.response?.status;
       const reason = err.response?.data?.error?.message ?? (err.code === 'ECONNABORTED' ? 'no answer in time' : err.message);
       logger.warn(`[Gemini] ${label}: ${model} failed (${status ?? 'no response'}: ${reason}) — falling back to ${next}`);
@@ -265,7 +311,11 @@ export const generateJson = async (
   label: string,
   systemInstruction: string,
   prompt: string,
-  opts: { temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string; onModel?: (model: string) => void } = {}
+  opts: {
+    temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string;
+    /** The model that answered, and the attempts that failed before it. A thrown error carries `aiFailures`. */
+    onModel?: (model: string, failed: AiFailure[]) => void;
+  } = {}
 ): Promise<any> => {
   const key = getGeminiKey();
   if (!key) throw new Error('AI API key not configured.');
@@ -288,20 +338,33 @@ export const generateJson = async (
   // call someone is watching: the plan's 90s per model added up to a wait of three minutes.
   let response: any;
   let model: string;
+  const chain = getModelChain();
+  const failures = failuresOf(chain);
   if (opts.quickMs) {
-    model = getModelChain().slice(-1)[0];
-    response = await callGemini(label, model, key, buildBody(model), Date.now() + opts.quickMs);
+    model = chain.slice(-1)[0];
+    try {
+      response = await callGemini(label, model, key, buildBody(model), Date.now() + opts.quickMs);
+    } catch (err: any) {
+      failures.push({ model, reason: aiFailReason(err) });
+      throw withFailures(err, failures);
+    }
   } else {
-    ({ response, model } = await callGeminiWithFallback(label, getModelChain(), key, buildBody, false, opts.stepMs));
+    ({ response, model } = await callGeminiWithFallback(label, chain, key, buildBody, false, opts.stepMs));
   }
+  /** An answer that cannot be used: this model is the one that failed, for that reason. */
+  const unusable = (message: string, reason: AiFailReason) => {
+    const err: any = new Error(message);
+    err.aiReason = reason;
+    return withFailures(err, [...failures, { model, reason }]);
+  };
 
   const candidate = response.data?.candidates?.[0];
   const rawText: string = (candidate?.content?.parts || []).map((p: any) => p.text ?? '').join('');
   const finishReason = candidate?.finishReason ?? 'unknown';
   logger.info(`[Gemini] ${label}: answered by ${model} | finishReason: ${finishReason} | ${rawText.length} chars`);
-  opts.onModel?.(model);
-  if (finishReason === 'MAX_TOKENS') throw new Error('The AI answer was cut off.');
-  if (!rawText) throw new Error('Empty response from the AI.');
+  opts.onModel?.(model, uniqueFailures(failures));
+  if (finishReason === 'MAX_TOKENS') throw unusable('The AI answer was cut off.', 'cut-off');
+  if (!rawText) throw unusable('Empty response from the AI.', 'empty');
   try {
     return parseLooseJson(rawText);
   } catch {
@@ -311,7 +374,7 @@ export const generateJson = async (
     }
     // The text is logged because "invalid JSON" alone says nothing about what to fix.
     logger.warn(`[Gemini] ${label}: answer is not JSON: ${rawText.slice(0, 800)}`);
-    throw new Error(`The AI returned invalid JSON (${rawText.length} chars).`);
+    throw unusable(`The AI returned invalid JSON (${rawText.length} chars).`, 'unreadable');
   }
 };
 
@@ -1423,7 +1486,8 @@ const _attemptGeneration = async (
     nextWeekFocus: typeof parsed.nextWeekFocus === 'string' ? parsed.nextWeekFocus : null,
     changeNote:    typeof parsed.changeNote === 'string' ? parsed.changeNote : null,
     changedEntries,
-    loadAssessment: parsed.loadAssessment
+    loadAssessment: parsed.loadAssessment,
+    aiFallback: aiFallbackOf(answeredBy, failuresOf(models))
   });
   storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
 
@@ -1742,7 +1806,8 @@ const _attemptFreeGeneration = async (
     priority:       ['high', 'medium', 'low'].includes(s.priority) ? s.priority : 'medium',
     coachNote:      typeof s.coachNote === 'string' ? s.coachNote : null,
     structure,
-    loadAssessment: parsed.loadAssessment ?? null
+    loadAssessment: parsed.loadAssessment ?? null,
+    aiFallback: aiFallbackOf(answeredBy, failuresOf(models))
   }, athleteRequested ? 'superseded' : 'expired');
   storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
 

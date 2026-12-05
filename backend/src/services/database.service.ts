@@ -253,6 +253,12 @@ if (!hasColumn('recommendation', 'changedEntries')) {
   db.exec('ALTER TABLE recommendation ADD COLUMN changedEntries TEXT');
 }
 
+// When a fallback model answered instead of the chosen one: JSON { used, wanted }, NULL when the
+// chosen model did (or for rows written before this was recorded). Shown as a warning beside the result.
+for (const table of ['recommendation', 'free_suggestion', 'planned_route']) {
+  if (!hasColumn(table, 'aiFallback')) db.exec(`ALTER TABLE ${table} ADD COLUMN aiFallback TEXT`);
+}
+
 // Power-meter figures beyond average/max. Additive: stored rides keep their RPE/feeling, and
 // the next sync (365 days) fills these in. NULL = Garmin sent nothing, i.e. no power meter on
 // that bike — never 0, which would read as "rode at zero watts".
@@ -491,6 +497,29 @@ export interface PlanEntry {
   executionNote?: string | null;    // 1-sentence AI explanation of the score
 }
 
+/** Why one AI attempt gave nothing usable (see aiFailReason() in gemini.service.ts). */
+export type AiFailReason = 'quota' | 'busy' | 'timeout' | 'refused' | 'unreachable' | 'cut-off' | 'empty' | 'unreadable' | 'unusable';
+export interface AiFailure { model: string; reason: AiFailReason }
+
+/**
+ * A result an AI fallback model wrote: the model that answered and the one the athlete chose, and
+ * what went wrong before that, attempt by attempt (absent on rows stored before it was recorded).
+ * `used: 'none'` (routes): no answer was usable and code did the AI's part.
+ */
+export interface AiFallback { used: string; wanted: string; failed?: AiFailure[] }
+
+const parseAiFallback = (raw: unknown): AiFallback | null => {
+  if (typeof raw !== 'string') return null;
+  try {
+    const v = JSON.parse(raw);
+    if (typeof v?.used !== 'string' || typeof v?.wanted !== 'string') return null;
+    const failed = Array.isArray(v.failed)
+      ? v.failed.filter((f: any) => typeof f?.model === 'string' && typeof f?.reason === 'string')
+      : undefined;
+    return { used: v.used, wanted: v.wanted, ...(failed ? { failed } : {}) };
+  } catch { return null; }
+};
+
 export const upsertRecommendation = (rec: {
   workoutType: string;
   reason: string;
@@ -500,12 +529,13 @@ export const upsertRecommendation = (rec: {
   changeNote: string | null;
   changedEntries: PlanChange[];
   loadAssessment: object;
+  aiFallback?: AiFallback | null;
 }): void => {
   db.prepare(`
     INSERT OR REPLACE INTO recommendation
       (id, workoutType, reason, priority, weeklyPlan, nextWeekOverview, nextWeekFocus,
-       changeNote, changedEntries, loadAssessment, generatedAt)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       changeNote, changedEntries, loadAssessment, generatedAt, aiFallback)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rec.workoutType,
     rec.reason,
@@ -516,7 +546,8 @@ export const upsertRecommendation = (rec: {
     rec.changeNote,
     JSON.stringify(rec.changedEntries),
     JSON.stringify(rec.loadAssessment),
-    new Date().toISOString()
+    new Date().toISOString(),
+    rec.aiFallback ? JSON.stringify(rec.aiFallback) : null
   );
 };
 
@@ -533,7 +564,8 @@ export const getStoredRecommendation = (): any | null => {
       changeNote:     row.changeNote ?? null,
       changedEntries: JSON.parse(row.changedEntries || '[]'),
       loadAssessment: JSON.parse(row.loadAssessment || 'null'),
-      generatedAt:    row.generatedAt
+      generatedAt:    row.generatedAt,
+      aiFallback:     parseAiFallback(row.aiFallback)
     };
   } catch (e) {
     logger.warn('[DB] getStoredRecommendation: JSON parse failed — returning null ' + JSON.stringify(e));
@@ -683,6 +715,8 @@ export interface FreeSuggestion {
   completedActivityId: string | null;
   executionScore: number | null;
   executionNote: string | null;
+  /** Set when a fallback model wrote this suggestion instead of the chosen one. */
+  aiFallback: AiFallback | null;
 }
 
 const freeRowToSuggestion = (row: any): FreeSuggestion | null => {
@@ -703,7 +737,8 @@ const freeRowToSuggestion = (row: any): FreeSuggestion | null => {
       completedDate:       row.completedDate ?? null,
       completedActivityId: row.completedActivityId ?? null,
       executionScore:      row.executionScore ?? null,
-      executionNote:       row.executionNote ?? null
+      executionNote:       row.executionNote ?? null,
+      aiFallback:          parseAiFallback(row.aiFallback)
     };
   } catch (e) {
     logger.warn('[DB] freeRowToSuggestion: JSON parse failed — skipping row ' + JSON.stringify(e));
@@ -756,6 +791,7 @@ export const insertFreeSuggestion = (s: {
   coachNote: string | null;
   structure: WorkoutStructure | null;
   loadAssessment: any;
+  aiFallback?: AiFallback | null;
 }, retireUnsyncedAs: 'superseded' | 'expired' = 'expired'): number => {
   const insert = db.transaction(() => {
     db.prepare(
@@ -765,8 +801,8 @@ export const insertFreeSuggestion = (s: {
     ).run(retireUnsyncedAs);
     const info = db.prepare(`
       INSERT INTO free_suggestion
-        (workoutType, reason, priority, coachNote, structure, loadAssessment, status, generatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+        (workoutType, reason, priority, coachNote, structure, loadAssessment, status, generatedAt, aiFallback)
+      VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
     `).run(
       s.workoutType,
       s.reason,
@@ -774,7 +810,8 @@ export const insertFreeSuggestion = (s: {
       s.coachNote,
       s.structure ? JSON.stringify(s.structure) : null,
       JSON.stringify(s.loadAssessment ?? null),
-      new Date().toISOString()
+      new Date().toISOString(),
+      s.aiFallback ? JSON.stringify(s.aiFallback) : null
     );
     return Number(info.lastInsertRowid);
   });
@@ -914,6 +951,8 @@ export interface PlannedRoute {
   /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
   forSession?: string | null;
   forDate?: string | null;
+  /** Set when the AI's part (picking the highlights, reading a rework wish) was answered by a fallback model. */
+  aiFallback?: AiFallback | null;
   /** Rides that followed it (on read, from route_ride), newest first. */
   rides?: RouteRide[];
 }
@@ -966,6 +1005,7 @@ const rowToRoute = (row: any): PlannedRoute | null => {
     surfaceLine: typeof row.surfaceLine === 'string' && row.surfaceLine.length === geometry.length ? row.surfaceLine : null,
     forSession: row.forSession ?? null,
     forDate: row.forDate ?? null,
+    aiFallback: parseAiFallback(row.aiFallback),
     start: { lat: row.startLat, lng: row.startLng, label: row.startLabel ?? null },
     geometry,
     highlights: parseJson<RouteHighlight[]>(row.highlights, []),
@@ -1037,7 +1077,7 @@ export const getPlannedRoute = (id: number): PlannedRoute | null =>
 const ROUTE_COLUMNS = [
   'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
   'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
-  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'forSession', 'forDate'
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'forSession', 'forDate', 'aiFallback'
 ];
 
 /** A new route as the row's named parameters. */
@@ -1053,7 +1093,8 @@ const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
   waypoints: JSON.stringify(r.waypoints ?? []),
   surfaceLine: r.surfaceLine ?? null,
   forSession: r.forSession ?? null,
-  forDate: r.forDate ?? null
+  forDate: r.forDate ?? null,
+  aiFallback: r.aiFallback ? JSON.stringify(r.aiFallback) : null
 });
 
 const insertSuggested = () => db.prepare(`

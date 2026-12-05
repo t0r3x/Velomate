@@ -92,6 +92,14 @@ export interface PlanChange {
   to:   string
 }
 
+/**
+ * Set on an AI result when a fallback model answered instead of the one the athlete chose.
+ * `used: 'none'` (routes only): no AI answered, the planner picked the highlights itself.
+ */
+export type AiFailReason = 'quota' | 'busy' | 'timeout' | 'refused' | 'unreachable' | 'cut-off' | 'empty' | 'unreadable' | 'unusable'
+/** What went wrong before the answer, attempt by attempt (absent on results stored before it was recorded). */
+export interface AiFallback { used: string; wanted: string; failed?: Array<{ model: string; reason: AiFailReason }> }
+
 export interface Recommendation {
   workoutType: WorkoutType
   reason: string
@@ -104,6 +112,7 @@ export interface Recommendation {
   changedEntries: PlanChange[]
   loadAssessment: LoadAssessment
   generatedAt: string
+  aiFallback?: AiFallback | null
   stale?: boolean
   /** True when this response is the pre-regen data — a fresh AI read is running in the
    *  background and the frontend should poll for it (see pollForUpdate). */
@@ -258,6 +267,7 @@ export interface FreeSuggestion {
   completedActivityId: string | null
   executionScore: number | null
   executionNote: string | null
+  aiFallback?: AiFallback | null
 }
 
 export interface FreeTraining {
@@ -374,6 +384,8 @@ export interface PlannedRoute {
   /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
   forSession?: string | null
   forDate?: string | null
+  /** Set when the highlights (or a rework wish) were not handled by the chosen AI model. */
+  aiFallback?: AiFallback | null
   /** Rides that followed it, recognised by their GPS track, newest first. */
   rides?: RouteRide[]
 }

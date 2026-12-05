@@ -4,7 +4,7 @@ import {
   saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
-  getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure
+  getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure
 } from './database.service';
 import { localDate, toRpe, toFeeling } from '../utils';
 import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares } from './komoot.service';
@@ -13,7 +13,7 @@ import {
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
 } from './garmin-routes.service';
 import { syncActivityTracks, buildRiddenIndex, RiddenIndex } from './ridden.service';
-import { generateJson } from './gemini.service';
+import { generateJson, aiFallbackOf, aiFailReason, uniqueFailures, getGeminiModel } from './gemini.service';
 import { fallbackMinutes } from './workout.service';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
 import logger from '../logger';
@@ -2132,6 +2132,8 @@ interface Draft {
   newShare: number | null;
   /** What the line was routed through (stops and turn-offs), for the route's via points. */
   via?: LatLng[];
+  /** Set when the highlights were not picked by the athlete's chosen model (see PlannedRoute.aiFallback). */
+  aiFallback?: AiFallback | null;
 }
 
 const makeDraft = (source: Draft['source'], tour: RoutedTour, pool: Highlight[], chosenIds: Set<number>, ownSport: string, known: RiddenIndex | null): Draft => {
@@ -2568,7 +2570,8 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   highlightCount: d.highlights.length,
   highlightsPer10Km: d.per10Km,
   forSession: req.training?.session.type ?? null,
-  forDate: req.training?.session.date ?? null
+  forDate: req.training?.session.date ?? null,
+  aiFallback: d.aiFallback ?? null
   };
 };
 
@@ -2598,25 +2601,34 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     });
     logger.info(`[Routes] Prompt (${prompt.length} chars):\n${prompt}`);
 
+    // The model whose answer the picks come from, and every attempt that failed on the way: the
+    // card says so when it is not the chosen model, or when code had to pick.
+    let pickedBy: string | null = null;
+    const failed: AiFailure[] = [];
     // Warmer than the plan's 0.2: the athlete presses this to see something new.
     const ask = async (limits: { stepMs?: number; quickMs?: number }): Promise<Candidate[][]> => {
       const answer = await generateJson('Route suggestions', SELECT_SYSTEM_INSTRUCTION, prompt, {
-        temperature: 0.7, maxOutputTokens: 4096, ...limits,
+        temperature: 0.7, maxOutputTokens: 4096, ...limits, onModel: (m, before) => { pickedBy = m; failed.push(...before); },
         // Ids dressed up as "[id 123]" or "id 123": seen from the smallest model.
         repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
       });
       logger.info(`[Routes] AI answer: ${JSON.stringify(answer)}`);
-      return parsePicks(answer, new Map(candidates.map(c => [c.id, c])), req.count + EXTRA_ROUTES);
+      const parsed = parsePicks(answer, new Map(candidates.map(c => [c.id, c])), req.count + EXTRA_ROUTES);
+      if (parsed.length === 0 && pickedBy) failed.push({ model: pickedBy, reason: 'unusable' });
+      return parsed;
     };
+    const noteFailure = (err: any) => failed.push(...(err?.aiFailures ?? [{ model: '', reason: aiFailReason(err) }]));
     let picks: Candidate[][] = [];
     let source: Draft['source'] = 'ai';
     try {
       picks = await ask({ stepMs: SELECT_STEP_MS });
     } catch (err: any) {
+      noteFailure(err);
       logger.warn(`[Routes] AI call failed: ${err.response?.data?.error?.message ?? err.message}`);
       // An unreadable answer is worth one more try on the fastest model; a used-up quota is not.
       if (err.response?.status !== 429) {
         picks = await ask({ quickMs: SELECT_STEP_MS }).catch((again: any) => {
+          noteFailure(again);
           logger.warn(`[Routes] AI call failed again: ${again.response?.data?.error?.message ?? again.message}`);
           return [];
         });
@@ -2627,6 +2639,10 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       source = 'highlights';
       logger.warn(`[Routes] No usable AI answer: ${picks.length} set(s) chosen by code instead`);
     }
+    // No AI answer at all is recorded as used: 'none' (the card says the planner picked them itself).
+    const aiFallback: AiFallback | null = source === 'ai'
+      ? aiFallbackOf(pickedBy, failed)
+      : { used: 'none', wanted: getGeminiModel(), failed: uniqueFailures(failed) };
 
     // Fitted side by side, then kept in the AI's own order so the first choice wins a tie.
     let done = 0;
@@ -2651,7 +2667,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
               await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
               pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
           const tour = await finish(fitted.tour);
-          built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours] }, tour, fitted };
+          built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours], aiFallback }, tour, fitted };
           // Shown straight away, with a name written in code until the AI names the batch.
           const draft = built[i]!.draft;
           const provisional: PlannedRoute = {
@@ -3145,7 +3161,7 @@ interface WishPlan {
  * rest, as everywhere in the planner. Without an answer the wish cannot be read, and the rework
  * says so instead of guessing.
  */
-const interpretWish = async (original: PlannedRoute, wish: string, candidates: Candidate[]): Promise<WishPlan> => {
+const interpretWish = async (original: PlannedRoute, wish: string, candidates: Candidate[]): Promise<WishPlan & { aiFallback: AiFallback | null }> => {
   const s = original.surfaces;
   const unpaved = s ? Math.round(((s.gravel ?? 0) + (s.trail ?? 0)) * 100) : null;
   const passed = original.highlights.map(h => `${h.id} | ${h.name.replace(/\s+/g, ' ')} | km ${h.atKm.toFixed(1)}`).join('\n');
@@ -3161,8 +3177,10 @@ const interpretWish = async (original: PlannedRoute, wish: string, candidates: C
     WISH: wish.replace(/\s+/g, ' ')
   });
   logger.info(`[Routes] Rework wish prompt (${prompt.length} chars), wish: ${wish}`);
+  let readBy: string | null = null;
+  let failedBefore: AiFailure[] = [];
   const answer = await generateJson('Route rework', REWORK_SYSTEM_INSTRUCTION, prompt, {
-    temperature: 0.3, maxOutputTokens: 2048, stepMs: SELECT_STEP_MS,
+    temperature: 0.3, maxOutputTokens: 2048, stepMs: SELECT_STEP_MS, onModel: (m, before) => { readBy = m; failedBefore = before; },
     repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
   });
   logger.info(`[Routes] Rework wish answer: ${JSON.stringify(answer)}`);
@@ -3175,7 +3193,8 @@ const interpretWish = async (original: PlannedRoute, wish: string, candidates: C
     distanceKm: Number.isFinite(km) && km >= MIN_DISTANCE_KM && km <= MAX_DISTANCE_KM ? Math.round(km) : null,
     include: ids(answer?.include, 6),
     avoid: ids(answer?.avoid, 12),
-    summary: typeof answer?.summary === 'string' && answer.summary.trim() ? answer.summary.trim().slice(0, 300) : 'Reworked as asked.'
+    summary: typeof answer?.summary === 'string' && answer.summary.trim() ? answer.summary.trim().slice(0, 300) : 'Reworked as asked.',
+    aiFallback: aiFallbackOf(readBy, failedBefore)
   };
 };
 
@@ -3218,7 +3237,7 @@ const runRework = async (
   let { pool, candidates, route } = prepared;
 
   // Custom: the AI reads the wish and picks the knobs; from here on it is an ordinary rework.
-  let plan: WishPlan | null = null;
+  let plan: (WishPlan & { aiFallback: AiFallback | null }) | null = null;
   if (adjust === 'custom' && wish) {
     progress = { step: 'ai' };
     try {
@@ -3317,7 +3336,9 @@ const runRework = async (
   const draft = {
     ...makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
       new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured),
-    via: [...fitted.stops, ...fitted.detours]
+    via: [...fitted.stops, ...fitted.detours],
+    // A wish read by a fallback model says so; otherwise the route keeps what its highlights were picked by.
+    aiFallback: plan?.aiFallback ?? original.aiFallback ?? null
   };
   logger.info(`[Routes] Rework done: ${draft.km.toFixed(1)} km on ${tour.router}, ${draft.highlights.length} highlights (quality ${draft.quality.toFixed(1)}), unpaved ${Math.round(((tour.surfaces.gravel + tour.surfaces.trail) || 0) * 100)}% (was ${Math.round(((original.surfaces?.gravel ?? 0) + (original.surfaces?.trail ?? 0)) * 100)}%)`);
 

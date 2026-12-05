@@ -711,3 +711,6 @@
    stretch shows one dash and reads as solid. */
 .rp-map .rp-line.is-selected.is-unpaved { stroke-dasharray: 6 4; stroke-linecap: butt; }
 .rp-map.is-far .rp-line.is-selected.is-unpaved { stroke-dasharray: 3 2.5; }
+
+/* A route whose highlights a fallback model (or no model) picked: said in the opened card. */
+.rp-card-fallback-note { margin: 0; }
