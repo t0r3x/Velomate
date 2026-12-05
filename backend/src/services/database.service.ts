@@ -348,6 +348,21 @@ export const updateActivityFeedback = (
   stmtUpdateFeedback.run(perceivedExertion, feelingAfterExercise, activityId);
 };
 
+/**
+ * Remove rides that no longer exist in Garmin (findDeletedActivities()), with their GPS track and
+ * their links to saved routes. Plan days they completed keep their status and score: those are
+ * history the coach already judged, and a duplicate's twin usually completes the day anyway.
+ */
+export const deleteActivities = db.transaction((ids: string[]): number => {
+  let removed = 0;
+  for (const id of ids) {
+    removed += db.prepare('DELETE FROM activities WHERE activityId = ?').run(id).changes;
+    db.prepare('DELETE FROM activity_track WHERE activityId = ?').run(id);
+    db.prepare('DELETE FROM route_ride WHERE activityId = ?').run(id);
+  }
+  return removed;
+});
+
 export const upsertActivities = (activities: any[]): void => {
   upsertManyActivities(activities);
 };

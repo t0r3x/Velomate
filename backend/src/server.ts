@@ -8,10 +8,10 @@ import { getGarminClient, trySessionAuth, invalidateAuthCache } from './services
 import { GarminSSOClient } from './services/sso.service';
 import { finalizeLogin } from './services/garmin.service';
 import { loadProfile, saveProfile, calculateDefaultZones } from './services/profile.service';
-import { fetchCyclingActivities, assessProgression, fetchAndStoreRecentFeedback, pushActivityFeedback } from './services/activity.service';
+import { fetchCyclingActivities, assessProgression, fetchAndStoreRecentFeedback, pushActivityFeedback, findDeletedActivities } from './services/activity.service';
 import { syncAndScheduleWorkouts, syncFreeWorkout } from './services/workout.service';
 import {
-  upsertActivities,
+  upsertActivities, deleteActivities,
   getStoredActivities,
   updateActivityFeedback,
   upsertCheckin,
@@ -375,10 +375,13 @@ const syncActivitiesFromGarmin = async (): Promise<boolean> => {
 
     const prevCount = getStoredActivities().length;
     logger.info(`[Sync] Fetching cycling activities from Garmin (currently ${prevCount} stored)…`);
-    const freshActivities = await fetchCyclingActivities(365);
+    const { rides: freshActivities, coveredFrom } = await fetchCyclingActivities(365);
     upsertActivities(freshActivities);
     const newCount = getStoredActivities().length - prevCount;
     logger.info(`[Sync] Fetched ${freshActivities.length} from Garmin → ${newCount > 0 ? `+${newCount} new` : 'no new'} (${getStoredActivities().length} total stored)`);
+    // Rides deleted in Garmin (a duplicate, usually) go here too, or they count twice forever.
+    const deleted = await findDeletedActivities(getStoredActivities(), freshActivities, coveredFrom);
+    if (deleted.length > 0) logger.info(`[Sync] ${deleteActivities(deleted)} ride(s) deleted in Garmin removed`);
 
     // Fetch RPE + feeling from per-activity detail endpoint — awaited so the AI
     // always has the complete picture before generateRecommendation() is called.

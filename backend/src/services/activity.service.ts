@@ -8,7 +8,16 @@ import logger from '../logger';
 const positiveInt = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : null;
 
-export const fetchCyclingActivities = async (days: number = 90) => {
+/** How many activities (all types) one sync asks Garmin for. */
+const ACTIVITY_LIST_SIZE = 300;
+
+/**
+ * The cycling rides of the last `days` days, and `coveredFrom`: the start of the period the
+ * list really covers. That is the cutoff, unless the list was full (ACTIVITY_LIST_SIZE of all
+ * types) before reaching it; then it is the oldest activity in it. A stored ride inside that
+ * period that is not in the list is no longer in Garmin as a ride (findDeletedActivities()).
+ */
+export const fetchCyclingActivities = async (days: number = 90): Promise<{ rides: any[]; coveredFrom: Date }> => {
   const isAuthenticated = await trySessionAuth();
   if (!isAuthenticated) {
     throw new Error('Not authenticated with Garmin Connect.');
@@ -17,10 +26,17 @@ export const fetchCyclingActivities = async (days: number = 90) => {
   const client = getGarminClient();
   // Fetch enough activities to cover the requested period even if the user
   // does many other activity types. 300 covers most scenarios.
-  const activities = await client.getActivities(0, 300);
+  const activities = await client.getActivities(0, ACTIVITY_LIST_SIZE);
 
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - days);
+  let coveredFrom = cutoff;
+  if (activities.length >= ACTIVITY_LIST_SIZE) {
+    const times = activities.map(a => new Date(a.startTimeLocal).getTime()).filter(Number.isFinite);
+    const oldest = times.length ? new Date(Math.min(...times)) : null;
+    // Unknown when no time is readable: then nothing counts as covered.
+    coveredFrom = oldest && oldest > cutoff ? oldest : oldest ? cutoff : new Date();
+  }
 
   // Log all activity types so we can see what Garmin returns
   const sample = activities.map(a => ({
@@ -127,7 +143,61 @@ export const fetchCyclingActivities = async (days: number = 90) => {
       .map(k => `${k}=${typeof firstPowerRaw[k] === 'object' ? JSON.stringify(firstPowerRaw[k]) : firstPowerRaw[k]}`);
     logger.info(`[Activities] Power fields on ${firstPowerRaw.startTimeLocal}: ${powerKeys.join(', ')}`);
   }
-  return mapped;
+  return { rides: mapped, coveredFrom };
+};
+
+/** Garmin's answer for an activity that does not exist (deleted, or merged into another). */
+const isNotFound = (err: any): boolean =>
+  err?.response?.status === 404 || err?.status === 404 || /\(404\)|NotFoundException/.test(String(err?.message ?? ''));
+
+/**
+ * At most this many missing rides are checked per sync; more than SUSPICIOUS_MISSING missing at
+ * once is not believed (a changed list endpoint, a half answer) and nothing is checked.
+ */
+const MISSING_CHECK_LIMIT = 5;
+const SUSPICIOUS_MISSING = 10;
+/** Missing rides Garmin still knows (another type now, say): not asked again until a restart. */
+const stillInGarmin = new Set<string>();
+
+/**
+ * Stored rides that no longer exist in Garmin. The athlete deleted one there, typically a
+ * duplicate: a ride recorded twice (Nov 2026: the same 62 km ride as "cycling" and as
+ * "gravel_cycling"; the deleted copy stayed here, counted twice in fitness, fatigue and the
+ * coach's load, and its feedback was asked for at every sync for weeks).
+ *
+ * A ride is only reported when both say so: it is missing from the list Garmin just gave, within
+ * the period that list covers, AND Garmin answers 404 for the ride itself. The second check is
+ * what keeps a list that came back short from wiping rides. Never throws.
+ */
+export const findDeletedActivities = async (stored: any[], fresh: any[], coveredFrom: Date): Promise<string[]> => {
+  const inList = new Set(fresh.map(a => String(a.activityId)));
+  const missing = stored.filter(a =>
+    !inList.has(String(a.activityId))
+    && !stillInGarmin.has(String(a.activityId))
+    && a.startTime && new Date(a.startTime) >= coveredFrom);
+  if (missing.length === 0) return [];
+  if (missing.length > SUSPICIOUS_MISSING) {
+    logger.warn(`[Activities] ${missing.length} stored rides are missing from Garmin's list: not believed, nothing removed`);
+    return [];
+  }
+  const client = getGarminClient();
+  const deleted: string[] = [];
+  for (const act of missing.slice(0, MISSING_CHECK_LIMIT)) {
+    const id = String(act.activityId);
+    try {
+      await client.getActivity({ activityId: act.activityId });
+      stillInGarmin.add(id);
+      logger.info(`[Activities] Ride ${id} (${act.startTime}) is not in Garmin's ride list but still exists there: kept`);
+    } catch (err: any) {
+      if (isNotFound(err)) {
+        deleted.push(id);
+        logger.info(`[Activities] Ride ${id} "${act.name}" (${act.startTime}) no longer exists in Garmin: removed here too`);
+      } else {
+        logger.warn(`[Activities] Could not check missing ride ${id}: ${err.message}`);
+      }
+    }
+  }
+  return deleted;
 };
 
 /**

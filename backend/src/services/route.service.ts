@@ -237,8 +237,21 @@ const FAMILIAR_KM_COST = 0.5;
 /** A highlight already ridden past is worth this share of a new one when choosing stops and detours. */
 const KNOWN_STOP_VALUE = 0.4;
 
-/** The two lines may be swapped at a stop only where they meet this closely (metres). */
-const SWITCH_GAP_M = 60;
+/**
+ * The two lines may be swapped at a stop only where the arriving line's stop point lies this
+ * close to the other line (metres, measured to its segments, not its points); the new line is
+ * picked up at the nearest place on it, so the join is at most this long and runs straight onto
+ * the new road. Swapping was allowed at 60 m between the two stop points, a straight piece no
+ * router drew that could cut across a field or a path closed to bikes where the routers had
+ * snapped to different roads. Not tighter than 25 m: Garmin and Komoot draw the same road on
+ * different maps, and a cycle path beside the carriageway is the same way too. The cross-
+ * reference log line counts the swaps that were possible, to check this on real loops.
+ */
+const SWITCH_GAP_M = 25;
+/** How far back along the other line, before its own stop, the join is looked for (metres). */
+const SWITCH_SEARCH_M = 150;
+/** Where a swap picks up the other line: the point on it, the index of its next point, and the surface between. */
+interface Join { point: RoutePoint; index: number; surface: SurfaceGroup }
 const SWITCH_COST = 0.05;
 
 /** Detours: highlights this far off the fitted line are worth turning off for (metres). */
@@ -920,6 +933,64 @@ const cutStubs = (tour: RoutedTour, maxM = STUB_MAX_M): RoutedTour => {
   return current;
 };
 
+/** The point `metres` into the line, on it, with its altitude, and the index of the segment it lies on. */
+const pointOnLine = (coords: RoutePoint[], line: LineIndex, metres: number): { point: RoutePoint; seg: number } => {
+  let lo = 0, hi = line.along.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (line.along[mid] <= metres) lo = mid; else hi = mid;
+  }
+  const span = line.along[hi] - line.along[lo];
+  const t = span > 0 ? Math.max(0, Math.min(1, (metres - line.along[lo]) / span)) : 0;
+  const a = coords[lo], b = coords[hi];
+  return { point: { lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng), alt: a.alt + t * (b.alt - a.alt) }, seg: lo };
+};
+
+/**
+ * The line with the stretches [fromM, toM] taken out (in-and-backs), joined where each one
+ * starts and ends. Those two places are where the way in and the way out are still the same
+ * road (within STUB_SAME_M of each other), so the join is that short. Dropping only the points
+ * in between joined the nearest points kept instead: at a junction with long straight roads
+ * either side, a diagonal of hundreds of metres across whatever lay in the corner.
+ * Spans are in line order; one that overlaps the previous is left for the next pass.
+ */
+const withoutSpans = (
+  coords: RoutePoint[], surfaceAt: SurfaceGroup[] | undefined, line: LineIndex, spans: Array<{ fromM: number; toM: number }>
+): { coords: RoutePoint[]; surfaceAt: SurfaceGroup[] | undefined } => {
+  const cuts: Array<{ fromM: number; toM: number }> = [];
+  for (const span of [...spans].sort((a, b) => a.fromM - b.fromM)) {
+    if (cuts.length === 0 || span.fromM >= cuts[cuts.length - 1].toM) cuts.push(span);
+  }
+  const outCoords: RoutePoint[] = [];
+  const outSurface: SurfaceGroup[] = [];
+  // A point put in where a cut starts or ends that lands on the point before it takes its place.
+  let justCut = false;
+  const push = (p: RoutePoint, s: SurfaceGroup, inserted: boolean) => {
+    if ((inserted || justCut) && outCoords.length > 0 && distanceKm(outCoords[outCoords.length - 1], p) * 1000 < 1) {
+      outSurface[outSurface.length - 1] = s;
+    } else {
+      outCoords.push(p);
+      outSurface.push(s);
+    }
+    justCut = inserted;
+  };
+  let next = 0;
+  for (let i = 0; i < coords.length; i++) {
+    const m = line.along[i];
+    if (cuts.some(c => m > c.fromM && m < c.toM)) continue;
+    while (next < cuts.length && cuts[next].toM <= m) {
+      const into = pointOnLine(coords, line, cuts[next].fromM);
+      const outOf = pointOnLine(coords, line, cuts[next].toM);
+      // The way in up to where the cut starts; the short join on the surface of the way out.
+      push(into.point, surfaceAt?.[outOf.seg] ?? 'unknown', true);
+      push(outOf.point, surfaceAt?.[outOf.seg] ?? 'unknown', true);
+      next++;
+    }
+    push(coords[i], surfaceAt?.[i] ?? 'unknown', false);
+  }
+  return { coords: outCoords, surfaceAt: surfaceAt ? outSurface : undefined };
+};
+
 const cutStubsOnce = (tour: RoutedTour, maxM: number): RoutedTour => {
   if (tour.coords.length < 10) return tour;
   const line = indexLine(tour.coords);
@@ -929,9 +1000,7 @@ const cutStubsOnce = (tour: RoutedTour, maxM: number): RoutedTour => {
   // A loop that is mostly one road out and back would lose most of itself.
   if (stubs.reduce((sum, st) => sum + st.toM - st.fromM, 0) > total * STUB_MAX_SHARE) return tour;
 
-  const keep = (i: number) => !stubs.some(st => line.along[i] > st.fromM && line.along[i] < st.toM);
-  const coords = tour.coords.filter((_, i) => keep(i));
-  const surfaceAt = tour.surfaceAt?.filter((_, i) => keep(i));
+  const { coords, surfaceAt } = withoutSpans(tour.coords, tour.surfaceAt, line, stubs);
   const share = lineKm(coords) / Math.max(lineKm(tour.coords), 0.001);
   const before = climbOf(tour.coords);
   const after = climbOf(coords);
@@ -1023,9 +1092,47 @@ const crossReference = (
         - (avoid ? FAMILIAR_KM_COST * familiarKm(line, avoid, from, line.along[at[k + 1]]) : 0)
       );
     }
-    return { tour, at, km, value, total: passed.length, unpavedKm };
+    return { tour, line, at, km, value, total: passed.length, unpavedKm };
   });
   const n = variants.length;
+
+  /**
+   * Where line v picks up line u when u has ridden stretch leg - 1 and v rides stretch leg: the
+   * place on v nearest u's stop point, as the point itself (on v's road, with v's altitude) and
+   * the index of v's first point after it. Null when u's stop point does not lie on v.
+   *
+   * Looked for only up to v's own stop (the segment it lies on included): picked up after it, the
+   * joined line would skip the stop that v's stretch is credited for in the scoring.
+   */
+  const joinAt = (u: number, v: number, leg: number): Join | null => {
+    const from = variants[u].tour.coords[variants[u].at[leg]];
+    const { tour: { coords }, at, line } = variants[v];
+    const project = projector(from);
+    const stopM = line.along[at[leg]];
+    const first = Math.max(at[leg - 1] + 1, 1);
+    const last = Math.min(at[leg] + 1, at[leg + 1]);
+    let best = Infinity;
+    let join: Join | null = null;
+    for (let i = first; i <= last; i++) {
+      if (line.along[i] < stopM - SWITCH_SEARCH_M) continue;
+      const [ax, ay] = project(coords[i - 1]);
+      const [bx, by] = project(coords[i]);
+      const dx = bx - ax, dy = by - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+      const d = Math.hypot(ax + t * dx, ay + t * dy);
+      if (d < best) {
+        best = d;
+        const a = coords[i - 1], b = coords[i];
+        join = {
+          index: i,
+          point: { lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng), alt: a.alt + t * (b.alt - a.alt) },
+          surface: variants[v].tour.surfaceAt?.[i - 1] ?? 'unknown'
+        };
+      }
+    }
+    return best <= SWITCH_GAP_M ? join : null;
+  };
 
   const score = (v: number, leg: number): number => {
     const shorter = Math.min(...variants.map(x => x.km[leg]));
@@ -1035,13 +1142,18 @@ const crossReference = (
   // lines can only be swapped at a stop where they meet.
   const best: number[][] = [variants.map((_, v) => score(v, 0))];
   const cameFrom: number[][] = [variants.map((_, v) => v)];
+  // joins[leg][u][v]: where v's stretch is picked up after u's (joinAt), null where they do not
+  // meet; unused for u === v (the line simply goes on).
+  const joins: Array<Array<Array<Join | null>>> = [[]];
+  let possibleSwaps = 0;
   for (let leg = 1; leg < legs; leg++) {
     best.push(new Array(n).fill(-Infinity));
     cameFrom.push(variants.map((_, v) => v));
+    joins.push(variants.map((_, u) => variants.map((__, v) => (u === v ? null : joinAt(u, v, leg)))));
+    possibleSwaps += joins[leg].flat().filter(j => j !== null).length;
     for (let v = 0; v < n; v++) {
       for (let u = 0; u < n; u++) {
-        const meets = u === v || distanceKm(variants[u].tour.coords[variants[u].at[leg]], variants[v].tour.coords[variants[v].at[leg]]) * 1000 <= SWITCH_GAP_M;
-        if (!meets) continue;
+        if (u !== v && joins[leg][u][v] === null) continue;
         const total = best[leg - 1][u] - (u === v ? 0 : SWITCH_COST);
         if (total > best[leg][v]) { best[leg][v] = total; cameFrom[leg][v] = u; }
       }
@@ -1052,33 +1164,52 @@ const crossReference = (
   choice[legs - 1] = best[legs - 1].indexOf(Math.max(...best[legs - 1]));
   for (let leg = legs - 1; leg > 0; leg--) choice[leg - 1] = cameFrom[leg][choice[leg]];
 
-  const kmBy = variants.map((x, v) => choice.reduce((sum, c, leg) => sum + (c === v ? x.km[leg] : 0), 0));
-  const totalKm = kmBy.reduce((a, b) => a + b, 0);
-  const garminKm = garmin ? kmBy[0] : 0;
   const names = variants.map((x, v) => (isGarmin(v) ? 'Garmin' : `Komoot ${x.tour.profile ?? ''}`.trim()));
   const describe = (x: typeof variants[number]) => `${(x.tour.distanceM / 1000).toFixed(1)} km / ${x.total} highlights / ${x.tour.surfaceAt ? `${x.unpavedKm.toFixed(1)} km unpaved` : 'surface unknown'}`;
-  logger.info(`[Routes] Cross-reference: ${variants.map((x, v) => `${names[v]} ${describe(x)}`).join(', ')}, stretches ${choice.map(c => (isGarmin(c) ? 'G' : c === (garmin ? 1 : 0) ? 'K' : 'R')).join('')}`);
+  // possible: how many (stop, line, other line) swaps the lines allowed. Near zero on many loops
+  // means SWITCH_GAP_M is too tight for how far apart Garmin's and Komoot's maps draw a road.
+  logger.info(`[Routes] Cross-reference: ${variants.map((x, v) => `${names[v]} ${describe(x)}`).join(', ')}, stretches ${choice.map(c => (isGarmin(c) ? 'G' : c === (garmin ? 1 : 0) ? 'K' : 'R')).join('')} (${possibleSwaps} swap(s) possible at ${Math.max(0, legs - 1)} stop(s))`);
 
   const used = [...new Set(choice)];
   if (used.length === 1) return { ...variants[used[0]].tour, garminShare: isGarmin(used[0]) ? 1 : 0 };
 
   const coords: RoutedTour['coords'] = [];
   const surfaceAt: NonNullable<RoutedTour['surfaceAt']> = [];
+  let garminM = 0;
   for (let leg = 0; leg < legs; leg++) {
-    const v = variants[choice[leg]];
-    // The stop itself is the last point of one stretch and the first of the next.
-    const from = leg > 0 && choice[leg - 1] === choice[leg] ? v.at[leg] + 1 : v.at[leg];
+    const c = choice[leg];
+    const v = variants[c];
+    const startsAt = coords.length;
+    let from = v.at[leg];
+    if (leg > 0 && choice[leg - 1] === c) {
+      // The stop itself is the last point of one stretch and the first of the next.
+      from = v.at[leg] + 1;
+    } else if (leg > 0) {
+      // A swap: from the old line's stop point onto the new line's road, at the place on it
+      // nearest that point (within SWITCH_GAP_M), then along the new line. The piece between
+      // the two lies on the new road, so it gets the new line's surface.
+      const join = joins[leg][choice[leg - 1]][c]!;
+      surfaceAt[surfaceAt.length - 1] = join.surface;
+      if (distanceKm(coords[coords.length - 1], join.point) * 1000 > 1 && distanceKm(join.point, v.tour.coords[join.index]) * 1000 > 1) {
+        coords.push(join.point);
+        surfaceAt.push(join.surface);
+      }
+      from = join.index;
+    }
     for (let i = from; i <= v.at[leg + 1]; i++) {
       coords.push(v.tour.coords[i]);
       surfaceAt.push(v.tour.surfaceAt?.[i] ?? 'unknown');
     }
+    // This stretch as it ended up in the line, the swap's piece included.
+    if (isGarmin(c)) garminM += lineKm(coords.slice(Math.max(0, startsAt - 1))) * 1000;
   }
-  const withGarmin = garminKm > 0;
+  const totalM = lineKm(coords) * 1000;
+  const withGarmin = garminM > 0;
   const climb = climbOf(coords);
   // Where one line's stretch arrives at a stop along the road the next stretch leaves by, the
   // joined line turns on the spot: a stub no engine drew.
   return cutStubs({
-    distanceM: lineKm(coords) * 1000,
+    distanceM: totalM,
     durationS: 0,
     // Garmin's stretches carry no altitude yet: a line with any is finished like a Garmin one.
     // Komoot's carry theirs, so a line of Komoot stretches alone is measured as it stands.
@@ -1087,7 +1218,7 @@ const crossReference = (
     surfaceAt,
     surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 },
     router: withGarmin ? 'mixed' : 'komoot',
-    garminShare: Math.round((garminKm / Math.max(totalKm, 0.001)) * 100) / 100,
+    garminShare: Math.round((garminM / Math.max(totalM, 1)) * 100) / 100,
     komootVariant: komoots[0]
   });
 };
@@ -2742,8 +2873,10 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     const tour = await finishGarminTour(loop.tour);
     checked++;
     const unpaved = unpavedShare(tour);
-    if (unpaved !== null && unpaved < MIN_UNPAVED_SHARE[req.type]) {
-      logger.info(`[Routes] Garmin loop of ${loop.km.toFixed(1)} km left out: ${Math.round(unpaved * 100)}% unpaved is too little for ${config.label}`);
+    // A gravel or mtb loop whose surface Garmin could not tell is left out too: popular with
+    // gravel riders is often asphalt, and nothing here could show it is not.
+    if (MIN_UNPAVED_SHARE[req.type] > 0 && (unpaved === null || unpaved < MIN_UNPAVED_SHARE[req.type])) {
+      logger.info(`[Routes] Garmin loop of ${loop.km.toFixed(1)} km left out: ${unpaved === null ? 'surface unknown' : `${Math.round(unpaved * 100)}% unpaved is too little`} for ${config.label}`);
       continue;
     }
     drafts.push({ ...loop, tour: { ...tour, garminShare: 1 } });
@@ -2954,7 +3087,8 @@ const spliceTour = (tour: RoutedTour, iA: number, iB: number, stretch: RoutedTou
     // Komoot's own line through the stretch spliced into a Komoot line is that; anything else has
     // none, and Garmin's stretches then stay without altitude.
     komootVariant: komootOnly ? undefined
-      : tour.router === 'komoot' && stretch.komootVariant ? spliceTour(tour, iA, iB, stretch.komootVariant) : undefined
+      : tour.router === 'komoot' && stretch.komootVariant && endsMeet(stretch.komootVariant, tour.coords[iA], tour.coords[iB])
+        ? spliceTour(tour, iA, iB, stretch.komootVariant) : undefined
   };
   joined.surfaces = surfaceShares(joined);
   // Where the new stretch leaves or rejoins the line, it can turn on the spot.
@@ -3048,6 +3182,11 @@ const offTheAsphalt = async (
       } catch (err: any) {
         logger.warn(`[Routes] Off the asphalt: could not be routed (${err.message})`);
         break;
+      }
+      // Spliced in between two points of the line, so it must start and end on them.
+      if (!endsMeet(stretch, tour.coords[iA], tour.coords[iB])) {
+        logger.info('[Routes] Off the asphalt: the way around does not start or end on the line, not kept');
+        continue;
       }
       const next = spliceTour(tour, iA, iB, stretch);
       const nextLine = indexLine(next.coords);
@@ -3410,16 +3549,46 @@ export const editState = (id: number): { canUndo: boolean; canRedo: boolean } =>
  */
 export const forgetRouteEdit = (id: number): void => { editHistory.delete(id); waypointCache.delete(id); };
 
-/** Komoot's line for the bike type through the points, with Garmin's popularity routing when Komoot fails. */
-const routeStretch = async (type: RouteType, points: LatLng[]): Promise<RoutedTour> => {
+/**
+ * Komoot's line for the bike type through the points, with Garmin's popularity routing when Komoot
+ * fails. With `fixedEnds` the line is spliced between two points of a kept line, so it must start
+ * and end on them (endsMeet()): a router that snapped either end to another road would leave a
+ * straight jump between the kept line and the new stretch. Garmin is then asked too (a line Garmin
+ * drew may run where Komoot's profile will not go), and a RouteError says so when neither meets.
+ */
+const routeStretch = async (type: RouteType, points: LatLng[], fixedEnds = false): Promise<RoutedTour> => {
+  const first = points[0];
+  const last = points[points.length - 1];
+  let komootErr: any = null;
   try {
-    return await routeThrough(ROUTE_TYPES[type].komootSport, points);
+    const komoot = await routeThrough(ROUTE_TYPES[type].komootSport, points);
+    if (!fixedEnds || endsMeet(komoot, first, last)) return komoot;
+    logger.warn('[Routes] Edit: Komoot\'s stretch does not start or end on the line, trying Garmin');
   } catch (err: any) {
+    komootErr = err;
     logger.warn(`[Routes] Edit: Komoot did not route (${err.message}), trying Garmin`);
-    if (!(await garminRoutingAvailable())) throw err;
-    return finishGarminTour(await garminRouteThrough(type, points));
   }
+  if (!(await garminRoutingAvailable())) {
+    if (komootErr) throw komootErr;
+  } else {
+    const garmin = await finishGarminTour(await garminRouteThrough(type, points)).catch((err: any) => {
+      if (komootErr) throw komootErr;
+      logger.warn(`[Routes] Edit: Garmin did not route either (${err.message})`);
+      return null;
+    });
+    if (garmin && (!fixedEnds || endsMeet(garmin, first, last))) return garmin;
+  }
+  throw new RouteError(422, 'The new stretch could not be joined to the route on a road you can ride here. Try placing the point a little differently.');
 };
+
+/** A new stretch spliced between two points of a kept line may start and end this far from them (metres). */
+const SPLICE_GAP_M = 25;
+
+/** Whether a routed stretch starts at `from` and ends at `to`, within SPLICE_GAP_M. */
+const endsMeet = (stretch: RoutedTour, from: LatLng, to: LatLng): boolean =>
+  stretch.coords.length > 1
+  && distanceKm(stretch.coords[0], from) * 1000 <= SPLICE_GAP_M
+  && distanceKm(stretch.coords[stretch.coords.length - 1], to) * 1000 <= SPLICE_GAP_M;
 
 /**
  * A hand edit: the line grabbed at `from` and dropped at `to` (a new via point between the two
@@ -3479,7 +3648,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   while (iB - 1 > iA && line.along[iB - 1] >= nextAt) iB--;
 
   // No `progress` here: it is what a reloaded planner reads as "a generation is running".
-  const stretch = await routeStretch(original.type, [coords[iA], to, coords[iB]]);
+  const stretch = await routeStretch(original.type, [coords[iA], to, coords[iB]], true);
   let newCoords = [...coords.slice(0, iA), ...stretch.coords, ...coords.slice(iB + 1)];
   // The surface per point goes along: the kept parts as stored, the new stretch as its router said.
   const oldSurface = surfacesOfLine(original.surfaceLine, coords.length);
@@ -3500,10 +3669,9 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
       && !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
   });
   if (turns.length > 0) {
-    const cutLine = indexLine(newCoords);
-    const kept = (i: number) => !turns.some(st => cutLine.along[i] > st.fromM && cutLine.along[i] < st.toM);
-    newSurface = newSurface.filter((_, i) => kept(i));
-    newCoords = newCoords.filter((_, i) => kept(i));
+    const cut = withoutSpans(newCoords, newSurface, newLine, turns);
+    newCoords = cut.coords;
+    newSurface = cut.surfaceAt!;
     logger.info(`[Routes] Edit: ${turns.length} U-turn(s) at a join cut`);
   }
 
@@ -3614,12 +3782,7 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
     const tip = routedLine.pointAt((st.fromM + st.toM) / 2);
     return !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
   });
-  const keep = (i: number) => !made.some(st => routedLine.along[i] > st.fromM && routedLine.along[i] < st.toM);
-  const tour: RoutedTour = made.length === 0 ? routed : {
-    ...routed,
-    coords: routed.coords.filter((_, i) => keep(i)),
-    surfaceAt: routed.surfaceAt?.filter((_, i) => keep(i))
-  };
+  const tour: RoutedTour = made.length === 0 ? routed : { ...routed, ...withoutSpans(routed.coords, routed.surfaceAt, routedLine, made) };
   if (made.length > 0) logger.info(`[Routes] Reverse: ${made.length} in-and-back(s) the routing made cut`);
   const simplified = simplifyWithSurface(tour);
   let geometry = simplified.geometry;

@@ -133,7 +133,13 @@ export const withGarminSurface = async (tour: RoutedTour): Promise<RoutedTour> =
     const sections: Array<[number, number]> = (Array.isArray(unpaved?.unpavedCourseSections) ? unpaved.unpavedCourseSections : [])
       .map((s: any): [number, number] => [Number(s?.startDistance), Number(s?.endDistance)])
       .filter(([from, to]: [number, number]) => Number.isFinite(from) && Number.isFinite(to) && to > from);
-    if (sections.length === 0 && !Number.isFinite(Number(unpaved?.unpavedPercentage))) return tour;
+    const percentage = Number(unpaved?.unpavedPercentage);
+    // No sections is "all paved" only when Garmin says 0% too. With a share above zero the sections
+    // were there but in a shape this code cannot read: unknown, not a line marked paved throughout.
+    if (sections.length === 0 && !(Number.isFinite(percentage) && percentage === 0)) {
+      if (Number.isFinite(percentage)) logger.warn(`[Garmin routes] Surface answer says ${percentage}% unpaved but has no readable sections: surface left unknown`);
+      return tour;
+    }
 
     const total = at[at.length - 1];
     let unpavedM = 0;
@@ -152,10 +158,11 @@ export const withGarminSurface = async (tour: RoutedTour): Promise<RoutedTour> =
 };
 
 /**
- * Altitude and the unpaved share for a Garmin-routed line. Both are detail: when either call
- * fails the tour is returned as far as it got, flat and with an unknown surface. A tour that
- * already carries its surface per point (withGarminSurface, or a line mixed with Komoot's)
- * keeps it.
+ * Altitude and the unpaved share for a Garmin-routed line. The two calls are independent: when
+ * the altitude fails the line stays flat but is still asked for its surface (a gravel loop of
+ * unknown surface would skip the minimum-unpaved check), and when the surface fails it stays
+ * unknown. A tour that already carries its surface per point (withGarminSurface, or a line
+ * mixed with Komoot's) keeps it.
  */
 export const finishGarminTour = async (tour: RoutedTour): Promise<RoutedTour> => {
   let coords = tour.coords;
@@ -170,7 +177,7 @@ export const finishGarminTour = async (tour: RoutedTour): Promise<RoutedTour> =>
     }
   } catch (err: any) {
     logger.warn(`[Garmin routes] Elevation lookup failed: ${err.message}`);
-    return tour;
+    return tour.surfaceAt ? tour : withGarminSurface(tour);
   }
 
   const { up, down } = climb(coords);
