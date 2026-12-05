@@ -307,6 +307,9 @@ const parseLooseJson = (raw: string): any => {
  * like the rest of the app; it does not touch gemini_last_model, which describes the plan.
  * Throws when there is no key, the answer is empty, cut off or not JSON.
  */
+/** Extra output tokens for a thinking model's reasoning in generateJson(); a ceiling, not a cost. */
+const JSON_THINKING_HEADROOM = 8192;
+
 export const generateJson = async (
   label: string,
   systemInstruction: string,
@@ -320,16 +323,22 @@ export const generateJson = async (
   const key = getGeminiKey();
   if (!key) throw new Error('AI API key not configured.');
 
-  const buildBody = (m: string) => ({
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      temperature: opts.temperature ?? 0.2,
-      maxOutputTokens: opts.maxOutputTokens ?? 8192,
-      thinkingConfig: thinkingConfigFor(m)
-    }
-  });
+  // maxOutputTokens is the caller's budget for the answer. Thinking tokens count against the
+  // same limit, so a thinking model gets JSON_THINKING_HEADROOM on top: Hydrogen at 'low'
+  // thought 3855 tokens on a route selection and cut a 4096 budget off mid-answer (Dec 2026).
+  const buildBody = (m: string) => {
+    const thinkingConfig = thinkingConfigFor(m);
+    return {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: opts.temperature ?? 0.2,
+        maxOutputTokens: (opts.maxOutputTokens ?? 8192) + (thinkingConfig ? JSON_THINKING_HEADROOM : 0),
+        thinkingConfig
+      }
+    };
+  };
 
   // quickMs: a small job the caller can do without (it has its own fallback). It goes straight
   // to the last model of the chain, the fastest one the athlete's settings allow, and gets
