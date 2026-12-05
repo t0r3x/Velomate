@@ -1210,6 +1210,60 @@ interface Detour {
 }
 
 /**
+ * The points a highlight is routed through: a long segment from the end the line reaches first,
+ * through its middle, to the other; anything else its middle.
+ */
+const throughPoints = (h: Highlight, line: LineIndex): LatLng[] => {
+  const mid = { lat: h.lat, lng: h.lng };
+  if (h.kind === 'segment' && h.lengthM >= 600) {
+    return line.nearest(h.start).at <= line.nearest(h.end).at ? [h.start, mid, h.end] : [h.end, mid, h.start];
+  }
+  return [mid];
+};
+
+/** A turn-off may also be ridden as a way around: leaving the line up to this far before it and rejoining up to this far after (metres). */
+const WAY_AROUND_REACH_M = 2000;
+const WAY_AROUND_STEP_M = 250;
+
+/**
+ * What turning off for a highlight adds to the loop (km), the cheaper of two ways to ride it.
+ * Out to it and back to the line, on roads a third longer than the straight line; or as a way
+ * around, leaving the line before it and rejoining after, in place of the stretch in between.
+ * A gravel strip 800 m beside a straight road is not 2 km out and back but a few hundred metres
+ * more than the road: the athlete's own edit of a generated route took 4 km of gravel, cobbles
+ * and sand for 3.5 km of asphalt, 0.45 km more, which the out-and-back estimate put at 2.1 km
+ * and so last in line. The way around never skips `fixedAt` (a stop, a turn-off already taken,
+ * a highlight the line passes), and its roads are taken to wind like the line it replaces
+ * (1.05-1.3 times the straight line).
+ */
+const turnOffCostKm = (h: Highlight, near: { metres: number; at: number }, line: LineIndex, fixedAt: number[]): number => {
+  const outAndBack = Math.max(0.2, (2 * near.metres * 1.3) / 1000);
+  const total = line.along[line.along.length - 1];
+  // A fixed point right at the turn-off (a stop beside the highlight) is a limit too: the way
+  // around may then only leave or rejoin there, never skip it.
+  const lo = Math.max(0, near.at - WAY_AROUND_REACH_M, ...fixedAt.filter(m => m <= near.at));
+  const hi = Math.min(total, near.at + WAY_AROUND_REACH_M, ...fixedAt.filter(m => m >= near.at));
+  const through = throughPoints(h, line);
+  const entry = through[0];
+  const exit = through[through.length - 1];
+  const inner = through.length > 1 ? h.lengthM : 0;
+  let best = Infinity;
+  for (let a = near.at; a >= lo; a -= WAY_AROUND_STEP_M) {
+    const pa = line.pointAt(a);
+    for (let b = near.at; b <= hi; b += WAY_AROUND_STEP_M) {
+      const replaced = b - a;
+      if (replaced < WAY_AROUND_STEP_M) continue;
+      const pb = line.pointAt(b);
+      const chord = distanceKm(pa, pb) * 1000;
+      const winding = chord > 50 ? Math.max(1.05, Math.min(1.3, replaced / chord)) : 1.3;
+      const extra = winding * (distanceKm(pa, entry) + distanceKm(exit, pb)) * 1000 + inner - replaced;
+      if (extra < best) best = extra;
+    }
+  }
+  return Math.min(outAndBack, Math.max(0.2, best / 1000));
+};
+
+/**
  * The turn-offs worth taking. A loop fitted to its distance still rides past highlights a
  * few hundred metres to one side, because nothing sent it there; this adds the best of those
  * as extra stops and routes the loop once more. "Best" is what it is worth (a segment more
@@ -1244,6 +1298,16 @@ const addDetours = async (
   const passedNames = new Set(passed.map(h => normaliseName(h.name)));
   const baseValue = worth(fitted.tour, passed);
   const baseDoubled = doubledKm(fitted.tour.coords);
+  const at = waypointIndices(fitted.tour.coords, waypoints);
+  // What a way around must not skip: the stops, the earlier turn-offs, the highlights passed; a
+  // segment by both its ends as well as its middle.
+  const byId = new Map(pool.map(h => [h.id, h]));
+  const endsAt = (h: Highlight | undefined) => (h && h.kind === 'segment' ? [line.nearest(h.start).at, line.nearest(h.end).at] : []);
+  const fixedAt = [
+    ...at.slice(1, -1).map(i => line.along[i]),
+    ...fitted.detours.flatMap(h => [line.nearest(h).at, ...endsAt(h)]),
+    ...passed.flatMap(h => [h.atM, ...endsAt(byId.get(h.id))])
+  ];
 
   const off = pool
     .filter(h => !passedIds.has(h.id) && !passedNames.has(normaliseName(h.name)) && line.mayBeWithin(h, tilt.detourReachM))
@@ -1259,8 +1323,7 @@ const addDetours = async (
         // Where unpaved is wanted (gravel, mtb, a "more unpaved" rework), a turn-off to sand or
         // forest track is worth more than one to a church; not on a "more paved" rework.
         * (tilt.unpavedKm > 0 && looksUnpaved(h) ? 1.5 : 1),
-      // Out to it and back to the line, on roads a third longer than the straight line.
-      costKm: Math.max(0.2, (2 * near.metres * 1.3) / 1000)
+      costKm: turnOffCostKm(h, near, line, fixedAt)
     };
   }).sort((a, b) => b.value / b.costKm - a.value / a.costKm);
 
@@ -1277,15 +1340,7 @@ const addDetours = async (
   if (picked.length === 0) return fitted;
 
   /** The fitted loop's own stops with the detours slotted in where their turn-off lies. */
-  const at = waypointIndices(fitted.tour.coords, waypoints);
-  const throughOf = (h: Highlight): Waypoint[] => {
-    const mid = { lat: h.lat, lng: h.lng };
-    let through: LatLng[] = [mid];
-    if (h.kind === 'segment' && h.lengthM >= 600) {
-      through = line.nearest(h.start).at <= line.nearest(h.end).at ? [h.start, mid, h.end] : [h.end, mid, h.start];
-    }
-    return through.map(p => ({ lat: p.lat, lng: p.lng, stopId: h.id }));
-  };
+  const throughOf = (h: Highlight): Waypoint[] => throughPoints(h, line).map(p => ({ lat: p.lat, lng: p.lng, stopId: h.id }));
   const earlier = fitted.detours.map(h => ({ atM: line.nearest(h).at, points: throughOf(h) }));
   const withDetours = (detours: Detour[]): Waypoint[] => {
     const stops: Array<{ atM: number; points: Waypoint[] }> = [
@@ -2592,7 +2647,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
           // A session that wants flowing road is not sent looking for sand.
           const fitted = isFlowSession(req)
             ? settled
-            : await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
+            : await offTheAsphalt(req.start,
+              await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
+              pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
           const tour = await finish(fitted.tour);
           built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours] }, tour, fitted };
           // Shown straight away, with a name written in code until the AI names the batch.
@@ -2808,6 +2865,190 @@ const roughen = async (
     && km >= targetKm * SETTLE_LOW && km <= targetKm * SETTLE_HIGH;
   logger.info(`[Routes] Rougher line: unpaved ${Math.round(share * 100)}% → ${Math.round(newShare * 100)}%, ${before} → ${after} highlights, ${km.toFixed(1)} km, ${better ? 'kept' : 'not kept'}`);
   return better ? { tour: tried.tour, stops: fitted.stops, detours: fitted.detours } : fitted;
+};
+
+/** Gravel and mtb: a paved stretch at least this long gets one go at an unpaved way around it (metres). */
+const PAVED_RUN_MIN_M = 2000;
+/** Something else shorter than this inside a paved stretch (a crossing, a bridge) does not end it (metres). */
+const PAVED_RUN_GAP_M = 200;
+/** At most this many paved stretches per route are tried, the longest first. */
+const PAVED_RUNS_TRIED = 2;
+/** A way around goes through at most this many unpaved highlights beside the stretch. */
+const WAY_AROUND_STOPS = 3;
+/** A way around is only taken when it adds at least this much unpaved riding (km). */
+const UNPAVED_GAIN_MIN_KM = 0.5;
+
+/** The stretches of a line paved for at least PAVED_RUN_MIN_M, as [fromM, toM], longest first. */
+const pavedRuns = (tour: RoutedTour, line: LineIndex): Array<{ fromM: number; toM: number }> => {
+  const runs: Array<{ fromM: number; toM: number }> = [];
+  if (!tour.surfaceAt) return runs;
+  let from = -1;
+  let to = -1;
+  for (let i = 0; i < tour.coords.length - 1; i++) {
+    if (tour.surfaceAt[i] !== 'paved') continue;
+    if (from >= 0 && line.along[i] - to > PAVED_RUN_GAP_M) {
+      runs.push({ fromM: from, toM: to });
+      from = -1;
+    }
+    if (from < 0) from = line.along[i];
+    to = line.along[i + 1];
+  }
+  if (from >= 0) runs.push({ fromM: from, toM: to });
+  return runs.filter(r => r.toM - r.fromM >= PAVED_RUN_MIN_M).sort((a, b) => (b.toM - b.fromM) - (a.toM - a.fromM));
+};
+
+/**
+ * `tour` with its points iA..iB replaced by `stretch`, which was routed from point iA to point
+ * iB. Distance, time and climbing change by what the line gained or lost, as in cutStubs(); a
+ * line with any Garmin stretch is left to finish() for its altitude, as crossReference() does.
+ */
+const spliceTour = (tour: RoutedTour, iA: number, iB: number, stretch: RoutedTour): RoutedTour => {
+  const surfacesOf = (t: RoutedTour): SurfaceGroup[] =>
+    t.surfaceAt?.length === t.coords.length ? t.surfaceAt : new Array<SurfaceGroup>(t.coords.length).fill('unknown');
+  const coords = [...tour.coords.slice(0, iA), ...stretch.coords, ...tour.coords.slice(iB + 1)];
+  const own = surfacesOf(tour);
+  // A surface belongs to the stretch that starts at its point: the routed piece's last point ends
+  // on coords[iB], so the stretch from there on keeps its own surface.
+  const surfaceAt = [...own.slice(0, iA), ...surfacesOf(stretch).slice(0, -1), ...own.slice(iB)];
+  const oldKm = Math.max(lineKm(tour.coords), 0.001);
+  const newKm = lineKm(coords);
+  const stretchKm = lineKm(stretch.coords);
+  const keptKm = Math.max(0, oldKm - lineKm(tour.coords.slice(iA, iB + 1)));
+  const garminShareOf = (t: RoutedTour) => t.garminShare ?? (t.router === 'garmin' ? 1 : 0);
+  const komootOnly = tour.router === 'komoot' && stretch.router === 'komoot';
+  const before = climbOf(tour.coords);
+  const after = climbOf(coords);
+  const joined: RoutedTour = {
+    ...tour,
+    coords,
+    surfaceAt,
+    distanceM: tour.distanceM * (newKm / oldKm),
+    durationS: tour.durationS * (newKm / oldKm),
+    elevationUp: !komootOnly ? 0 : before.up > 0 ? tour.elevationUp * (after.up / before.up) : after.up,
+    elevationDown: !komootOnly ? 0 : before.down > 0 ? tour.elevationDown * (after.down / before.down) : after.down,
+    router: komootOnly ? 'komoot' : 'mixed',
+    garminShare: Math.round(((garminShareOf(tour) * keptKm + garminShareOf(stretch) * stretchKm) / Math.max(newKm, 0.001)) * 100) / 100,
+    // What finish() falls back on when Garmin cannot give the mixed line its altitude: it must be
+    // this line, or the route would quietly go back to the old one while listing the new stops.
+    // Komoot's own line through the stretch spliced into a Komoot line is that; anything else has
+    // none, and Garmin's stretches then stay without altitude.
+    komootVariant: komootOnly ? undefined
+      : tour.router === 'komoot' && stretch.komootVariant ? spliceTour(tour, iA, iB, stretch.komootVariant) : undefined
+  };
+  joined.surfaces = surfaceShares(joined);
+  // Where the new stretch leaves or rejoins the line, it can turn on the spot.
+  return cutStubs(joined);
+};
+
+/**
+ * A gravel or mountain bike loop that is unpaved enough on the whole can still ride kilometres
+ * of straight asphalt in one go, with gravel a few hundred metres to the side. roughen() does not
+ * look (it judges the whole loop), the AI never saw those highlights (too quiet to be offered),
+ * and every router took the direct road between two stops. A real gravel loop rode 3.5 km of
+ * asphalt out of Tilburg at 46% unpaved overall; the athlete moved it onto two gravel strips
+ * beside it for 0.45 km more.
+ *
+ * So the longest paved stretches (PAVED_RUN_MIN_M and up) are routed once more, through the
+ * unpaved-looking highlights (looksUnpaved()) within turn-off reach of them, keeping every stop
+ * on the stretch. Only that stretch changes. Taken when it adds UNPAVED_GAIN_MIN_KM of unpaved
+ * riding, every kilometre more buys at least one off the asphalt, the line is worth no less
+ * (highlights, surface, known road as in addDetours()), rides no more road twice, and stays in
+ * the distance band (or no further outside it than it was). With more than one highlight, the
+ * best one alone is tried when all of them together are not taken.
+ */
+const offTheAsphalt = async (
+  start: LatLng, fitted: FittedLoop, pool: Highlight[], targetKm: number, type: RouteType, ownSport: string, route: Router,
+  avoid: RiddenIndex | null, tilt: Tilt
+): Promise<FittedLoop> => {
+  if (type === 'road' || tilt.unpavedKm <= 0 || !fitted.tour.surfaceAt) return fitted;
+  const chosen: Highlight[] = [...fitted.stops.filter(c => c.id > 0), ...fitted.detours];
+  const chosenIds = new Set(chosen.map(h => h.id));
+  const worth = (tour: RoutedTour, line: LineIndex) =>
+    passedHighlights(line, pool, chosenIds, ownSport).reduce((sum, h) => sum + highlightValue(h, ownSport), 0)
+    + tilt.unpavedKm * unpavedKmOf(tour)
+    - (avoid ? FAMILIAR_KM_COST * familiarKm(line, avoid) : 0);
+
+  // Measured as finish() will leave it: a stub still in the line is cut there anyway, and must not
+  // be credited to a way around because spliceTour() happened to cut it along with its joins.
+  let tour = cutStubs(fitted.tour);
+  let line = indexLine(tour.coords);
+  const added: Highlight[] = [];
+  /** The middle of every stretch tried, so it is not tried again after positions have moved. */
+  const tried: LatLng[] = [];
+  for (let round = 0; round < PAVED_RUNS_TRIED; round++) {
+    // Found again on the current line each round: a way around taken moves the positions after
+    // it, and the stubs cut at its joins can move those before it.
+    const run = pavedRuns(tour, line).find(r => !tried.some(p => {
+      const near = line.nearest(p);
+      return near.metres <= 30 && near.at >= r.fromM && near.at <= r.toM;
+    }));
+    if (!run) break;
+    tried.push(line.pointAt((run.fromM + run.toM) / 2));
+
+    const passedIds = new Set(passedHighlights(line, pool, chosenIds, ownSport).map(h => h.id));
+    const options = pool
+      .filter(h => looksUnpaved(h) && !chosenIds.has(h.id) && !passedIds.has(h.id) && line.mayBeWithin(h, tilt.detourReachM))
+      .filter(h => distanceKm(start, h) > 0.3 && h.lengthM / 1000 <= targetKm * 0.15)
+      .map(h => ({ h, near: line.nearest(h) }))
+      .filter(o => o.near.metres <= tilt.detourReachM && o.near.at >= run.fromM && o.near.at <= run.toM)
+      .sort((a, b) => highlightValue(b.h, ownSport) / Math.max(0.3, b.near.metres / 1000) - highlightValue(a.h, ownSport) / Math.max(0.3, a.near.metres / 1000));
+    const picked: typeof options = [];
+    for (const option of options) {
+      if (picked.length >= WAY_AROUND_STOPS) break;
+      if (picked.some(p => distanceKm(p.h, option.h) <= 0.6)) continue;
+      picked.push(option);
+    }
+    if (picked.length === 0) continue;
+
+    let iA = 0;
+    while (iA + 1 < tour.coords.length && line.along[iA + 1] <= run.fromM) iA++;
+    let iB = tour.coords.length - 1;
+    while (iB - 1 > iA && line.along[iB - 1] >= run.toM) iB--;
+    // Each highlight's points stay together and in their own order (a segment end to end), placed
+    // by the first of them, as addDetours() slots its turn-offs in.
+    const placed = (points: LatLng[]) => ({ points, at: line.nearest(points[0]).at });
+    // The stops on the stretch stay on it.
+    const kept = chosen.map(h => throughPoints(h, line).filter(p => {
+      const near = line.nearest(p);
+      return near.metres <= 300 && near.at > line.along[iA] && near.at < line.along[iB];
+    })).filter(points => points.length > 0).map(placed);
+    const tries = picked.length > 1 ? [picked, picked.slice(0, 1)] : [picked];
+    const baseWorth = worth(tour, line);
+    const baseUnpaved = unpavedKmOf(tour);
+    const baseDoubled = doubledKm(tour.coords);
+    const baseKm = tour.distanceM / 1000;
+    for (const through of tries) {
+      const points = [...kept, ...through.map(o => placed(throughPoints(o.h, line)))]
+        .sort((a, b) => a.at - b.at)
+        .flatMap(g => g.points);
+      let stretch: RoutedTour;
+      try {
+        stretch = await route([tour.coords[iA], ...points, tour.coords[iB]]);
+      } catch (err: any) {
+        logger.warn(`[Routes] Off the asphalt: could not be routed (${err.message})`);
+        break;
+      }
+      const next = spliceTour(tour, iA, iB, stretch);
+      const nextLine = indexLine(next.coords);
+      const km = next.distanceM / 1000;
+      const gain = unpavedKmOf(next) - baseUnpaved;
+      const extra = km - baseKm;
+      const better = gain >= UNPAVED_GAIN_MIN_KM
+        && extra <= gain
+        && worth(next, nextLine) >= baseWorth
+        && doubledKm(next.coords) <= baseDoubled + 0.2
+        && (km <= targetKm * SETTLE_HIGH || km <= baseKm)
+        && (km >= targetKm * SETTLE_LOW || km >= baseKm);
+      logger.info(`[Routes] Off the asphalt: ${((run.toM - run.fromM) / 1000).toFixed(1)} km paved from km ${(run.fromM / 1000).toFixed(1)}, around via ${through.map(o => o.h.name.replace(/\s+/g, ' ').slice(0, 30)).join(', ')}: unpaved ${gain >= 0 ? '+' : ''}${gain.toFixed(1)} km, ${extra >= 0 ? '+' : ''}${extra.toFixed(1)} km, ${better ? 'kept' : 'not kept'}`);
+      if (!better) continue;
+      tour = next;
+      line = nextLine;
+      added.push(...through.map(o => o.h));
+      through.forEach(o => chosenIds.add(o.h.id));
+      break;
+    }
+  }
+  return added.length === 0 ? fitted : { tour, stops: fitted.stops, detours: [...fitted.detours, ...added] };
 };
 
 /** A rework holds the route's shape with a point on its line about this often (km). */
@@ -3069,7 +3310,9 @@ const runRework = async (
   // chance at a rougher line as a generated one: a "shorter" loop pulled in towards town
   // dropped from 41% to 26% unpaved.
   const fitted = adjust === 'paved' || plan?.change === 'paved' ? settled
-    : await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved')));
+    : await offTheAsphalt(req.start,
+      await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
+      pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
   const tour = await finish(fitted.tour);
   const draft = {
     ...makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
