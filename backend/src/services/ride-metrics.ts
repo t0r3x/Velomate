@@ -28,8 +28,10 @@ export const hrGapMinutes = (act: any): number => {
   const duration = act.durationMinutes ?? 0;
   if (!zones || !duration) return 0;
   const covered = zones.slice(0, 5).reduce((s: number, z: any) => s + (Number(z) || 0), 0) / 60;
-  const gap = Math.round(duration - covered);
-  return covered < duration * 0.9 && gap >= 10 ? gap : 0;
+  // Tested unrounded, as the card does (a 9.6-minute gap is no dropout on either side);
+  // rounded only for the prompt's line.
+  const gap = duration - covered;
+  return covered < duration * 0.9 && gap >= 10 ? Math.round(gap) : 0;
 };
 
 // ── Fitness, fatigue and form (mirror of trainingLoad.ts) ────────────────────

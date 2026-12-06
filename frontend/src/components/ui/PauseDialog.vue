@@ -4,7 +4,7 @@
       <div v-if="visible" class="confirm-overlay" @mousedown.self="_cancel">
         <div class="confirm-dialog glass-panel" role="dialog" aria-modal="true">
           <div class="confirm-header">
-            <i class="fa-solid fa-circle-pause" style="color: #f59e0b;"></i>
+            <i class="fa-solid fa-circle-pause" style="color: var(--warning);"></i>
             <span>Pause training?</span>
           </div>
           <p class="confirm-message">
@@ -110,7 +110,7 @@ function submit() {
   transition: border-color 0.15s;
 }
 .pause-reason-input::placeholder { color: var(--text-muted); }
-.pause-reason-input:focus { border-color: #f59e0b; }
+.pause-reason-input:focus { border-color: var(--warning); }
 
 .pause-reason-counter {
   font-size: 0.75rem;
@@ -118,7 +118,7 @@ function submit() {
   text-align: right;
 }
 .pause-reason-counter.near-limit {
-  color: #f59e0b;
+  color: var(--warning);
 }
 
 .confirm-actions {

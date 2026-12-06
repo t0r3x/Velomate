@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { getDashboard, postActivitiesRefresh, postActivityFeedback } from '@/api/client'
 import { useProfileStore } from '@/stores/profile.store'
-import type { Activity, Analysis } from '@/types'
+import type { Activity, Analysis, ReplacedSyncedWorkout } from '@/types'
 
 export const useActivitiesStore = defineStore('activities', () => {
   const activities = ref<Activity[]>([])
@@ -50,15 +50,16 @@ export const useActivitiesStore = defineStore('activities', () => {
   async function saveFeedback(
     activityId: string,
     feedback: { rpe?: number | null; feeling?: number | null }
-  ): Promise<{ ok: boolean; regenerating: boolean; details?: string }> {
+  ): Promise<{ ok: boolean; regenerating: boolean; replaced: ReplacedSyncedWorkout | null; details?: string }> {
     try {
       const data = await postActivityFeedback(activityId, feedback)
       activities.value = data.activities || activities.value
-      return { ok: true, regenerating: data.regenerating }
+      // Non-null when the re-plan displaced a free-mode workout already synced to Garmin.
+      return { ok: true, regenerating: data.regenerating, replaced: data.replacedSyncedWorkout ?? null }
     } catch (err) {
       console.error('[Activities] saveFeedback failed:', err)
       const e = err as { details?: string }
-      return { ok: false, regenerating: false, details: e.details }
+      return { ok: false, regenerating: false, replaced: null, details: e.details }
     }
   }
 

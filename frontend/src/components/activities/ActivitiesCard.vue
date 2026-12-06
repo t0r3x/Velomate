@@ -68,7 +68,7 @@
             v-for="act in activitiesStore.activities"
             :key="act.activityId"
             :activity="act"
-            :planEntry="scoreByDate.get(act.startTime?.slice(0, 10) ?? '') ?? null"
+            :planEntry="scoreByActivity.get(String(act.activityId)) ?? null"
             @rated="handleRated"
           />
         </ul>
@@ -87,7 +87,7 @@ import { useSettingsStore }      from '@/stores/settings.store'
 import { useAuthStore }          from '@/stores/auth.store'
 import { useToast }              from '@/composables/useToast'
 import { useTimeAgo }            from '@/composables/useTimeAgo'
-import type { PlanEntry }        from '@/types'
+import type { Activity, PlanEntry } from '@/types'
 import ActivityItem from './ActivityItem.vue'
 
 const activitiesStore    = useActivitiesStore()
@@ -120,17 +120,21 @@ const lastSyncedLabel = computed(() => {
 })
 
 /**
- * Build date → scored entry map for the execution score badge on each activity.
- * Both modes produce the same 0-100 score, they just store it differently: the plan keeps
- * it on the dated plan entry, free mode on the suggestion the ride was matched to (whose
- * completedDate is the ride's date). Normalised to PlanEntry so ActivityItem is unchanged.
+ * Activity id → scored entry, for the execution score badge on each ride. Only the ride that
+ * completed the session gets it: on a day with a commute and a Threshold session, the commute
+ * is not the one the coach scored.
+ * Both modes produce the same 0-100 score, they just store it differently: free mode on the
+ * suggestion, with the ride it was matched to (completedActivityId); the plan on the dated
+ * entry, completed by the ride bestRidePerDate() picks in the backend (one named "Velomate"
+ * wins, else the longest; mirrored in bestRideIdPerDate()). Normalised to PlanEntry so
+ * ActivityItem is unchanged.
  */
-const scoreByDate = computed(() => {
+const scoreByActivity = computed(() => {
   const map = new Map<string, PlanEntry>()
   if (settingsStore.freeTrainingMode) {
     for (const s of freeTrainingStore.history) {
-      if (s.executionScore == null || !s.completedDate) continue
-      map.set(s.completedDate, {
+      if (s.executionScore == null || !s.completedDate || !s.completedActivityId) continue
+      map.set(String(s.completedActivityId), {
         date:           s.completedDate,
         type:           s.workoutType,
         reason:         s.reason,
@@ -140,12 +144,31 @@ const scoreByDate = computed(() => {
       })
     }
   } else {
+    const bestRide = bestRideIdPerDate(activitiesStore.activities)
     for (const e of recommendationStore.recommendation?.weeklyPlan ?? []) {
-      if (e.executionScore != null) map.set(e.date, e)
+      const id = bestRide.get(e.date)
+      if (e.executionScore != null && id) map.set(id, e)
     }
   }
   return map
 })
+
+/** Mirrors bestRidePerDate() in backend gemini.service.ts: same order, same tie-breaks. */
+function bestRideIdPerDate(activities: Activity[]): Map<string, string> {
+  const best = new Map<string, Activity>()
+  const isApp = (a: Activity) => (a.name || '').toLowerCase().includes('velomate')
+  for (const a of activities) {
+    if (!a.startTime) continue
+    const date = a.startTime.slice(0, 10)
+    const existing = best.get(date)
+    if (!existing
+      || (isApp(a) && !isApp(existing))
+      || (isApp(a) === isApp(existing) && a.durationMinutes > existing.durationMinutes)) {
+      best.set(date, a)
+    }
+  }
+  return new Map([...best].map(([date, a]) => [date, String(a.activityId)]))
+}
 
 async function handleSync() {
   syncing.value = true

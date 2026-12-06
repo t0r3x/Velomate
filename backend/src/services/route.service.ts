@@ -1,5 +1,5 @@
 import {
-  getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute,
+  getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute, savePlannedRoute,
   updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
   saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
@@ -13,7 +13,7 @@ import {
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
 } from './garmin-routes.service';
 import { syncActivityTracks, buildRiddenIndex, RiddenIndex } from './ridden.service';
-import { generateJson, aiFallbackOf, aiFailReason, uniqueFailures, getGeminiModel } from './gemini.service';
+import { generateJson, aiFallbackOf, aiFailReason, uniqueFailures, getGeminiModel, getModelChain } from './gemini.service';
 import { fallbackMinutes } from './workout.service';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
 import logger from '../logger';
@@ -819,6 +819,19 @@ const passedHighlights = (line: LineIndex, pool: Highlight[], chosenIds: Set<num
 
 const highlightsAlong = (line: LineIndex, pool: Highlight[], chosenIds: Set<number>, ownSport: string): RouteHighlight[] =>
   passedHighlights(line, pool, chosenIds, ownSport).map(({ atM: _atM, ...h }) => h);
+
+/**
+ * A route's stored highlights measured again on a changed line, for when Komoot's pool cannot be
+ * fetched: each gets its place along the new line, and one the line no longer comes past is
+ * dropped. A stored highlight has only its middle point, so a segment counts as passed by the
+ * middle alone (PASS_SEGMENT_MID_M), a point as in passedHighlights().
+ */
+const storedHighlightsAlong = (line: LineIndex, highlights: RouteHighlight[]): RouteHighlight[] =>
+  highlights
+    .map(h => ({ h, near: line.nearest(h) }))
+    .filter(({ h, near }) => near.metres <= (h.kind === 'point' ? PASS_POINT_M : PASS_SEGMENT_MID_M))
+    .map(({ h, near }) => ({ ...h, atKm: Math.round(near.at / 100) / 10 }))
+    .sort((a, b) => a.atKm - b.atKm);
 
 /** Kilometres of a line that are gravel or trail, as far as its surface per point tells. */
 const unpavedKmOf = (tour: RoutedTour): number => {
@@ -1795,8 +1808,9 @@ const nextSession = (onDate?: string | null): NextSession | null => {
   // the planner never syncs, and planning tomorrow's ride against this morning's would mislead.
   const rodeToday = getStoredActivities().some(a => String(a.startTime ?? '').slice(0, 10) === today && Number(a.durationMinutes) >= 10);
   // A day asked for (the plan card's "Find a route"): that day's session while it is still to ride.
+  // Today's is done once there is a ride today, as without a day asked for.
   const next = onDate
-    ? plan.find(e => e?.date === onDate && e?.date >= today && e?.status === 'planned' && SESSION_NAMES[e?.type])
+    ? plan.find(e => e?.date === onDate && e?.date >= today && !(rodeToday && onDate === today) && e?.status === 'planned' && SESSION_NAMES[e?.type])
     : plan.find(e => e?.date >= (rodeToday ? addDays(today, 1) : today) && e?.date < last && e?.status === 'planned' && SESSION_NAMES[e?.type]);
   if (!next) return null;
   const tomorrow = addDays(today, 1);
@@ -2756,19 +2770,30 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     const noteFailure = (err: any) => failed.push(...(err?.aiFailures ?? [{ model: '', reason: aiFailReason(err) }]));
     let picks: Candidate[][] = [];
     let source: Draft['source'] = 'ai';
+    // The fastest model the athlete's settings allow: where a quick retry goes (generateJson's quickMs).
+    const fastest = getModelChain().slice(-1)[0];
+    let retry = false;
     try {
       picks = await ask({ stepMs: SELECT_STEP_MS });
+      // An answer without one usable id is worth the same one more try as an unreadable one,
+      // unless it came from the fastest model already: asking it again is not another opinion.
+      const answeredBy = pickedBy as string | null;
+      if (picks.length === 0 && answeredBy !== fastest) {
+        retry = true;
+        logger.warn(`[Routes] AI answer from ${answeredBy ?? 'the model'} had no usable highlight ids, asking ${fastest} once more`);
+      }
     } catch (err: any) {
       noteFailure(err);
       logger.warn(`[Routes] AI call failed: ${err.response?.data?.error?.message ?? err.message}`);
       // An unreadable answer is worth one more try on the fastest model; a used-up quota is not.
-      if (err.response?.status !== 429) {
-        picks = await ask({ quickMs: SELECT_STEP_MS }).catch((again: any) => {
-          noteFailure(again);
-          logger.warn(`[Routes] AI call failed again: ${again.response?.data?.error?.message ?? again.message}`);
-          return [];
-        });
-      }
+      retry = err.response?.status !== 429;
+    }
+    if (retry) {
+      picks = await ask({ quickMs: SELECT_STEP_MS }).catch((again: any) => {
+        noteFailure(again);
+        logger.warn(`[Routes] AI call failed again: ${again.response?.data?.error?.message ?? again.message}`);
+        return [];
+      });
     }
     if (picks.length === 0) {
       picks = fallbackPicks(candidates, req.count, req.distanceKm);
@@ -2903,7 +2928,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     return toNewRoute(d, { ...names[i], name }, req, speed);
   });
 
-  replaceSuggestedRoutes(routes);
+  // A suggestion being sent to Garmin right now is kept next to the new batch: deleted with the
+  // old one, the new course would have no route. The send saves it when the upload succeeds.
+  replaceSuggestedRoutes(routes, sendingIds());
   saveRoutePrefs({ ...getRoutePrefs(), last: { start: req.start, distanceKm: req.distanceKm, type: req.type, count: req.count, adventure: req.adventure } });
   // `form` is left alone: the planner saves it as it changes, and the athlete may have changed it
   // while this ran. Writing the request's values here put the old ones back.
@@ -3309,8 +3336,19 @@ const interpretWish = async (original: PlannedRoute, wish: string, candidates: C
   const s = original.surfaces;
   const unpaved = s ? Math.round(((s.gravel ?? 0) + (s.trail ?? 0)) * 100) : null;
   const passed = original.highlights.map(h => `${h.id} | ${h.name.replace(/\s+/g, ' ')} | km ${h.atKm.toFixed(1)}`).join('\n');
+  // Where the route goes, in the compass words the HIGHLIGHTS list is grouped by: the prompt
+  // promises it, and a wish like "more to the north" cannot be read without it.
+  let far = { lat: original.start.lat, lng: original.start.lng };
+  let farKm = 0;
+  for (const [lat, lng] of original.geometry) {
+    const d = distanceKm(original.start, { lat, lng });
+    if (d > farKm) { farKm = d; far = { lat, lng }; }
+  }
+  const heading = farKm > 0.5
+    ? `, heads out to the ${SECTOR_NAMES[sectorOf(bearingDeg(original.start, far))].toLowerCase()} (farthest point ${farKm.toFixed(1)} km from the start)`
+    : '';
   const routeText = [
-    `${ROUTE_TYPES[original.type].label}, ${original.distanceKm.toFixed(1)} km${unpaved !== null ? `, ${unpaved}% unpaved` : ''}, ${original.elevationUp} m climbing`,
+    `${ROUTE_TYPES[original.type].label}, ${original.distanceKm.toFixed(1)} km${unpaved !== null ? `, ${unpaved}% unpaved` : ''}, ${original.elevationUp} m climbing${heading}`,
     `HIGHLIGHTS IT PASSES (${original.highlights.length}):`,
     passed || '- none'
   ].join('\n');
@@ -3477,8 +3515,11 @@ const runRework = async (
       await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
       pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
   const tour = await finish(fitted.tour);
+  // The new line is the planner's own, whoever drew the original: a Garmin loop or an imported
+  // route reworked is a highlight route (stops chosen in code), not Garmin's loop or "Imported
+  // from Garmin / a GPX file", which the card would say. An AI route stays one: its stops were the AI's.
   const draft = {
-    ...makeDraft(original.source === 'garmin' ? 'highlights' : original.source, tour, pool,
+    ...makeDraft(original.source === 'garmin' || original.source === 'import' ? 'highlights' : original.source, tour, pool,
       new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured),
     via: [...fitted.stops, ...fitted.detours],
     // A wish read by a fallback model says so; otherwise the route keeps what its highlights were picked by.
@@ -3505,7 +3546,7 @@ const runRework = async (
  * before the current one (newest last), `redo` the ones undone since. A new edit clears `redo`,
  * as in any editor. In memory, lost on restart.
  */
-interface EditHistory { undo: RouteLineUpdate[]; redo: RouteLineUpdate[] }
+interface EditHistory { undo: LineVersion[]; redo: LineVersion[] }
 const editHistory = new Map<number, EditHistory>();
 /** At most this many steps back per route. */
 const EDIT_HISTORY_MAX = 50;
@@ -3516,7 +3557,15 @@ const historyOf = (id: number): EditHistory => {
   return h;
 };
 
-const lineOf = (route: PlannedRoute): RouteLineUpdate => ({
+/**
+ * A line version as undo and redo hold it. `start` goes along: a reversed one-way route starts at
+ * its other end, and undoing the reverse must put the start back too. Stored by updateRouteLine()
+ * when it is given; an update without it keeps the stored start.
+ */
+type LineVersion = RouteLineUpdate;
+
+const lineOf = (route: PlannedRoute): LineVersion => ({
+  start: { lat: route.start.lat, lng: route.start.lng, label: route.start.label ?? null },
   geometry: route.geometry, distanceKm: route.distanceKm, elevationUp: route.elevationUp, elevationDown: route.elevationDown,
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
@@ -3708,9 +3757,11 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
     .catch(() => [] as Highlight[]);
   markDensity(pool);
   const chosen = new Set(original.highlights.filter(h => h.chosen).map(h => h.id));
+  // Without Komoot's pool the stored highlights are measured on the new line instead: kept as
+  // they were, a highlight the edit rode away from stayed listed at its old kilometre.
   const highlights = pool.length > 0
     ? highlightsAlong(indexLine(newCoords), pool, chosen, config.highlightSports[0])
-    : original.highlights;
+    : storedHighlightsAlong(indexLine(newCoords), original.highlights);
 
   const update: RouteLineUpdate = {
     geometry,
@@ -3744,17 +3795,33 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
 let reshaping: number | null = null;
 /** Routes being sent to Garmin: not changed meanwhile, or the course and the stored line differ. */
 const sending = new Set<number>();
-export const beginSend = (id: number): void => { sending.add(id); };
+/**
+ * Claim a route for one upload. False when another request is already sending it: two sends at
+ * once would both find no course yet and create two in Garmin. Only the request that got true
+ * may call endSend(), so the claim holds for its whole upload.
+ */
+export const beginSend = (id: number): boolean => {
+  if (sending.has(id)) return false;
+  sending.add(id);
+  return true;
+};
 export const endSend = (id: number): void => { sending.delete(id); };
+/** Ids being sent right now, so a new batch of suggestions does not delete one mid-upload. */
+export const sendingIds = (): number[] => [...sending];
 
 /**
- * Whether this route is being changed right now: sending it to Garmin or deleting it then would
- * race the edit, which writes its line and its undo step when it lands.
+ * Whether this route is busy right now: a hand edit being routed (it writes its line and its undo
+ * step when it lands) or an upload to Garmin (the course must match the stored line, and a route
+ * deleted meanwhile would leave the new course orphaned). Sending, deleting or editing it then
+ * would race that.
  */
-export const isReshaping = (id: number): boolean => reshaping === id;
+export const isRouteBusy = (id: number): 'reshaping' | 'sending' | null =>
+  reshaping === id ? 'reshaping' : sending.has(id) ? 'sending' : null;
 
 /** Within this distance of the old line a point of the reversed line is "the same road" (metres). */
 const SAME_ROAD_M = 25;
+/** A route whose ends lie this close together is a loop, and keeps its start when reversed (metres). */
+const LOOP_ENDS_M = 300;
 
 /**
  * The route ridden the other way round. Not the line turned back to front: a one-way street or a
@@ -3819,9 +3886,20 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
   const chosen = new Set(original.highlights.filter(h => h.chosen).map(h => h.id));
   const highlights = pool.length > 0
     ? highlightsAlong(newLine, pool, chosen, config.highlightSports[0])
-    : original.highlights.map(h => ({ ...h, atKm: Math.round(newLine.nearest(h).at / 100) / 10 })).sort((a, b) => a.atKm - b.atKm);
+    : storedHighlightsAlong(newLine, original.highlights);
 
-  const update: RouteLineUpdate = {
+  // A loop keeps its start. A one-way route (an imported A to B) now starts at its other end, and
+  // the start is what the map marks and what highlights and "new to you" are measured around.
+  const isLoop = distanceKm(first, last) * 1000 <= LOOP_ENDS_M;
+  const newFirst = newCoords[0];
+  const start: RouteStart | undefined = isLoop ? undefined : {
+    lat: Math.round(newFirst.lat * 1e6) / 1e6,
+    lng: Math.round(newFirst.lng * 1e6) / 1e6,
+    label: await reversePlace(newFirst).catch(() => null)
+  };
+
+  const update: LineVersion = {
+    ...(start ? { start } : {}),
     geometry,
     distanceKm: distance,
     elevationUp: Math.max(0, Math.round(original.elevationDown - oldClimb.down + newClimb.up)),
@@ -4210,17 +4288,29 @@ export const garminCoursesForImport = async (): Promise<Array<GarminCourseSummar
 };
 
 /** A Garmin course as a saved route. The bike type follows the course's activity type unless given. */
+/**
+ * Garmin courses being imported right now. The "already saved" check comes before several
+ * awaits, so without this two quick clicks would both pass it and store the course twice.
+ */
+const importingCourses = new Set<string>();
+
 export const importGarminCourse = async (courseId: string, type?: RouteType): Promise<PlannedRoute> => {
+  if (importingCourses.has(courseId)) throw new RouteError(409, 'That course is already being imported.');
   if (getImportedCourseIds().has(courseId)) throw new RouteError(409, 'That course is already among your saved routes.');
-  const course = await fetchGarminCourse(courseId);
-  // The single course carries its type as a number only; the list has the key.
-  const typeKey = course.typeKey ?? (type ? null : (await listGarminCourses().catch(() => [])).find(c => c.courseId === courseId)?.typeKey ?? null);
-  return importLine(course.points, {
-    name: course.name.slice(0, MAX_ROUTE_NAME_CHARS),
-    type: type ?? typeFromGarmin(typeKey),
-    description: 'Imported from Garmin Connect.',
-    garminCourseId: courseId
-  });
+  importingCourses.add(courseId);
+  try {
+    const course = await fetchGarminCourse(courseId);
+    // The single course carries its type as a number only; the list has the key.
+    const typeKey = course.typeKey ?? (type ? null : (await listGarminCourses().catch(() => [])).find(c => c.courseId === courseId)?.typeKey ?? null);
+    return await importLine(course.points, {
+      name: course.name.slice(0, MAX_ROUTE_NAME_CHARS),
+      type: type ?? typeFromGarmin(typeKey),
+      description: 'Imported from Garmin Connect.',
+      garminCourseId: courseId
+    });
+  } finally {
+    importingCourses.delete(courseId);
+  }
 };
 
 /** A GPX file as a saved route. */

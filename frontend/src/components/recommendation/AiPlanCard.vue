@@ -22,7 +22,7 @@
           <dt><i class="fa-solid fa-arrows-rotate"></i>When it changes</dt>
           <dd>
             Every day, and right away after a check-in or a ride rating. A newly synced ride also triggers it,
-            unless you switched that off in Preferences. The <i class="fa-solid fa-right-left"></i> button shows
+            unless you switched that off in Preferences. The <i class="fa-solid fa-arrow-right-arrow-left"></i> button shows
             which days changed and why.
           </dd>
           <dt><i class="fa-solid fa-brain"></i>Scores</dt>
@@ -87,7 +87,7 @@
       <div v-show="recStore.state === 'not-configured'" class="ai-rec-state">
         <div class="ai-rec-empty">
           <i class="fa-solid fa-brain ai-rec-empty-icon"></i>
-          <p>Add an AI API key in <strong>Connection &amp; Profile</strong>.</p>
+          <p>Add an AI API key in <strong>Connections</strong>.</p>
           <button class="btn btn-secondary btn-sm" @click="emit('open-settings')">
             <span>Open Settings</span><i class="fa-solid fa-sliders"></i>
           </button>
@@ -100,8 +100,8 @@
           <p class="ai-rec-intro-lead">AI analyses your ride history, heart rate zones and training load to build a continuously adaptive training plan, for as long as you want to train. It always shows the next 14 days ahead, but the plan has no end date: it rolls forward every day and adjusts to what you actually did.</p>
           <ul class="ai-rec-intro-list">
             <li><i class="fa-solid fa-rotate"></i><span><strong>Rolls forward every day.</strong> The plan always starts from today and regenerates automatically as your rides come in or the plan goes stale. Open the app, or hit Refresh, to see the latest.</span></li>
-            <li><i class="fa-solid fa-circle-check"></i><span><strong>Detects what you actually did.</strong> After a Garmin sync, completed workouts are matched to the plan. Zone data shows whether intervals were fully executed, partially done, or the intensity didn't match.</span></li>
-            <li><i class="fa-solid fa-forward-step"></i><span><strong>Adapts to skips and changes.</strong> Missed a session? The plan recalculates. Want to move a workout to today? Use the calendar button on any day in This Week.</span></li>
+            <li><i class="fa-solid fa-circle-check"></i><span><strong>Detects what you actually did.</strong> After a Garmin sync, your rides are matched to the plan, and the coach scores each session from 0 to 100 on how well it matched, from your zones, RPE and feeling.</span></li>
+            <li><i class="fa-solid fa-forward-step"></i><span><strong>Adapts to skips and changes.</strong> Missed a session? The plan recalculates. Want to ride a workout on another day? Click the day in This Week, then Move.</span></li>
             <li><i class="fa-solid fa-chart-line"></i><span><strong>Builds progression over time.</strong> The AI tracks your compliance and fatigue across weeks, gradually increasing load when you're ready and backing off when you need recovery.</span></li>
           </ul>
           <button class="btn btn-primary" :disabled="generating" @click="handleGenerateFirst">
@@ -266,15 +266,16 @@ async function handleRefresh() {
 
   if (outcome === 'changed') {
     show('success', 'Plan updated',
-      changed ? `${changed} ${changed === 1 ? 'day' : 'days'} changed. See what moved under This Week.` : 'Your plan is up to date.')
+      changed ? `${changed} ${changed === 1 ? 'day' : 'days'} changed. The changes button at the top of the card shows what moved and why.` : 'Your plan is up to date.')
   } else if (outcome === 'unchanged') {
     show('info', 'Plan checked', 'The AI looked again and kept your plan as it was.')
   } else if (outcome === 'timeout') {
     show('warn', 'Taking longer than usual', 'The AI is still working on it. Check back in a minute.')
   } else {
+    // A plan that was on screen stays there; the toast says what went wrong.
     show('error', 'Refresh failed', recStore.state === 'error'
       ? recStore.errorMessage
-      : 'The AI could not update your plan. Your current plan still stands.')
+      : `${recStore.errorMessage ? `${recStore.errorMessage.replace(/([^.!?])$/, '$1.')} ` : 'The AI could not update your plan. '}Your current plan still stands.`)
   }
 }
 
@@ -313,10 +314,10 @@ async function handleSkip(date: string) {
   if (!confirmed) return
 
   const result = await recStore.skipToday(date)
-  if (result === 'ok') {
+  if (result.ok) {
     show('success', 'Workout skipped', 'Your plan is being updated…')
   } else {
-    show('error', 'Skip Failed', 'Could not skip today.')
+    show('error', 'Skip Failed', result.error ?? 'Could not skip this workout.')
   }
 }
 
@@ -329,24 +330,31 @@ async function handleReschedule(fromDate: string) {
   if (!toDate) return
 
   const result = await recStore.reschedule(fromDate, toDate)
-  if (result === 'ok') {
+  if (result.ok) {
     show('success', 'Workout moved', 'Your week is being recalculated…')
   } else {
-    show('error', 'Move Failed', 'Could not move workout.')
+    show('error', 'Move Failed', result.error ?? 'Could not move workout.')
   }
 }
 
 async function handleSync() {
   syncing.value    = true
   syncResult.value = null
-  const result     = await recStore.syncWorkouts()
+  const outcome    = await recStore.syncWorkouts()
   syncing.value    = false
 
-  if (!result) {
-    show('error', 'Connection Error', 'Failed to connect to backend sync endpoint.')
+  if (!outcome.ok) {
+    if (outcome.nothingToSync) {
+      // Not a failure: the plan simply has nothing to send this week (it may have changed).
+      show('info', 'Nothing to sync', outcome.error ?? 'There are no planned workouts in the next 7 days to send to Garmin.')
+      await recStore.fetchCached()
+    } else {
+      show('error', 'Sync failed', outcome.error ?? 'Could not reach the backend.')
+    }
     return
   }
 
+  const result     = outcome.result
   syncResult.value = result
 
   if (result.usingFallback?.length) {

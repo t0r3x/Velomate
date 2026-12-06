@@ -454,7 +454,7 @@ const tip = computed(() => {
 .ah-item-icon.fa-heart-pulse { color: var(--z5-color); }
 .ah-item-busy { font-size: 0.75rem; color: var(--text-muted); }
 /* Attention: an icon plus the amber of the pause state, never colour alone. */
-.ah-item-warn { font-size: 0.75rem; color: #f59e0b; }
+.ah-item-warn { font-size: 0.75rem; color: var(--warning); }
 .ah-item.is-warn .ah-item-value { color: var(--text-primary); }
 
 .ah-actions { display: flex; gap: 0.4rem; margin-left: auto; }
@@ -543,7 +543,7 @@ const tip = computed(() => {
 .ah-tooltip .tt-row { align-items: flex-start; }
 .ah-tooltip .tt-row .tt-icon { margin-top: 0.3em; }
 .ah-tooltip .tt-row span:last-child { line-height: 1.45; padding: 0.1rem 0; }
-.ah-tooltip .ah-tt-warn { color: #f59e0b; }
+.ah-tooltip .ah-tt-warn { color: var(--warning); }
 .ah-tooltip .ah-tt-info { color: var(--text-muted); }
 /* Indented under the warning text, past its icon. */
 .ah-tooltip .ah-tt-rides {

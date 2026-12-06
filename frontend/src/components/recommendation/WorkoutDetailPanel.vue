@@ -23,7 +23,7 @@
         class="wdp-bar-seg"
         :class="step.zone"
         :style="{ flex: step.durationSec }"
-        :title="`${step.label} – ${fmtDur(step.durationSec)}`"
+        @pointerenter="showStep($event, step)" @pointerleave="dataTip.hide()"
       />
     </div>
 
@@ -66,9 +66,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount } from 'vue'
+import { useDataTip } from '@/composables/useDataTip'
 import { useRouter } from 'vue-router'
-import type { PlanEntry } from '@/types'
+import type { PlanEntry, WorkoutStep } from '@/types'
 import { workoutTypeIcon as iconMap, workoutTypeLabel as labelMap, DAY_NAMES, isoDate } from '@/utils'
 
 const props = defineProps<{
@@ -121,12 +122,20 @@ function findRoute() {
   void router.push({ path: '/routes', query: { session: props.dateless ? 'free' : props.entry.date } })
 }
 
+// A rest day has nothing to skip (the backend refuses it too).
 const canSkip = computed(() =>
-  !props.dateless && !isPlaceholder.value && props.entry.status === 'planned'
+  !props.dateless && !isPlaceholder.value && props.entry.type !== 'Rest' && props.entry.status === 'planned'
 )
 const canMove = computed(() =>
   !props.dateless && !isPlaceholder.value && props.entry.date >= isoDate() && props.entry.status === 'planned'
 )
+
+/** A step of the zone bar, in the app's data tooltip. */
+const dataTip = useDataTip()
+function showStep(e: Event, step: WorkoutStep) {
+  dataTip.show(e.currentTarget as Element, { title: step.label, rows: [{ text: `${step.zone.toUpperCase()} · ${fmtDur(step.durationSec)}` }] })
+}
+onBeforeUnmount(() => dataTip.hide())
 
 function fmtDur(sec: number): string {
   const m = Math.floor(sec / 60)
@@ -217,19 +226,18 @@ function fmtDur(sec: number): string {
 .wdp-step-dot.z4 { background: var(--z4-color); }
 .wdp-step-dot.z5 { background: var(--z5-color); }
 
+/* Metadata is typography: the zone in its ramp colour, no filled pill (only .zone-badge has one). */
 .wdp-step-zone-pill {
   font-size: 0.65rem;
   font-weight: 700;
-  padding: 1px 6px;
-  border-radius: var(--radius-md);
   letter-spacing: 0.03em;
   white-space: nowrap;
 }
-.wdp-step-zone-pill.z1 { background: rgba(120, 113, 108, 0.22); color: var(--z1-color); }
-.wdp-step-zone-pill.z2 { background: rgba(16, 185, 129, 0.15);  color: var(--z2-color); }
-.wdp-step-zone-pill.z3 { background: rgba(6, 182, 212, 0.15);   color: var(--z3-color); }
-.wdp-step-zone-pill.z4 { background: rgba(245, 158, 11, 0.15);  color: var(--z4-color); }
-.wdp-step-zone-pill.z5 { background: rgba(239, 68, 68, 0.15);   color: var(--z5-color); }
+.wdp-step-zone-pill.z1 { color: var(--z1-color); }
+.wdp-step-zone-pill.z2 { color: var(--z2-color); }
+.wdp-step-zone-pill.z3 { color: var(--z3-color); }
+.wdp-step-zone-pill.z4 { color: var(--z4-color); }
+.wdp-step-zone-pill.z5 { color: var(--z5-color); }
 
 .wdp-step-label {
   flex: 1;

@@ -31,8 +31,8 @@ withDefaults(defineProps<{
   line-height: 1.45;
   color: var(--text-secondary);
   background: var(--surface-2);
-  border-left: 2px solid #f59e0b;
+  border-left: 2px solid var(--warning);
   border-radius: var(--radius-xs);
 }
-.ai-fallback > i { color: #f59e0b; font-size: 0.72rem; flex-shrink: 0; }
+.ai-fallback > i { color: var(--warning); font-size: 0.72rem; flex-shrink: 0; }
 </style>

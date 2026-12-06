@@ -49,20 +49,42 @@ const thin = (track: Array<[number, number]>): Array<[number, number]> => {
  * it shares Garmin with the training sync, and a burst there risks a 429 for both.
  *
  * Single-flight: a second caller joins the running fetch, so the sync and an adventure
- * generation never fetch (and write) the same ride twice. Never throws: without Garmin the
- * tracks already stored are used.
+ * generation never fetch (and write) the same ride twice. A caller that wants more than the
+ * running fetch does (an adventure generation's bulk run arriving during the sync's small one)
+ * gets its own run right after it, not just the small run's result; callers wanting more that
+ * arrive meanwhile share that one. Never throws: without Garmin the tracks already stored are used.
  */
-let tracksInFlight: Promise<{ fetched: number; waiting: number }> | null = null;
+type TrackRunOpts = { limit: number; concurrency: number; budgetMs: number };
+type TrackRunResult = { fetched: number; waiting: number };
+let tracksInFlight: { promise: Promise<TrackRunResult>; opts: TrackRunOpts } | null = null;
+let tracksFollowUp: Promise<TrackRunResult> | null = null;
+
 export const syncActivityTracks = (
   opts: { limit?: number; concurrency?: number; budgetMs?: number } = {}
-): Promise<{ fetched: number; waiting: number }> => {
-  if (!tracksInFlight) tracksInFlight = runSyncActivityTracks(opts).finally(() => { tracksInFlight = null; });
-  return tracksInFlight;
+): Promise<TrackRunResult> => {
+  const want: TrackRunOpts = {
+    limit: opts.limit ?? TRACKS_PER_RUN, concurrency: opts.concurrency ?? FETCH_CONCURRENCY, budgetMs: opts.budgetMs ?? Infinity
+  };
+  if (!tracksInFlight) {
+    const promise = runSyncActivityTracks(want).finally(() => { tracksInFlight = null; });
+    tracksInFlight = { promise, opts: want };
+    return promise;
+  }
+  const running = tracksInFlight.opts;
+  if (want.limit <= running.limit && want.budgetMs <= running.budgetMs) return tracksInFlight.promise;
+  // Handlers on the running promise run after its finally() has cleared tracksInFlight, so the
+  // call below starts a new run (or joins one started in between, or chains once more).
+  if (!tracksFollowUp) {
+    tracksFollowUp = tracksInFlight.promise
+      .catch(() => undefined)
+      .then(() => { tracksFollowUp = null; return syncActivityTracks(want); });
+  }
+  return tracksFollowUp;
 };
 
 const runSyncActivityTracks = async (
-  { limit = TRACKS_PER_RUN, concurrency = FETCH_CONCURRENCY, budgetMs = Infinity }: { limit?: number; concurrency?: number; budgetMs?: number }
-): Promise<{ fetched: number; waiting: number }> => {
+  { limit, concurrency, budgetMs }: TrackRunOpts
+): Promise<TrackRunResult> => {
   const known = getTrackedActivityIds();
   const missing = getStoredActivities()
     .filter(a => !isIndoor(a.type) && Number(a.distanceKm) >= MIN_RIDE_KM && !known.has(String(a.activityId)))

@@ -61,7 +61,7 @@ velomate/
                                         ← the route planner, lazy-loaded
 ```
 
-SQLite DB: `VELOMATE_DB_PATH` if set, else `backend/data/velomate.db` (dev/Docker); packaged Electron uses the OS user-data dir (`%APPDATA%\velomate\` / `~/.velomate`).
+SQLite DB: `VELOMATE_DB_PATH` if set (Docker sets `backend/data/velomate.db`), else `%APPDATA%\velomate\velomate.db` on Windows and `~/velomate/velomate.db` elsewhere (no dot; dev, packaged Electron and the Pi alike, so do not "fix" it: existing data lives there).
 
 ---
 
@@ -76,6 +76,7 @@ activities    -- Garmin cycling activities (upsert by activityId)
   normPower, max20MinPower INTEGER,                    -- power-meter rides only, NULL otherwise
   z1Sec .. z5Sec INTEGER,                              -- seconds per zone, nullable
   perceivedExertion INTEGER, feelingAfterExercise INTEGER,  -- 0-100 Garmin scale, filled in separately
+  feedbackCheckedAt TEXT,                              -- last time Garmin was asked for RPE/feeling
   fetchedAt TEXT
 
 analysis      -- id=1 singleton: stats over last 90 days
@@ -106,6 +107,9 @@ planned_route -- route planner: one generated or saved route per row
 
 highlight_dates -- Komoot highlight id PK, createdAt, lastActivityAt (newest tip/photo seen), fetchedAt (refetched after 30 days)
 
+plan_score    -- date PK, activityId, score: coach scores of plan days, kept after they leave the stored plan
+                 (written in coachViewContext(); the Coach's view "before" period needs them)
+
 activity_track -- activityId PK, geometry (JSON [[lat,lng],...] thinned to 40 m; '[]' = no GPS), fetchedAt
 
 recommendation -- id=1 singleton: current AI training plan
@@ -115,8 +119,8 @@ recommendation -- id=1 singleton: current AI training plan
 
 - **`nextWeekOverview` is legacy**: `upsertRecommendation()` always writes NULL. Don't resurrect it; `nextWeekFocus` (1-2 sentences on the theme of `weeklyPlan[7..13]`) replaced it.
 - Column additions to tables with data worth keeping use idempotent `ALTER TABLE ... ADD COLUMN` behind `hasColumn()`.
-- **Rides deleted in Garmin are deleted here** (`findDeletedActivities()` after every successful sync, `deleteActivities()` with track and route links): only when missing from the list *within the period it covers* (`coveredFrom`) AND Garmin answers 404 for the ride itself. More than 10 missing at once is not believed; at most 5 checked per sync; a missing ride Garmin still has (retyped) is not asked again until a restart. Exists because a deleted duplicate counted twice in load for weeks. Plan days it completed keep their status.
-- `perceivedExertion`/`feelingAfterExercise` are **excluded from the bulk-upsert `ON CONFLICT` clause**, so a sync never clobbers them. Only two writers: `fetchAndStoreRecentFeedback()` and `POST /api/activities/:id/feedback`.
+- **Rides deleted in Garmin are deleted here** (`findDeletedActivities()` after every successful sync, `deleteActivities()` with track and route links): only when missing from the list *within the period it covers* (`coveredFrom`) AND Garmin answers 404 for the ride itself. More than 10 missing at once is not believed; at most 5 checked per sync; a missing ride Garmin still has as a ride is not asked again until a restart; one Garmin now has as another sport (retyped) is removed too. Exists because a deleted duplicate counted twice in load for weeks. Plan days it completed keep their status.
+- `perceivedExertion`/`feelingAfterExercise` are **excluded from the bulk-upsert `ON CONFLICT` clause**, so a sync never clobbers them. Only two writers: `fetchAndStoreRecentFeedback()` and `POST /api/activities/:id/feedback`. The fetch asks (5 per sync) for rides missing either value: each once, and again every 6 h while under 7 days old (`feedbackCheckedAt`); it used to re-ask the same five unrated rides forever.
 
 ---
 
@@ -181,7 +185,7 @@ Runs at startup, then hourly:
 - **Single-flight**: `planGenerationInFlight` / `freeGenerationInFlight`; a concurrent caller joins the running generation. Callers that just changed something (check-in, rating, skip, move, resume, dismiss, explicit free refresh) pass `{ afterChange: true }` and get **one** follow-up run afterwards (`planFollowUp` / `freeFollowUp`), since the running prompt predates their change. `isGenerationInFlight()` counts a queued follow-up.
 - Only `weeklyPlan[0..6]` get a `structure` (`STRUCTURED_WINDOW_DAYS`); days 7-13 are typed outlines. Only week one is synced and the plan regenerates daily. Don't restore structures for week two (it doubled output tokens and caused truncation).
 - Validation: exactly 14 entries (`PLAN_WINDOW_DAYS`), every type valid (`normalizeWorkoutType()` fixes spelling, anything else fails and keeps the previous plan). `weeklyPlan[0]` is authoritative over `today.type`. Dates are set from the calendar, never trusted from the model. A pinned today is enforced in code (structure dropped). Bad priority → medium.
-- Merges statuses/scores/types from the plan **as stored at write time** (re-read in `_attemptGeneration`), not from `previousPlan`, so a skip/move/completion during the call is not clobbered. A non-`planned` day keeps its stored type, and so does a day moved during the call (no model structure for it). Never re-scores a scored entry. Keeps a rolling 14 days of ALL past entries (any status; do NOT filter to `completed`, that drops every past Rest day).
+- Merges statuses/scores/types from the plan **as stored at write time** (re-read in `_attemptGeneration`), not from `previousPlan`, so a skip/move/completion during the call is not clobbered. A non-`planned` day keeps its stored type, and so does a day moved during the call (no model structure for it). Never re-scores a scored entry (the prompt tells the model to leave SCORED entries out of `executionScores[]`; repeating them only cost output tokens), and only takes a score on a `completed` day (a model score on a planned day used to block the real one). Plan dates are the prompt's TODAY + i (`promptDay`), not the clock at parse time (an answer past midnight shifted the plan). Keeps a rolling 14 days of ALL past entries (any status; do NOT filter to `completed`, that drops every past Rest day).
 - Every structure goes through `sanitizeStructure()` (`workout.service.ts`), which fixes null/zero durations, drops <20s work steps, enforces minimum warm-up/cool-down/recovery lengths, merges a trailing Recovery into the Cooldown, merges adjacent easy steps, adds missing warm-up/cool-down, recomputes `totalMinutes`, returns null when no work is left. Sync runs it too.
 - Always returns `getStoredRecommendation()`.
 
@@ -217,7 +221,8 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `gemini_api_key` | Raw API key |
 | `gemini_model` | Default `gemini-4-hydrogen`. Always stored normalized |
 | `gemini_model_fallback` | `'0'` disables the model fallback |
-| `gemini_last_model` | Model that actually answered the last plan generation (header shows it) |
+| `gemini_last_model` | Model that actually answered the last plan generation (header shows it). Cleared when the athlete picks another model |
+| `garmin_plan_workout_ids` / `garmin_free_workout_ids` | JSON lists of the Garmin workout ids each mode uploaded (last 500), so plan and free workouts with the same name are told apart |
 | `gemini_last_generated` | ISO timestamp; `'0'` = force regen |
 | `preferred_long_ride_days` | Comma-separated day names. Legacy `preferred_long_ride_day` read as fallback, never written |
 | `inactivity_pause_days` | Default 14 |
@@ -250,7 +255,8 @@ POST   /api/profile                         ← { maxHr, lthr, zones, ftp?, age?
 
 GET    /api/activities                      ← same as dashboard
 POST   /api/activities/refresh              ← Garmin sync + analysis + classify entries; instant regen on new
-                                               completions (gated by instant_score_on_new_activity)
+                                               completions (gated by instant_score_on_new_activity, never while
+                                               paused; stamps gemini_last_generated like every regeneration)
 POST   /api/activities/:activityId/feedback ← { rpe?: 1-10, feeling?: 1-5 } → Garmin FIRST, then local;
                                                triggerAdaptiveRegen (not gated)
 
@@ -260,7 +266,8 @@ GET    /api/checkins?from=YYYY-MM-DD        ← every check-in since a date (Tre
 POST   /api/checkin                         ← { feeling: 1-5, note? } → upsert today, re-plan if changed
 DELETE /api/checkin                         ← clears today's answer, re-plans if there was one
 
-POST   /api/sync-workouts                   ← { scheduleDate } → upload to Garmin + schedule
+POST   /api/sync-workouts                   ← upload this week's planned workouts + schedule; 409 { nothingToSync } when
+                                               none is planned in today..today+6
 
 GET    /api/settings/gemini-key             ← key status + all AI/app settings
 POST   /api/settings/gemini-key | DELETE    ← set (forces regen) / remove key
@@ -277,6 +284,9 @@ POST   /api/training/pause | /api/training/resume
 GET    /api/recommendation                  ← plan, or { notConfigured } / { paused } / { noData };
                                                stale (>23h), regenerating
 POST   /api/recommendation/refresh | skip-today | reschedule { fromDate, toDate }
+                                               skip: 400 on Rest, 409 when the day is no longer planned;
+                                               reschedule: 409 when either day is no longer planned (both
+                                               checked after their own sync: a ride may just have completed it)
 
 GET    /api/free-training                   ← free mode only (409 otherwise)
 POST   /api/free-training/refresh | dismiss | sync
@@ -311,13 +321,14 @@ GET    *                                    ← SPA catch-all
 
 ## Theming and visual language
 
-- **Tokens**: global (radius scale, font, transitions) vs. themeable (27: surface ladder, `--surface-inset`, hairlines, `--raise-*`, text, accent, zone ramp, `--series-fitness`/`--series-fatigue`, `--shadow-overlay`). **Every theme defines the full set**, or tokens fall through to `:root` and mix palettes.
+- **Tokens**: global (radius scale, font, transitions) vs. themeable (28: surface ladder, `--surface-inset`, hairlines, `--raise-*`, text, accent, zone ramp, `--series-fitness`/`--series-fatigue`, `--shadow-overlay`, `--warning`). **Every theme defines the full set**, or tokens fall through to `:root` and mix palettes.
 - A theme is a `html[data-theme='name']` block. Themes: `slate` (default, also on `:root`), `light`, `midnight`, `mintberry` (easter egg: hidden until "Mintberry Crunch Labs" in Preferences is clicked, which sets `mintberry_unlocked`; discovery state, not access control).
 - **Adding a theme**: copy the block, add the id to `UI_THEMES` in `server.ts` and `UiTheme` in `types.ts`.
 - Stored as `ui_theme` (validated, it lands in an attribute). Mirrored to `localStorage` only as a paint-time cache applied in `main.ts`; the DB is the source of truth.
 - **No literal surface colours.** `--surface-2` is the one colour for "panel inside a card". A panel that means something gets a 2px left border, never a tinted fill. Scrims are the exception (`rgba(0,0,0,…)` in every theme). Hover uses `--raise`. On light themes `--raise-*` darkens.
 - **Twelve components have scoped `<style>` blocks** (`WorkoutDetailPanel`, `TitleBar`, `PauseDialog`, ...). Theme work must sweep `.vue` files too, matching computed values, not just hex lists.
 - **`premium.css` is loaded after `style.css`** and wins: `style.css` owns layout and tokens, `premium.css` the look. Modern sans, space, no animation, skew, glow, control gradients, all-caps titles or serif (all tried and rejected). `--font-numeric` (Inter Tight) for titles (600, card titles 1.1rem) and numerals (400); `--font-main` (Inter) for UI; eyebrow labels Inter 600 ~0.68rem uppercase tracked.
+- **`--warning`** is the colour for attention and the paused state, always with an icon (amber `#f59e0b` on dark themes, `#a16207` on light/mintberry). Never a literal amber for a warning; data scales (score bands, RPE, priority) and map overlays keep their own colours. PauseDialog's filled button keeps its darker literal amber (white text needs it).
 - **Radius tokens** only (`--radius-xs/sm/md/lg/pill`); `50%` for circles.
 - **Metadata is typography**: workout types, RPE, feeling, scores carry only `color:`, no filled pills. Exception: `.zone-badge`.
 - **One filled button per screen** (route cards are a deliberate exception). Labelled outline pills (Route planner, Coach's view) get a half-strength accent edge (`color-mix(... 45%, transparent)`) with the icon in full accent, full edge on hover / while open: a full-strength edge shouted. Text buttons carry no trailing icon; use Font Awesome, never literal glyphs like `✓`.
@@ -345,8 +356,8 @@ On Trend, AI Training Plan, Free Training and Recent Rides. Teleported, `positio
 - **Load = Edwards zone TRIMP from Garmin's zone split** (not the Velomate HR profile, so a miscalibrated profile cannot inflate it). No split → whole ride in the zone of its average HR; no HR at all → zone by power IF (`zoneFromIntensity()`), else Z2. HR dropout (`hrGapMinutes()`: split < 90% of ride and ≥ 10 min missing) fills the gap the same way; the backend mirrors this (`hr-dropout=N`).
 - Fitness/Fatigue = EWMA over 42/7 days from the first stored ride. **Form = yesterday's fitness − yesterday's fatigue**, labelled by intervals.icu bands as % of fitness (`FORM_BANDS`, also used by the help text). "Early days" before 42 days of history; at ≤2 rides/week the outer bands are renamed (`LOW_VOLUME_LABELS`).
 - One chart (`TrendChart.vue`): fitness/fatigue lines over weekly stacked zone bars in **average daily load** (same unit as the lines, one y-axis). Form is the shaded gap between the lines. Feel and Plan rows under it. Click a series to hide it (persisted in `trend_hidden`); range (3M/6M/1Y/Custom), table toggle and fold are persisted too. Range and table toggle sit in a toolbar on top of the chart (they change only the chart/table, so not in the header); the header holds today's three numbers, the Coach's view pill and the fold.
-- One data tooltip style for the whole app (`.trend-tooltip`, in `premium.css`). The card is `z-index: 2`. Elsewhere it is `components/ui/DataTip.vue` + `useDataTip()` (one shared, teleported instance that flips above its element when there is no room below); the route map's Leaflet tooltips carry the same markup inside a bare `.rp-tip` frame. Never a native `title` for data.
-- **Rides have an inline details block** (`ActivityItem.vue`), not hover tooltips: power, zones, HR warning, feeling, coach score. A ride with power gets a fourth stat on the card.
+- One data tooltip style for the whole app (`.trend-tooltip`, in `premium.css`). The card is `z-index: 2`. Elsewhere it is `components/ui/DataTip.vue` + `useDataTip()` (one shared, teleported instance mounted once in `App.vue`, that flips above its element when there is no room below); the route map's Leaflet tooltips carry the same markup inside a bare `.rp-tip` frame. Never a native `title` for data.
+- **Rides have an inline details block** (`ActivityItem.vue`), not hover tooltips: power, zones, HR warning, feeling, coach score. A ride with power gets a fourth stat on the card. The coach score sits only on the ride that completed the session (`ActivitiesCard` mirrors `bestRidePerDate()` in plan mode, free mode uses `completedActivityId`).
 
 ## Frontend architecture (Vue 3 + Pinia + Vue Router)
 
@@ -358,8 +369,9 @@ On Trend, AI Training Plan, Free Training and Recent Rides. Teleported, `positio
 - **`settings`**: AI/app settings; `setupComplete` comes from the DB, never localStorage.
 - **`recommendation`** / **`freeTraining`**: same state-machine shape (`not-configured | no-plan/no-suggestion | loading | loaded | error | paused`).
   - Explicit `refresh()` is one continuous busy state (`refreshStep` `'garmin'` → `'ai'`), resolves only after the new plan is in, returns a `RefreshOutcome` (incl. `'unchanged'`). Failure detection (`regenerating` false with `generatedAt` unchanged) only for refresh, never for the mount-time poll.
-  - Polls continue while `regenerating` is true, up to `POLL_HARD_CAP` (10 min).
-  - `fetchCached()` never blanks loaded data; it only enters `'loading'` when nothing is shown.
+  - Polls continue while `regenerating` is true, up to `POLL_HARD_CAP` (10 min), **also after a new `generatedAt` arrived**: a change made during a run queues a follow-up, and the plan that just landed predates it. `isRegenerating` counts running polls, so the first of two to end does not switch it off.
+  - `fetchCached()` never blanks loaded data; it only enters `'loading'` when nothing is shown. A failed explicit refresh keeps what was on screen too (only the toast says it failed).
+  - `settings.reload()` never overwrites trend or theme fields written since the reload started.
   - While regenerating, card content is dimmed and sync/dismiss disabled.
 - **`checkin`**, **`profile`**, **`activities`** (`loadFromDb()` fast, `syncFromGarmin()` full).
 - `useClock()`: one shared minute timer for "now"/"today". `DashboardView` reloads from the DB every 10 minutes.
@@ -394,9 +406,10 @@ Power is **supplementary to heart rate, never a replacement**: the athlete rides
 ## Workout sync to Garmin (`syncAndScheduleWorkouts()`)
 
 - Requires a Garmin session; profile via `getStoredProfile() ?? loadProfile()`.
-- Only planned types (`SYNCABLE_TYPES`), today..today+6. AI `structure` after `sanitizeStructure()`, else `FALLBACK_STRUCTURES` (reported as `usingFallback[]`).
+- Only planned types (`SYNCABLE_TYPES`), today..today+6; none → `NothingToSyncError` (409). There is no fallback to "all five types": it put five workouts on today and removed the real week. The frontend's `canSync` uses the same rule. AI `structure` after `sanitizeStructure()`, else `FALLBACK_STRUCTURES` (reported as `usingFallback[]`).
+- One sync at a time (`oneAtATime()`, plan and free share it): two at once each deleted only what they had listed. The library is read page by page (`listAllWorkouts()`), not just the first 100.
 - A LongRide with exactly one work block uses `LapPressDuration`; everything else `TimeDuration`.
-- **Old `"Velomate - ..."` workouts are deleted after the new week uploaded, never before**; a failed upload rolls back this sync's uploads. Free-mode workouts are recognised and kept.
+- **Old `"Velomate - ..."` workouts are deleted after the new week uploaded, never before**; a failed upload rolls back this sync's uploads. Free-mode workouts are recognised and kept: by id (`garmin_free_workout_ids` / `garmin_plan_workout_ids`), with the old name rule only for workouts uploaded before the ids were kept. A free re-sync replaces a same-named workout only when it is not a plan one.
 - A scheduling failure after upload returns `scheduleError` instead of failing.
 - `DEV_WORKOUT_DUMP=true` dumps workout JSON to `./tmp/garmin-workouts/`.
 
@@ -438,14 +451,14 @@ When no update is coming (paused, no plan yet, a synced free suggestion) the pan
 
 - Per **day**, local only (Garmin has no field), same 1-5 feeling scale as post-ride feeling. Not RPE.
 - **Only ever today** (`upsertCheckin(localDate(), …)`); re-submitting corrects it.
-- Selecting a face writes nothing; Save does. Sits at the top of the training card in both modes. Never a modal, never nagging.
+- Selecting a face writes nothing; Save does. `answeredToday` compares the check-in's date with today, and the strip reads it again at midnight (a window left open overnight showed yesterday's answer). Sits at the top of the training card in both modes. Never a modal, never nagging.
 - **Clear is not "Normal"**: `DELETE` removes the row; re-plans only when something was removed.
 - `POST` skips regeneration when feeling and note are unchanged.
 - The note is the channel for non-cycling activity (Velomate imports cycling only).
 - `CHECKIN_NOTES`: a check-in **outranks** HR/volume inference; **a missing day carries no information**. `buildCheckinBlock()` returns `''` when empty. `CHECKIN_HISTORY_DAYS` is 14 **days**, not rows.
 
 ### `triggerAdaptiveRegen(context)`
-Called by check-in, check-in clear and ride feedback. Non-blocking, returns `regenerating`. Declines only without an API key or while paused. **Not gated by `instant_score_on_new_activity`**: that setting is for automatic paths only. Before adding a caller, ask whether a human pressed something. Returns **`replacedSyncedWorkout`** in free mode so the UI can warn about an orphaned Garmin workout; don't drop it.
+Called by check-in, check-in clear and ride feedback. Non-blocking, returns `regenerating`. Declines only without an API key or while paused. **Not gated by `instant_score_on_new_activity`**: that setting is for automatic paths only. Before adding a caller, ask whether a human pressed something. Returns **`replacedSyncedWorkout`** in free mode so the UI can warn about an orphaned Garmin workout; don't drop it. Both check-ins and ride ratings show it (`composables/useReplacedWorkoutWarning.ts`).
 
 ## Training pause / resume
 
@@ -459,7 +472,7 @@ One dateless "best next workout" instead of the 14-day plan, toggled under Train
 
 - **The plan is never destroyed**: `recommendation` and `free_suggestion` coexist; never clean up one while the other is active. Toggling resets `gemini_last_generated`.
 - **Lifecycle**: `open` → `synced` → `completed` → scored next generation. `dismissed` = rejected or synced and never ridden; `superseded` = the athlete asked for another; `expired` = an automatic regen replaced it. `insertFreeSuggestion()` keeps at most one `open`/`synced` row.
-- **`superseded` vs `expired` matters**: the prompt reads rejection as a reason to stop offering a type. Only explicit refresh passes `athleteRequested: true`. `expired` rows are left out of the prompt (`getFreeSuggestionHistory(depth, true)`).
+- **`superseded` vs `expired` matters**: the prompt reads rejection as a reason to stop offering a type. Only explicit refresh passes `athleteRequested: true`, which records the suggestion on screen *at that moment* (`rejectedSuggestionIds`); whichever run lands next marks exactly those `superseded`, everything else `expired`. (Tied to "current when the run lands", a refresh during an automatic run marked the wrong one.) `expired` rows are left out of the prompt (`getFreeSuggestionHistory(depth, true)`).
 - **Rest is not a valid suggestion** (schema omits it, STRICT RULES forbid it, `_attemptFreeGeneration()` rejects it). Recovery goes in `coachNote` with `low` priority. `buildCheckinNotes(freeMode)` is mode-aware for this reason. `buildPreferenceLines(freeMode)` drops the long-ride-day instruction.
 - **Ride matching** (`findRideForFreeSuggestion()`): first ride on or after `syncedForDate` **that started after the sync** (local time via `localDateTime()`). Forward-looking on purpose.
 - `syncFreeWorkout()` stamps today into `syncedForDate` and the workout name, and only deletes an exact name clash.
@@ -496,12 +509,12 @@ The final batch (AI names, ranking, the spare dropped, Garmin's loops) replaces 
 selected (matched by its line).
 
 **The AI decides, code computes**: never asked for geometry, returns ids only.
-1. **Select** (`prompts/routes/system.md` + `request.md`, temperature 0.7, 45s per model with a successor: Hydrogen needs 21-29s). `ALREADY USED` lists earlier highlights. **Must never fail silently**: ids as bare numbers at line start, `generateJson()` `repair`, one retry on the fastest model, then `fallbackPicks()` in code.
+1. **Select** (`prompts/routes/system.md` + `request.md`, temperature 0.7; the prompt describes the list order `formatCandidates()` builds: per direction, unpaved first for gravel/mtb, then own sport, then Komoot's rank; change both together; 45s per model with a successor: Hydrogen needs 21-29s). `ALREADY USED` lists earlier highlights. **Must never fail silently**: ids as bare numbers at line start, `generateJson()` `repair`, one retry on the fastest model, then `fallbackPicks()` in code.
 2. **Name and describe** (`describe-*.md`) last, from what each finished line passes. `quickMs` 25s, `fallbackNaming()` on failure, matched by number or order. **`borrowed()`** re-asks (then computes) a name that uses words from another route's highlights.
 
 `generateJson()` (gemini.service.ts) does not write `gemini_last_model`.
 
-**Adventure mode**: `ridden.service.ts` fetches GPS tracks of stored outdoor rides (once per ride, 40 m, `activity_track`) and builds a 40 m "ridden before" grid with saved routes (`buildRiddenIndex()`). New candidates first, known km cost `FAMILIAR_KM_COST` × `familiarity()`, known highlights worth `KNOWN_STOP_VALUE`, all-known routes rank at half. `newShare` shown whenever tracks exist. Tracks are fetched after every successful Garmin sync (`linkRiddenRoutes()`, 15 per sync, one at a time, 45 s budget) and in bulk by an adventure generation; `syncActivityTracks()` is single-flight. A 4xx answer is stored empty (asked again after a week); a 401/403/408/429, 5xx or no answer writes nothing and stops the run. **Tracks never reach the AI** (only `new` / `ridden Nx`).
+**Adventure mode**: `ridden.service.ts` fetches GPS tracks of stored outdoor rides (once per ride, 40 m, `activity_track`) and builds a 40 m "ridden before" grid with saved routes (`buildRiddenIndex()`). New candidates first, known km cost `FAMILIAR_KM_COST` × `familiarity()`, known highlights worth `KNOWN_STOP_VALUE`, all-known routes rank at half. `newShare` shown whenever tracks exist. Tracks are fetched after every successful Garmin sync (`linkRiddenRoutes()`, 15 per sync, one at a time, 45 s budget) and in bulk by an adventure generation; `syncActivityTracks()` is single-flight, and a caller wanting more than the running fetch (the bulk run during the post-sync one) gets one run chained after it. A 4xx answer is stored empty (asked again after a week); a 401/403/408/429, 5xx or no answer writes nothing and stops the run. **Tracks never reach the AI** (only `new` / `ridden Nx`).
 
 **Gravel means unpaved** (`WANTED_UNPAVED_SHARE` 0.5 for gravel): a third line per stretch from Komoot's mtb profile, `looksUnpaved()` marks highlights by name (`UNPAVED_WORDS`) or recommenders and the AI sees an `unpaved` column. A gravel/mtb route is judged on its unpaved share everywhere.
 
@@ -510,15 +523,16 @@ selected (matched by its line).
 - **`roughen()`**: gravel/mtb under 80% of the wanted unpaved share is redrawn with "more unpaved" knobs, taken when +6 points unpaved without losing on doubled road, highlights (75%) or distance.
 - **`offTheAsphalt()`** (right after `roughen()` and under its conditions: never road, not in a flow-session generation, not on a "more paved" rework): the two longest paved stretches of ≥ 2 km (`PAVED_RUN_MIN_M`, found again after each change) are routed once more through up to 3 unpaved-looking highlights beside them, keeping the stops on the stretch; only that stretch changes (`spliceTour()`, whose `komootVariant` is the spliced line too, never the old one). Taken when it adds ≥ 0.5 km unpaved, every extra km buys at least one unpaved, the line is worth no less, rides no more road twice and stays in the distance band. Exists because a 46%-unpaved loop rode 3.5 km of straight asphalt with gravel strips beside it.
 
-**Rework** (`tiltFor()`): More unpaved / More paved / More highlights / Shorter / Longer. Shape held by anchors (`anchorsOn()`, ~1 per 7 km); Longer/Shorter use `fitLoop()` from the route's stops. **Custom** (`wish` ≤ 200 chars, `interpretWish()`, `prompts/routes/rework-system.md`): the AI answers only in knobs (`change`, `distanceKm`, `include`, `avoid`, `summary`); code checks every id and number. A suggestion is replaced in place; a saved route stays and the new version joins the suggestions.
+**Rework** (`tiltFor()`): More unpaved / More paved / More highlights / Shorter / Longer. Shape held by anchors (`anchorsOn()`, ~1 per 7 km); Longer/Shorter use `fitLoop()` from the route's stops. **Custom** (`wish` ≤ 200 chars, `interpretWish()`, `prompts/routes/rework-system.md`; the CURRENT ROUTE line gives the direction of its farthest point, in the compass words the highlights are grouped by): the AI answers only in knobs (`change`, `distanceKm`, `include`, `avoid`, `summary`); code checks every id and number. A suggestion is replaced in place; a saved route stays and the new version joins the suggestions.
 
 **Editing a saved route** (works like Garmin's course editor):
 - The line hangs on `waypoints` (`viaPointsOn()`: stops and turn-offs merged under 300 m, gaps over 3 km (`VIA_MAX_GAP_M`) filled). **Stored points are never merged, filtered or re-sorted afterwards** (`routeWaypoints()` only fills gaps). They are placed on the line by forward search (`placeVias()`, `nearestFrom()`), the same way in the UI and the reshape.
 - Reshape routes only from the previous via through `to` to the next; the rest stays exactly. U-turns at the joins (`JOIN_TURN_M`) are cut, pre-existing ones stay. Metrics re-measured, name kept, Garmin course link dropped.
 - Rings = nearby unpassed highlights (`/nearby`, plus the view on pan/zoom via `highlightsInView()`); drops within 22 px snap.
 - **Undo/redo** in memory, up to 50, per route; dropped on restart and when sent to Garmin (undo would orphan the new course). `editHistory` in `GET /api/routes`.
-- **Reverse** re-routes through the via points in reverse order (`reverseRoute()`, `routeStretch()`), never flips the line (one-way streets).
-- Send to Garmin and delete return 409 while that route's reshape runs.
+- **Reverse** re-routes through the via points in reverse order (`reverseRoute()`, `routeStretch()`), never flips the line (one-way streets). A route whose ends lie > 300 m apart moves its start to its new first point (label from Photon); undo restores it. Loops keep their start.
+- An edit or reverse without Komoot's pool re-measures the stored highlights on the new line (`storedHighlightsAlong()`) and drops those no longer passed.
+- `isRouteBusy()` (reshaping or sending): Send to Garmin, Send with workout and delete return 409 meanwhile; one upload per route at a time (`beginSend()` refuses a second). A suggestion being sent when a new batch lands is kept (`replaceSuggestedRoutes(routes, keepIds)`).
 
 **Surface per point** (`surfaceLine`): `simplifyWithSurface()` keeps every point where the surface changes, so the
 stored line says exactly where a stretch begins. Reshape splices old letters + the new stretch's `surfaceAt`;
@@ -562,7 +576,7 @@ uninterrupted stretch, a Long Ride an even loop), and the ranking multiplies by 
 poor 0.45). `GET /api/routes` returns `training` (label, minutes, `free`, km per type) for the form's hint, and
 `GET /api/routes/training` re-reads it right before a generation (the plan may have changed since the planner
 opened). A session without a structure of its own counts at the built-in workout's length (`fallbackMinutes()`,
-what sync rides); after a ride today, today's session counts as done. While it is on, Distance and Effort are
+what sync rides); after a ride today, today's session counts as done (also for `nextSession(onDate)` with today's date). While it is on, Distance and Effort are
 disabled and show the training's values (Effort the level the distance falls in); the athlete's own distance and
 effort are kept aside and put back when it is switched off. A saved "on" without a session loads as off.
 
@@ -616,10 +630,10 @@ Highlights / Km / Popularity.
 | Place search | `photon.komoot.io` |
 | Heatmap tiles | `gcx.garmin.com/maptile/popular-routes/{TYPE}/{z}/{x}/{y}.png` |
 
-Garmin paths are called on `connectapi.garmin.com` with the bearer token (confirmed Nov 2026). Course types: `ROAD_CYCLING`, `GRAVEL_BIKING` (not `GRAVEL_CYCLING`), `MOUNTAIN_BIKING`. Komoot calls gravel `mtb_easy`; its surface names are prefixed per profile (`sb#`, `sm#`), strip generically. Every Garmin/Komoot call has a way out; **a Garmin answer without a line is not a failure** (no way through for that bike type), only that round goes to Komoot. `createGarminCourse()` is still unconfirmed and falls back to GPX import.
+Garmin paths are called on `connectapi.garmin.com` with the bearer token (confirmed Nov 2026). Course types: `ROAD_CYCLING`, `GRAVEL_BIKING` (not `GRAVEL_CYCLING`), `MOUNTAIN_BIKING`. Komoot calls gravel `mtb_easy`; its surface names are prefixed per profile (`sb#`, `sm#`), strip generically. Every Garmin/Komoot call has a way out; **a Garmin answer without a line is not a failure** (no way through for that bike type), only that round goes to Komoot. `createGarminCourse()` is still unconfirmed and falls back to GPX import, but only after 400/404/405/415/422: a 5xx, timeout or answer without an id is not tried another way (`courseMayExist`), and the athlete is told the course may already be in Garmin. A Komoot highlights answer in an unknown shape on page 0 is an error, never an empty pool cached for 12 h. Importing a course already being imported answers 409.
 
 **Other rules:**
-- Suggestions are replaced per batch in one transaction; saved routes are never touched. Delete exists for saved routes only.
+- Suggestions are replaced per batch in one transaction; saved routes are never touched. Delete exists for saved routes only (400 otherwise). A reworked Garmin loop or imported route becomes `source: 'highlights'`. The select call retries once on the fastest model also when its answer has no usable ids (unless the fastest model gave it), before `fallbackPicks()`.
 - Effort and training fit are computed on every read (`withEstimates()`), never stored, so they follow the athlete's current fitness and plan, imported routes included.
 - Requests to Komoot carry coordinates only; the AI prompt never carries the start's coordinates or label.
 - Route cards: main action filled, full width (Save / Edit / Done).
@@ -635,6 +649,7 @@ Garmin paths are called on `connectapi.garmin.com` with the bearer token (confir
 ## Electron desktop shell
 
 `electron-main.js` (CommonJS, guarded by `if (process.type !== 'browser') return`):
+- macOS: the app outlives its window; `activate` (dock icon) opens a new one on the same `appUrl`. IPC handlers are registered once at module level (per window they threw on a second window) and act on the sender's window; updater events go to the current window if any.
 - Single-instance lock; window 1400x1180 clamped to the work area; frameless on Windows (custom `TitleBar.vue`), `hiddenInset` on macOS.
 - Runs the backend **in-process** (`require('./backend/dist/server.js')`); packaged builds use `findFreePort()` and `LOG_DIR` in userData; dev uses 2012. Waits for `/api/status` (`waitForHttp()`). `dialog.showErrorBox()` on startup failure.
 - `backgroundColor` matches slate `--surface-0`.
@@ -656,7 +671,7 @@ Bump `version` in root `package.json` before every publish (release tag + update
 6. **`getStoredRecommendation()` can return null**: use optional chaining.
 7. **UI language is English only.** Code, DB keys, logs may be Dutch/English.
 8. **AI branding**: copy says "AI", but `SettingsPanel.vue` names "Google Gemini" where the user needs a key. Internal `gemini*` names stay.
-9. **`config.json` is still alive** (`getActiveProfile()`: DB → config.json → defaults).
+9. **`config.json` is still alive** (`getActiveProfile()`: DB → config.json → defaults). `backend/config.json` in dev/Docker; in packaged Electron (inside `app.asar`, read-only) it lives next to the DB.
 10. **Debug endpoints** (`/api/debug/*`) are diagnostic only.
 11. **Backend binds 127.0.0.1 by default** (no route is authenticated). `BIND_HOST=0.0.0.0` opts in; `docker-compose.yml` does.
 12. **`gemini_model` lands in a URL**: read via `getGeminiModel()`, write via `normalizeModelId()`/`isValidModelId()`.
@@ -665,11 +680,12 @@ Bump `version` in root `package.json` before every publish (release tag + update
 15. **The prompt must not contradict itself**: set ranges in `WORKOUT_TYPE_GUIDELINES` sit inside the STRICT RULES caps; no Recovery after the last interval; Tempo is the permitted step up from an aerobic base. Check the other blocks for the same numbers when editing one.
 16. **FREQUENCY and SPACING are plan-only STRICT RULES.** FREQUENCY matches the stated rides/week and must stay **two-sided** (below only when NOT READY, above by at most one). SPACING: no quality sessions (Tempo included) on consecutive days. Both key on numbers in TRAINING LOAD: `RIDES PER WEEK to plan` (plan mode only) and `LONG RIDE when READY` (1.25 × the average ride, the evaluator's own yardstick). **LongRide is also the easy ride between quality days** (`workout-types.md`): with no easy-ride type, high-volume athletes got Rest days instead (4 rides for a 6-a-week pro) or two quality days back to back. Tests on 29 Nov 2026: beginner/recreational 100, intermediate 76-84, advanced 68-72, pro 60-72 before this change.
 17. **Test harness** (`npm test`, `backend/src/test/`, `evaluator.ts` → `report.html`): a LongRide counts as long at ≥ max(60 min, 1.25 × average ride). `--report-only` rebuilds without Gemini calls; `--only=sarah,thomas` reruns some athletes and keeps the others' results. Each athlete may take `TEST_ATHLETE_TIMEOUT_MS` (default 7 min, the app's own Gemini timeout; 120 s timed out on gemini-3.6-flash). Every athlete also gets route planner checks (`route-checks.ts`: Match my training, Find a route per session day, the effort scale; no live routing). A failed athlete's previous JSON is deleted.
-18. **`CALIBRATION_GUIDELINES` must stay two-sided.** READINESS lists NOT READY explicitly (check-in 1-2 or rpe ≥ 8 / feeling ≤ 2 in the last 3 days, scores < 60 from doing *less*); everything else is READY and gets a real stimulus. A hard effort yesterday is spacing, not readiness (listing it made the model rest after every session). NOT READY lowers intensity, then duration, Rest only on strong signals, and the window runs forward through the plan. Also load-bearing: the RIDE FREQUENCY bullet, "maintain ≠ easy riding", scores < 60 split by direction, free mode's WHAT-vs-WHEN split. Don't add a back-off rule without checking the READY side still exists.
+18. **`CALIBRATION_GUIDELINES` must stay two-sided.** READINESS lists NOT READY explicitly (check-in 1-2 or rpe ≥ 8 / feeling ≤ 2 in the last 3 days, scores < 60 from doing *less*); everything else is READY and gets a real stimulus. A hard effort yesterday is spacing, not readiness (listing it made the model rest after every session). NOT READY lowers intensity, then duration, Rest only on strong signals, and the window runs forward through the plan. Also load-bearing: the RIDE FREQUENCY bullet, "maintain ≠ easy riding", scores < 60 split by direction, free mode's WHAT-vs-WHEN split. Don't add a back-off rule without checking the READY side still exists. PLAN STABILITY (a) and the Threshold note in `workout-types.md` follow the same split by direction, and the opening lines of both system prompts defer to READINESS (they once listed "HR drift upward over successive rides", a back-off trigger no figure supports and `activity-data-notes.md` contradicts).
 19. **`buildHrCalibrationLines()`** flags zones set too low (peak HR > Max HR + 2, or a 60+ min ride averaging above LTHR); the model then trusts rpe/feeling over zone minutes.
 20. **Prompt files** (`prompts/*.md`, `loader.ts`): `{{NAME}}` only; `renderPrompt()` throws on a missing value *and* an unused one; single-pass (user text cannot expand placeholders); normalised BOM/CRLF on read. **tsc does not copy `.md`**: `scripts/copy-prompts.js` does. After a loader change, compare request bodies byte for byte.
 21. **`npx vue-tsc --noEmit` in `frontend/` checks nothing** (root tsconfig has `"files": []`). Use `-p tsconfig.app.json` (and `-p tsconfig.node.json`).
 22. **Garmin's `virtual_ride` is cycling** and must be matched explicitly.
-23. **`trySessionAuth()` is single-flight** (`authInFlight`), or two refreshes race with a rotating refresh token.
+23. **`trySessionAuth()` is single-flight** (`authInFlight`), or two refreshes race with a rotating refresh token. Logout and login bump `authEpoch`, so a check that started before them writes nothing. The token is refreshed only with the client id that issued it (`client_id` in the stored token; older tokens try the Android ids).
+26. **The garmin-connect library's 401 interceptor is replaced** (`replaceResponseInterceptor()` in `garmin.service.ts`). Its own refresh used our placeholder OAuth1 token, always failed, and left a module-global `isRefreshing` set: every later 401 hung forever (also after a new login), and a 401 without a token resolved to `undefined`, so a feedback PUT "succeeded". Errors keep the library's `ERROR: (status), ...` message (the 404 check relies on it); a 401 clears `authCache`.
 24. **Route planner Garmin/Komoot APIs are undocumented**: every call stays behind a fallback or a clear error.
 25. **`better-sqlite3` is built for one runtime at a time**: `npm rebuild better-sqlite3` in `backend/` for dev/test/tsx, `npm run electron:rebuild` for Electron.

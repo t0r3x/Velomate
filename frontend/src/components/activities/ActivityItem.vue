@@ -237,6 +237,7 @@ import { averagedAboveLthr, peakAboveMax } from '@/utils/hrCalibration'
 import { useActivitiesStore } from '@/stores/activities.store'
 import { useProfileStore }    from '@/stores/profile.store'
 import { useToast } from '@/composables/useToast'
+import { useReplacedWorkoutWarning } from '@/composables/useReplacedWorkoutWarning'
 
 const props = defineProps<{
   activity: Activity
@@ -249,6 +250,7 @@ const emit = defineEmits<{ rated: [regenerating: boolean] }>()
 const activitiesStore = useActivitiesStore()
 const profileStore    = useProfileStore()
 const { show } = useToast()
+const warnReplaced = useReplacedWorkoutWarning()
 
 const meta = computed(() => {
   const dateFormatted = new Date(props.activity.startTime).toLocaleDateString('en-GB', {
@@ -438,6 +440,7 @@ async function save() {
 
   editing.value = false
   show('success', 'Rating saved', 'Synced to Garmin Connect.')
+  warnReplaced(result.replaced)
   emit('rated', result.regenerating)
 }
 </script>

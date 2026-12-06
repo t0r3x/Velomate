@@ -12,7 +12,7 @@ import {
 import { getGarminClient, trySessionAuth } from './garmin.service';
 import { loadProfile } from './profile.service';
 import {
-  getStoredProfile, getFreeSuggestionHistory, getCurrentFreeSuggestion,
+  getStoredProfile, getFreeSuggestionHistory, getCurrentFreeSuggestion, getSetting, setSetting,
   PlanEntry, WorkoutStep, WorkoutStructure,
 } from './database.service';
 import { localDate, APP_NAME } from '../utils';
@@ -302,7 +302,59 @@ const workoutLabels = (type: string, dateStr: string): { name: string; descripti
   }
 };
 
-export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], scheduleDate?: string) => {
+/**
+ * Garmin ids of the workouts each mode uploaded. Plan and free workouts share the
+ * "Velomate - <date>: <type>" naming, so a name alone cannot say whose a workout is: a plan
+ * workout named like a free one was never cleaned up, and a free re-sync deleted a plan workout
+ * of the same name. Workouts uploaded before these lists existed fall back to the name rule.
+ */
+const PLAN_IDS_KEY = 'garmin_plan_workout_ids';
+const FREE_IDS_KEY = 'garmin_free_workout_ids';
+const MAX_KEPT_IDS = 500;
+const readIds = (key: string): Set<string> => {
+  try {
+    const raw = JSON.parse(getSetting(key) || '[]');
+    return new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch { return new Set(); }
+};
+const writeIds = (key: string, ids: Iterable<string>): void =>
+  setSetting(key, JSON.stringify([...ids].slice(-MAX_KEPT_IDS)));
+
+/**
+ * Every workout in the athlete's Garmin library, page by page. One page of 100 was not enough:
+ * free workouts are kept as history, and after a few months an old plan workout fell beyond
+ * the first page and was never removed.
+ */
+const listAllWorkouts = async (client: ReturnType<typeof getGarminClient>): Promise<any[]> => {
+  const PAGE = 100;
+  const all: any[] = [];
+  for (let start = 0; start < 2000; start += PAGE) {
+    const page = await client.getWorkouts(start, PAGE) as any[];
+    if (!Array.isArray(page)) break;
+    all.push(...page);
+    if (page.length < PAGE) break;
+  }
+  return all;
+};
+
+/**
+ * One workout sync at a time. Two at once (the training card and Send with workout) each
+ * deleted only the workouts they had listed, and the athlete got the week twice.
+ */
+let syncQueue: Promise<unknown> = Promise.resolve();
+const oneAtATime = <T>(run: () => Promise<T>): Promise<T> => {
+  const next = syncQueue.then(run, run);
+  syncQueue = next.catch(() => undefined);
+  return next;
+};
+
+/** Thrown when the plan has nothing to put on the watch in the next seven days. */
+export class NothingToSyncError extends Error {}
+
+export const syncAndScheduleWorkouts = (planEntries?: PlanEntry[], scheduleDate?: string) =>
+  oneAtATime(() => syncPlanWeek(planEntries, scheduleDate));
+
+const syncPlanWeek = async (planEntries?: PlanEntry[], scheduleDate?: string) => {
   const isAuthenticated = await trySessionAuth();
   if (!isAuthenticated) throw new Error('Not authenticated.');
 
@@ -328,18 +380,19 @@ export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], schedul
   weekEnd.setDate(weekEnd.getDate() + 6);
   const weekEndStr = localDate(weekEnd);
 
-  let entriesToSync: PlanEntry[] = (planEntries || []).filter(
+  const entriesToSync: PlanEntry[] = (planEntries || []).filter(
     e => e.status === 'planned'
       && SYNCABLE_TYPES.includes(e.type as SyncType)
       && e.date >= today
       && e.date <= weekEndStr
   );
 
-  // If this week has no syncable entries, fall back to all five so the button is never
-  // a no-op (e.g. first-time sync before plan is generated).
+  // Nothing planned in the next seven days: say so. This used to fall back to all five types
+  // on one day, which put five workouts on today's calendar and removed the real ones (a
+  // once-a-week rider syncing after the week's ride, the next one at today+7).
   if (entriesToSync.length === 0) {
-    logger.warn('[Sync] No planned syncable entries in this week — falling back to all five types');
-    entriesToSync = SYNCABLE_TYPES.map(type => ({ date: dateStr, type, reason: '', status: 'planned' as const, structure: null }));
+    logger.info('[Sync] No planned workouts in the next 7 days — nothing to sync');
+    throw new NothingToSyncError('There are no planned workouts in the next 7 days to send to Garmin.');
   }
 
   logger.info(`[Sync] Syncing ${entriesToSync.length} workout(s) from this week: ${entriesToSync.map(e => `${e.date}:${e.type}`).join(', ')}`);
@@ -360,12 +413,18 @@ export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], schedul
       .filter(sug => sug.syncedForDate)
       .map(sug => workoutLabels(sug.workoutType, sug.syncedForDate!).name)
   );
+  const planIds = readIds(PLAN_IDS_KEY);
+  const freeIds = readIds(FREE_IDS_KEY);
   let toDelete: any[] = [];
   try {
-    const existingWorkouts = await client.getWorkouts(0, 100) as any[];
-    toDelete = existingWorkouts.filter(
-      (w: any) => typeof w.workoutName === 'string' && w.workoutName.startsWith(APP_PREFIX) && !freeWorkoutNames.has(w.workoutName)
-    );
+    const existingWorkouts = await listAllWorkouts(client);
+    toDelete = existingWorkouts.filter((w: any) => {
+      if (typeof w.workoutName !== 'string' || !w.workoutName.startsWith(APP_PREFIX)) return false;
+      const id = String(w.workoutId);
+      if (freeIds.has(id)) return false;
+      // Known plan upload: always ours. Unknown (uploaded before ids were kept): the name rule.
+      return planIds.has(id) || !freeWorkoutNames.has(w.workoutName);
+    });
   } catch (err: any) {
     // Non-fatal: log and continue. Upload will still succeed; worst case is a duplicate.
     logger.warn(`[Sync] Could not list existing workouts (continuing anyway): ${err.message}`);
@@ -412,6 +471,7 @@ export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], schedul
     let uploaded: any;
     try {
       uploaded = await client.createWorkout(def);
+      if (uploaded?.workoutId == null) throw new Error('Garmin returned no workout id');
     } catch (err: any) {
       // The previous week is still on Garmin (nothing deleted yet). Remove the part of the new
       // one that made it up, so the athlete has the old week, not a mix.
@@ -446,6 +506,10 @@ export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], schedul
       scheduleError: ''
     });
   }
+
+  // Remember this week's uploads as plan workouts; the ones about to be deleted are forgotten.
+  const deletedIds = new Set(toDelete.map((w: any) => String(w.workoutId)));
+  writeIds(PLAN_IDS_KEY, [...[...planIds].filter(id => !deletedIds.has(id)), ...results.map(r => String(r.workoutId))]);
 
   if (toDelete.length > 0) {
     logger.info(`[Sync] Removing ${toDelete.length} previously synced plan workout(s)…`);
@@ -485,7 +549,13 @@ export const syncAndScheduleWorkouts = async (planEntries?: PlanEntry[], schedul
  * (same type synced twice on the same day) is removed, so pressing the button again replaces
  * rather than duplicates.
  */
-export const syncFreeWorkout = async (
+export const syncFreeWorkout = (
+  type: string,
+  structure: WorkoutStructure | null,
+  scheduleDate?: string
+) => oneAtATime(() => syncOneFreeWorkout(type, structure, scheduleDate));
+
+const syncOneFreeWorkout = async (
   type: string,
   structure: WorkoutStructure | null,
   scheduleDate?: string
@@ -519,10 +589,14 @@ export const syncFreeWorkout = async (
 
   // Remove only an identically-named workout — re-syncing the same suggestion on the same
   // day replaces it, while every earlier free workout stays in the library as history.
+  // A plan workout of the same name (same type, same day) is the plan's, not a clash: it stays.
+  const planIds = readIds(PLAN_IDS_KEY);
+  const freeIds = readIds(FREE_IDS_KEY);
   try {
-    const existingWorkouts = await client.getWorkouts(0, 100) as any[];
-    const clashes = existingWorkouts.filter((w: any) => w.workoutName === workoutName);
+    const existingWorkouts = await listAllWorkouts(client);
+    const clashes = existingWorkouts.filter((w: any) => w.workoutName === workoutName && !planIds.has(String(w.workoutId)));
     for (const w of clashes) {
+      freeIds.delete(String(w.workoutId));
       logger.info(`[Sync] Free mode: replacing existing "${w.workoutName}" (id ${w.workoutId})`);
       await client.deleteWorkout({ workoutId: String(w.workoutId) });
     }
@@ -537,9 +611,13 @@ export const syncFreeWorkout = async (
   let uploaded: any;
   try {
     uploaded = await client.createWorkout(def);
+    if (uploaded?.workoutId == null) throw new Error('Garmin returned no workout id');
   } catch (err: any) {
+    writeIds(FREE_IDS_KEY, freeIds);
     throw new Error(`Failed to upload ${type} workout: ${err.message}`);
   }
+  freeIds.add(String(uploaded.workoutId));
+  writeIds(FREE_IDS_KEY, freeIds);
 
   // Upload succeeded — a scheduling failure still leaves a usable workout in the library,
   // so report it instead of failing the whole sync.

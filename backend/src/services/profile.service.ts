@@ -2,8 +2,17 @@ import fs from 'fs';
 import path from 'path';
 import { HeartRateZone, UserHRProfile } from '../types';
 import logger from '../logger';
+import { dataDir } from './database.service';
 
-const configFile = path.join(__dirname, '../../config.json');
+/**
+ * The legacy HR profile file. backend/config.json in dev and Docker; in a packaged Electron
+ * build that path lies inside app.asar (read-only, and the file is not packaged), so there it
+ * sits next to the database instead. Before, a packaged build never read it and logged an
+ * error on every profile save.
+ */
+const configFile = __dirname.includes('app.asar')
+  ? path.join(dataDir, 'config.json')
+  : path.join(__dirname, '../../config.json');
 
 // Default HR Zone Calculation based on LTHR
 export const calculateDefaultZones = (lthr: number, maxHr: number): UserHRProfile['zones'] => {
@@ -31,7 +40,7 @@ export const loadProfile = (): UserHRProfile => {
       return JSON.parse(data);
     }
   } catch (error) {
-    logger.error('Error reading profile config, using defaults: ' + JSON.stringify(error));
+    logger.error(`Error reading profile config, using defaults: ${(error as Error)?.message ?? error}`);
   }
   return defaultProfile;
 };
@@ -40,6 +49,6 @@ export const saveProfile = (profile: UserHRProfile): void => {
   try {
     fs.writeFileSync(configFile, JSON.stringify(profile, null, 2), 'utf-8');
   } catch (error) {
-    logger.error('Error saving profile config: ' + JSON.stringify(error));
+    logger.error(`Error saving profile config: ${(error as Error)?.message ?? error}`);
   }
 };

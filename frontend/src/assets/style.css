@@ -79,6 +79,10 @@ html[data-theme='light'] {
   --series-fatigue: #e87ba4;
 
   --shadow-overlay: 0 16px 40px rgba(0, 0, 0, 0.18);
+
+  /* Attention (warnings, the paused state), always with an icon: a darker amber that clears
+     4.5:1 on white. Never the accent, and yellower than the Z4 orange. */
+  --warning: #a16207;
 }
 
 html[data-theme='midnight'] {
@@ -115,6 +119,9 @@ html[data-theme='midnight'] {
   --primary-color: #3b82f6;
   --primary-hover: #2563eb;
   --primary-glow: linear-gradient(135deg, #60a5fa 0%, #3b82f6 100%);
+
+  /* Attention (warnings, the paused state), always with an icon. */
+  --warning: #f59e0b;
 }
 
 /* Mintberry Crunch. Hidden until the athlete finds it in Preferences — see the unlock in
@@ -163,6 +170,9 @@ html[data-theme='mintberry'] {
   --series-fatigue: #e87ba4;
 
   --shadow-overlay: 0 16px 40px rgba(173, 20, 87, 0.20);
+
+  /* Attention: the light themes' darker amber, readable on pale mint. */
+  --warning: #a16207;
 }
 
 /* The default. */
@@ -201,6 +211,9 @@ html[data-theme='slate'] {
   --primary-color: #3b82f6;
   --primary-hover: #2563eb;
   --primary-glow: linear-gradient(135deg, #60a5fa 0%, #3b82f6 100%);
+
+  /* Attention (warnings, the paused state), always with an icon. */
+  --warning: #f59e0b;
 }
 
 * {
@@ -1505,9 +1518,9 @@ body.is-electron .app-shell {
   font-weight: 500;
   text-transform: none;
   letter-spacing: 0;
-  color: #f59e0b;
-  background: rgba(245,158,11,0.1);
-  border: 1px solid rgba(245,158,11,0.25);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 25%, transparent);
   border-radius: var(--radius-sm);
 }
 
@@ -2440,11 +2453,11 @@ html[data-theme='mintberry'] .bg-glow-2 {
   color: var(--text-primary);
 }
 .btn-icon-sm.btn-icon-pause {
-  color: #f59e0b;
+  color: var(--warning);
 }
 .btn-icon-sm.btn-icon-pause:hover {
-  background: rgba(245, 158, 11, 0.12);
-  color: #fbbf24;
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
 }
 
 /* Paused state panel */
@@ -2458,7 +2471,7 @@ html[data-theme='mintberry'] .bg-glow-2 {
 }
 .ai-rec-paused-icon {
   font-size: 2rem;
-  color: #f59e0b;
+  color: var(--warning);
   margin-bottom: 0.25rem;
 }
 .ai-rec-paused-title {
@@ -3107,7 +3120,7 @@ html[data-theme='mintberry'] .bg-glow-2 {
   color: var(--text-muted);
 }
 .goals-char-warn {
-  color: #f59e0b;
+  color: var(--warning);
 }
 
 .ai-sync-note {

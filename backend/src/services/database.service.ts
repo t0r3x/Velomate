@@ -5,15 +5,15 @@ import os from 'os';
 import logger from '../logger';
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
-// Default: %APPDATA%\velomate on Windows, ~/.velomate elsewhere.
-// Outside the project directory so git clean never touches it.
+// Default: %APPDATA%\velomate on Windows, ~/velomate elsewhere (no dot: kept as it is, existing
+// installs such as the Pi have their data there). Outside the project so git clean never touches it.
 const defaultDataDir = path.join(process.env.APPDATA ?? os.homedir(), 'velomate');
 
 const dbFilePath = process.env.VELOMATE_DB_PATH
   ? path.resolve(process.env.VELOMATE_DB_PATH)
   : path.join(defaultDataDir, 'velomate.db');
 
-const dataDir = path.dirname(dbFilePath);
+export const dataDir = path.dirname(dbFilePath);
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
 // better-sqlite3's .node binary is built against one specific Node ABI at a time.
@@ -207,6 +207,17 @@ if (!hasColumn('planned_route', 'forSession')) {
 
 // Rides that followed a saved route, recognised by their GPS track (linkRiddenRoutes() in
 // route.service.ts). What brings a ridden route back to the route and to the coach.
+// Coach scores of plan days, kept after the day leaves the stored plan (which holds 14 past
+// days). The Coach's view compares the last 6 weeks with the months before; from the plan alone
+// "before" was always empty in plan mode. One row per plan day, with the ride that completed it.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS plan_score (
+    date       TEXT PRIMARY KEY,
+    activityId TEXT    NOT NULL,
+    score      INTEGER NOT NULL
+  );
+`);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS route_ride (
     routeId    INTEGER NOT NULL,
@@ -267,6 +278,11 @@ if (!hasColumn('activities', 'normPower')) {
 }
 if (!hasColumn('activities', 'max20MinPower')) {
   db.exec('ALTER TABLE activities ADD COLUMN max20MinPower INTEGER DEFAULT NULL');
+}
+// When Garmin was last asked for this ride's RPE / feeling (fetchAndStoreRecentFeedback()).
+// Not in the upsert, so a sync never clears it.
+if (!hasColumn('activities', 'feedbackCheckedAt')) {
+  db.exec('ALTER TABLE activities ADD COLUMN feedbackCheckedAt TEXT DEFAULT NULL');
 }
 
 // ── Activities ────────────────────────────────────────────────────────────────
@@ -346,6 +362,23 @@ export const updateActivityFeedback = (
   feelingAfterExercise: number | null
 ): void => {
   stmtUpdateFeedback.run(perceivedExertion, feelingAfterExercise, activityId);
+};
+
+/** Remember the coach's score of plan days (see plan_score). */
+export const rememberPlanScores = db.transaction((rows: Array<{ date: string; activityId: string; score: number }>) => {
+  const stmt = db.prepare(`INSERT INTO plan_score (date, activityId, score) VALUES (?, ?, ?)
+    ON CONFLICT(date) DO UPDATE SET activityId = excluded.activityId, score = excluded.score`);
+  for (const r of rows) stmt.run(r.date, r.activityId, r.score);
+});
+
+/** Every remembered plan-day score: activityId → score. */
+export const getPlanScoresByActivity = (): Map<string, number> =>
+  new Map((db.prepare('SELECT activityId, score FROM plan_score').all() as Array<{ activityId: string; score: number }>)
+    .map(r => [String(r.activityId), r.score]));
+
+/** Garmin was asked for this ride's feedback just now (whatever it answered). */
+export const markFeedbackChecked = (activityId: string): void => {
+  db.prepare('UPDATE activities SET feedbackCheckedAt = ? WHERE activityId = ?').run(new Date().toISOString(), activityId);
 };
 
 /**
@@ -807,13 +840,19 @@ export const insertFreeSuggestion = (s: {
   structure: WorkoutStructure | null;
   loadAssessment: any;
   aiFallback?: AiFallback | null;
-}, retireUnsyncedAs: 'superseded' | 'expired' = 'expired'): number => {
+}, rejectedIds: number[] = []): number => {
+  // The outgoing suggestion: 'dismissed' when it was synced and never ridden, 'superseded'
+  // when the athlete asked for another one instead of it, else 'expired'.
   const insert = db.transaction(() => {
+    const rejected = JSON.stringify(rejectedIds);
     db.prepare(
       `UPDATE free_suggestion
-          SET status = CASE WHEN status = 'synced' THEN 'dismissed' ELSE ? END
+          SET status = CASE
+                WHEN status = 'synced' THEN 'dismissed'
+                WHEN id IN (SELECT value FROM json_each(?)) THEN 'superseded'
+                ELSE 'expired' END
         WHERE status IN ('open', 'synced')`
-    ).run(retireUnsyncedAs);
+    ).run(rejected);
     const info = db.prepare(`
       INSERT INTO free_suggestion
         (workoutType, reason, priority, coachNote, structure, loadAssessment, status, generatedAt, aiFallback)
@@ -1121,11 +1160,16 @@ const insertSuggested = () => db.prepare(`
  * Store a new batch of suggestions. The previous batch goes in the same transaction, so the
  * list never holds two batches at once; saved routes are never touched.
  */
-export const replaceSuggestedRoutes = (routes: NewPlannedRoute[]): void => {
+/**
+ * The new batch in place of the old suggestions. `keepIds` survive: a suggestion being sent to
+ * Garmin right now would otherwise be deleted under its upload, leaving the course without a route.
+ */
+export const replaceSuggestedRoutes = (routes: NewPlannedRoute[], keepIds: number[] = []): void => {
   const insert = insertSuggested();
   const generatedAt = new Date().toISOString();
   db.transaction(() => {
-    db.prepare(`DELETE FROM planned_route WHERE status = 'suggested'`).run();
+    db.prepare(`DELETE FROM planned_route WHERE status = 'suggested' AND id NOT IN (SELECT value FROM json_each(?))`)
+      .run(JSON.stringify(keepIds));
     for (const r of routes) insert.run(routeParams(r, generatedAt));
   })();
 };
@@ -1178,6 +1222,8 @@ export interface RouteLineUpdate {
   /** Who drew the line, when the whole line was drawn again (a reverse); absent keeps what is stored. */
   router?: PlannedRoute['router'];
   garminShare?: number;
+  /** A new start (a one-way route reversed); absent keeps the stored one. */
+  start?: { lat: number; lng: number; label: string | null };
 }
 
 /**
@@ -1189,7 +1235,9 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
       elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
       highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
       newShare = @newShare, waypoints = @waypoints, surfaceLine = @surfaceLine,
-      router = COALESCE(@router, router), garminShare = COALESCE(@garminShare, garminShare) WHERE id = @id`)
+      router = COALESCE(@router, router), garminShare = COALESCE(@garminShare, garminShare),
+      startLat = COALESCE(@startLat, startLat), startLng = COALESCE(@startLng, startLng),
+      startLabel = CASE WHEN @startLat IS NULL THEN startLabel ELSE @startLabel END WHERE id = @id`)
     .run({
       id, geometry: JSON.stringify(u.geometry), distanceKm: u.distanceKm, elevationUp: u.elevationUp,
       elevationDown: u.elevationDown, surfaces: u.surfaces ? JSON.stringify(u.surfaces) : null,
@@ -1197,7 +1245,8 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
       garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare,
       waypoints: JSON.stringify(u.waypoints),
       surfaceLine: u.surfaceLine ?? null,
-      router: u.router ?? null, garminShare: u.garminShare ?? null
+      router: u.router ?? null, garminShare: u.garminShare ?? null,
+      startLat: u.start?.lat ?? null, startLng: u.start?.lng ?? null, startLabel: u.start?.label ?? null
     }).changes > 0;
 
 /**

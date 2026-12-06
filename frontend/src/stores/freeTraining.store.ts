@@ -28,7 +28,9 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
   const pauseReason  = ref<string | null>(null)
   /** True while a background AI regen (triggered by refresh/dismiss/resume/sync) is in
    *  flight — drives a small inline indicator instead of blanking the whole card. */
-  const isRegenerating = ref(false)
+  const indicatorPolls = ref(0)
+  /** A count, not a flag: see recommendation.store. */
+  const isRegenerating = computed(() => indicatorPolls.value > 0)
   /** Which half of an explicit refresh is running — see recommendation.store. */
   const refreshStep = ref<RefreshStep | null>(null)
 
@@ -94,8 +96,11 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
    */
   async function refresh(): Promise<RefreshOutcome> {
     const isFirstGeneration = state.value !== 'loaded'
+    // A suggestion on screen stays there when the refresh fails: the caller's toast reports it.
+    const hadSuggestion = !isFirstGeneration && suggestion.value != null
     if (isFirstGeneration) state.value = 'loading'
     refreshStep.value = 'garmin'
+    errorMessage.value = ''
     try {
       const result = await postFreeTrainingRefresh()
       applyPayload(result)
@@ -106,7 +111,7 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
       console.error('[FreeTraining] refresh failed:', err)
       const e = err as { details?: string; message?: string }
       errorMessage.value = e.details || e.message || 'Failed to get a suggestion.'
-      state.value = 'error'
+      if (!hadSuggestion) state.value = 'error'
       return 'failed'
     } finally {
       refreshStep.value = null
@@ -196,15 +201,17 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
     detectFailure = false
   ): Promise<RefreshOutcome> {
     const previousType = suggestion.value?.workoutType
-    if (showIndicator) isRegenerating.value = true
+    if (showIndicator) indicatorPolls.value++
     try {
       // maxAttempts counts only polls with nothing in flight; see POLL_HARD_CAP.
       let idle = 0
+      /** Set once a new suggestion has arrived, kept while a follow-up run is still going. */
+      let arrived: RefreshOutcome | null = null
       for (let i = 0; i < POLL_HARD_CAP && idle < maxAttempts; i++) {
         await new Promise<void>(r => setTimeout(r, 4000))
         try {
           const data = await getFreeTraining()
-          if ('notConfigured' in data || 'paused' in data) return 'failed'
+          if ('notConfigured' in data || 'paused' in data) return arrived ?? 'failed'
           // Right after a dismiss there is briefly no current suggestion: the old one is
           // dismissed and the replacement not yet written. That is waiting, not failure.
           const busy = (data as { regenerating?: boolean }).regenerating === true
@@ -216,17 +223,21 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
           }
           if (data.suggestion?.generatedAt !== knownGeneratedAt) {
             applyPayload(data)
-            return data.suggestion?.workoutType === previousType ? 'unchanged' : 'changed'
+            knownGeneratedAt = data.suggestion?.generatedAt
+            arrived = data.suggestion?.workoutType === previousType ? 'unchanged' : 'changed'
           }
+          // A change made while a run was going queues one more run that sees it: the suggestion
+          // that just arrived predates it, so keep waiting for that one (see recommendation.store).
           if (!busy) {
+            if (arrived) return arrived
             if (detectFailure) return 'failed'
             idle++
           }
         } catch { idle++ /* poll errors count as idle, or a dead backend would be polled for 10 min */ }
       }
-      return 'timeout'
+      return arrived ?? 'timeout'
     } finally {
-      if (showIndicator) isRegenerating.value = false
+      if (showIndicator) indicatorPolls.value--
     }
   }
 

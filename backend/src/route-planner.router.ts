@@ -7,7 +7,7 @@ import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
-  trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isReshaping, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
+  trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
   fillSurfaceLine, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
@@ -42,6 +42,16 @@ const routeFromParam = (req: Request, res: Response) => {
 };
 
 const parseCoord = (lat: unknown, lng: unknown) => sanitizeStart({ lat: Number(lat), lng: Number(lng) });
+
+/** 409 with the reason when the route is being edited or sent right now; true when it answered. */
+const refuseBusy = (res: Response, id: number): boolean => {
+  const busy = isRouteBusy(id);
+  if (!busy) return false;
+  res.status(409).json({
+    error: busy === 'reshaping' ? 'A change to this route is still being routed.' : 'This route is being sent to Garmin right now.'
+  });
+  return true;
+};
 
 /** Everything the planner view needs to draw itself: both lists, the preferences, and whether a generation is running. */
 routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
@@ -279,7 +289,10 @@ routePlannerRouter.post('/api/routes/:id/save', (req: Request, res: Response) =>
 routePlannerRouter.delete('/api/routes/:id', (req: Request, res: Response) => {
   const route = routeFromParam(req, res);
   if (!route) return;
-  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
+  // Suggestions are replaced by the next batch; only a saved route is deleted (the card offers
+  // nothing else, and a removed suggestion would no longer count as "already used").
+  if (route.status !== 'saved') return res.status(400).json({ error: 'Only a saved route can be deleted.' });
+  if (refuseBusy(res, route.id)) return;
   deletePlannedRoute(route.id);
   forgetRouteEdit(route.id);
   res.json({ success: true });
@@ -303,9 +316,10 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
   if (route.garminCourseId) {
     return res.json({ route: withEstimates(route), alreadySent: true });
   }
-  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
-  // Held for the whole upload: an edit or undo meanwhile would leave the course and the stored line different.
-  beginSend(route.id);
+  if (refuseBusy(res, route.id)) return;
+  // Held for the whole upload: an edit or undo meanwhile would leave the course and the stored
+  // line different, and a second send would create a second course.
+  if (!beginSend(route.id)) return res.status(409).json({ error: 'This route is being sent to Garmin right now.' });
   try {
     if (!(await garminRoutingAvailable())) return res.status(401).json({ error: 'Not connected to Garmin. Reconnect and try again.' });
     const courseId = await createGarminCourse(route, buildGpx(route));
@@ -318,7 +332,11 @@ routePlannerRouter.post('/api/routes/:id/send-to-garmin', async (req: Request, r
     res.json({ route: sent && withEstimates(sent), alreadySent: false });
   } catch (err: any) {
     logger.error(`[Routes] Send to Garmin failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
-    res.status(502).json({ error: 'Garmin did not accept the route. You can still download it as GPX and import it in Garmin Connect.' });
+    res.status(502).json({
+      error: err?.courseMayExist
+        ? 'Garmin did not confirm the course. Check your courses in Garmin Connect before sending it again, it may be there already.'
+        : 'Garmin did not accept the route. You can still download it as GPX and import it in Garmin Connect.'
+    });
   } finally {
     endSend(route.id);
   }
@@ -335,7 +353,7 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
   const route = routeFromParam(req, res);
   if (!route) return;
   if (!route.forSession) return res.status(400).json({ error: 'This route was not made for a training session.' });
-  if (isReshaping(route.id)) return res.status(409).json({ error: 'A change to this route is still being routed.' });
+  if (refuseBusy(res, route.id)) return;
   const free = getSetting('free_training_mode') === '1';
   const day = free ? localDate() : route.forDate;
   if (!day) return res.status(400).json({ error: 'This route has no day to go with.' });
@@ -356,7 +374,7 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
       return res.status(409).json({ error: 'That session is no longer planned for that day. Send the route on its own, or make a new one.' });
     }
   }
-  beginSend(route.id);
+  if (!beginSend(route.id)) return res.status(409).json({ error: 'This route is being sent to Garmin right now.' });
   try {
     if (!(await garminRoutingAvailable())) return res.status(401).json({ error: 'Not connected to Garmin. Reconnect and try again.' });
     let courseId = route.garminCourseId;
@@ -392,7 +410,11 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
     res.json({ route: sent && withEstimates(sent), day, workoutError });
   } catch (err: any) {
     logger.error(`[Routes] Send with workout failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
-    res.status(502).json({ error: 'Garmin did not accept the route. Nothing was sent.' });
+    res.status(502).json({
+      error: err?.courseMayExist
+        ? 'Garmin did not confirm the course, so the workout was not sent. Check your courses in Garmin Connect before trying again, it may be there already.'
+        : 'Garmin did not accept the route. Nothing was sent.'
+    });
   } finally {
     endSend(route.id);
   }

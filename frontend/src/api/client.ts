@@ -271,10 +271,11 @@ export const postFreeTrainingSync = () =>
 
 // ── Sync ──────────────────────────────────────────────────────────────────────
 
-export const postSyncWorkouts = (scheduleDate: string) =>
+/** This week's workouts, each on its own plan day (the backend reads the dates from the stored plan). */
+export const postSyncWorkouts = () =>
   request<SyncResult>('/api/sync-workouts', {
     method: 'POST',
-    body: JSON.stringify({ scheduleDate })
+    body: JSON.stringify({})
   })
 
 // ── Route planner ─────────────────────────────────────────────────────────────
@@ -388,6 +389,10 @@ export const postSendRouteToGarmin = (id: number) =>
   request<{ route: PlannedRoute; alreadySent: boolean }>(`/api/routes/${id}/send-to-garmin`, { method: 'POST' })
 
 export const routeGpxUrl = (id: number) => `/api/routes/${id}/gpx`
+
+/** The HTTP status of a failed call, or null when it never got an answer. */
+export const apiErrorStatus = (err: unknown): number | null =>
+  err instanceof ApiError ? err.status : null
 
 /** The backend's own words for a failed call ({ error }), when it sent any. */
 export const apiErrorText = (err: unknown): string | null =>

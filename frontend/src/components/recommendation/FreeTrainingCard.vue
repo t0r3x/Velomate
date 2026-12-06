@@ -28,7 +28,7 @@
           <dd>
             After a new ride, a check-in or a ride rating, and once a day otherwise. A suggestion you synced but
             have not ridden yet is never swapped out on its own. Ask for a different one with
-            <i class="fa-solid fa-arrows-rotate"></i>: the coach remembers what you turn down.
+            <i class="fa-solid fa-rotate"></i> or <strong>Suggest Something Else</strong>: the coach remembers what you turn down.
           </dd>
           <dt><i class="fa-solid fa-brain"></i>Scores</dt>
           <dd>
@@ -78,7 +78,7 @@
       <div v-show="freeStore.state === 'not-configured'" class="ai-rec-state">
         <div class="ai-rec-empty">
           <i class="fa-solid fa-brain ai-rec-empty-icon"></i>
-          <p>Add an AI API key in <strong>Connection &amp; Profile</strong>.</p>
+          <p>Add an AI API key in <strong>Connections</strong>.</p>
           <button class="btn btn-secondary btn-sm" @click="emit('open-settings')">
             <span>Open Settings</span><i class="fa-solid fa-sliders"></i>
           </button>
@@ -296,9 +296,10 @@ async function handleRefresh() {
   } else if (outcome === 'timeout') {
     show('warn', 'Taking longer than usual', 'The AI is still working on it. Check back in a minute.')
   } else {
+    // A suggestion that was on screen stays there; the toast says what went wrong.
     show('error', 'Refresh failed', freeStore.state === 'error'
       ? freeStore.errorMessage
-      : 'The AI could not come up with a new suggestion. Your current one still stands.')
+      : `${freeStore.errorMessage ? `${freeStore.errorMessage.replace(/([^.!?])$/, '$1.')} ` : 'The AI could not come up with a new suggestion. '}Your current one still stands.`)
   }
 }
 

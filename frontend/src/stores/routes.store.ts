@@ -29,6 +29,8 @@ const DEFAULT_COUNT = 5
 /** The form is saved this long after the last change, so dragging a slider is one save. */
 const FORM_SAVE_DELAY_MS = 800
 const PROGRESS_POLL_MS = 1500
+/** Progress polls in a row that may fail before a watched generation is given up on. */
+const PROGRESS_MAX_FAILURES = 10
 
 export const useRoutesStore = defineStore('routes', () => {
   const suggestions = ref<PlannedRoute[]>([])
@@ -177,7 +179,8 @@ export const useRoutesStore = defineStore('routes', () => {
     }, FORM_SAVE_DELAY_MS)
   })
 
-  async function pollProgress(): Promise<boolean> {
+  /** Whether a generation is still running; null when the backend could not be asked. */
+  async function pollProgress(): Promise<boolean | null> {
     try {
       const data = await getRouteProgress()
       progress.value = data.progress
@@ -188,7 +191,7 @@ export const useRoutesStore = defineStore('routes', () => {
       }
       return data.progress !== null
     } catch {
-      return true
+      return null
     }
   }
 
@@ -198,10 +201,23 @@ export const useRoutesStore = defineStore('routes', () => {
     batchRunning.value = true
     partial.value = []
     tab.value = 'suggestions'
-    while (await pollProgress()) await new Promise(r => setTimeout(r, PROGRESS_POLL_MS))
+    // A backend that stops answering ends the wait (about 15 s), or Generate stayed disabled forever.
+    let failures = 0
+    for (;;) {
+      const running = await pollProgress()
+      if (running === false) break
+      failures = running === null ? failures + 1 : 0
+      if (failures >= PROGRESS_MAX_FAILURES) break
+      await new Promise(r => setTimeout(r, PROGRESS_POLL_MS))
+    }
     generating.value = false
     batchRunning.value = false
+    partial.value = []
     progress.value = null
+    if (failures >= PROGRESS_MAX_FAILURES) {
+      error.value = 'Lost contact with the planner while routes were being made. Reload to see whether they arrived.'
+      return
+    }
     await load()
   }
 

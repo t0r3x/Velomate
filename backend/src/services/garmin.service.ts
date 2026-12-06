@@ -17,12 +17,44 @@ let authCache: AuthCache | null = null;
 const AUTH_TTL_SUCCESS = 5 * 60 * 1000;   // 5 minutes
 const AUTH_TTL_FAILURE = 2 * 60 * 1000;   // 2 minutes
 
+/**
+ * Bumped by logout and login. A session check that started before either must not write its
+ * result (or a refreshed token) afterwards: that put a logged-out athlete back in.
+ */
+let authEpoch = 0;
+
 /** Call on logout: clears in-memory cache and removes stored tokens from DB. */
 export const invalidateAuthCache = (): void => {
+  authEpoch++;
   authCache = null;
+  authInFlight = null;
   setSetting(OAUTH1_KEY, '');
   setSetting(OAUTH2_KEY, '');
   gcClient = null; // force a fresh client instance on next use
+};
+
+/**
+ * Replaces the library's response interceptor. On a 401 it tried to refresh the token itself
+ * with our placeholder OAuth1 token, which always fails: it then left a module-global
+ * `isRefreshing` flag set, so every later 401 waited forever (also after a new login), and a
+ * 401 without a token resolved to `undefined` instead of failing (a feedback PUT "succeeded").
+ * Velomate refreshes its own token (checkSession), so here an error is just an error, with the
+ * library's own "ERROR: (status), ..." message that callers match on (e.g. a 404).
+ */
+const replaceResponseInterceptor = (client: GarminConnect): void => {
+  const http = client.client as any;
+  const interceptors = http.client.interceptors.response;
+  if (typeof interceptors.clear === 'function') interceptors.clear();
+  else interceptors.handlers = [];
+  interceptors.use(
+    (response: any) => response,
+    (error: any) => {
+      const response = axios.isAxiosError(error) ? error.response : undefined;
+      if (response?.status === 401) authCache = null; // look again (and refresh) on the next check
+      if (response) http.handleError(response); // throws the library's error
+      throw error;
+    }
+  );
 };
 
 export const getGarminClient = (): GarminConnect => {
@@ -30,6 +62,7 @@ export const getGarminClient = (): GarminConnect => {
     const username = process.env.GARMIN_USERNAME || 'placeholder@example.com';
     const password = process.env.GARMIN_PASSWORD || 'placeholder';
     gcClient = new GarminConnect({ username, password });
+    replaceResponseInterceptor(gcClient);
   }
   return gcClient;
 };
@@ -64,13 +97,15 @@ const DI_HEADERS = {
 };
 
 /**
- * Attempts to obtain a new access token using the stored refresh token.
- * Returns the raw token response on success, null on failure.
+ * Attempts to obtain a new access token using the stored refresh token, with the client ID
+ * that issued it (OAuth wants the issuing client; a token from the iOS ID could never be
+ * refreshed when only the Android IDs were tried). Tokens stored before the ID was kept try
+ * the Android IDs as before. Returns the raw token response plus the ID that worked, or null.
  */
-const refreshAccessToken = async (refreshToken: string): Promise<any | null> => {
+const refreshAccessToken = async (refreshToken: string, issuedTo?: string): Promise<{ data: any; clientId: string } | null> => {
   const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }).toString();
 
-  for (const clientId of DI_CLIENT_IDS) {
+  for (const clientId of issuedTo ? [issuedTo] : DI_CLIENT_IDS) {
     try {
       const credentials = Buffer.from(`${clientId}:`).toString('base64');
       const response = await withTimeout(
@@ -81,7 +116,7 @@ const refreshAccessToken = async (refreshToken: string): Promise<any | null> => 
         'Garmin token refresh'
       );
       logger.info(`[Garmin] Access token refreshed (client: ${clientId})`);
-      return response.data;
+      return { data: response.data, clientId };
     } catch (err: any) {
       logger.warn(`[Garmin] Refresh failed for ${clientId}: ${err.message}`);
     }
@@ -103,13 +138,15 @@ export const trySessionAuth = (): Promise<boolean> => {
     return Promise.resolve(authCache.valid);
   }
   if (!authInFlight) {
-    authInFlight = checkSession().finally(() => { authInFlight = null; });
+    const check: Promise<boolean> = checkSession().finally(() => { if (authInFlight === check) authInFlight = null; });
+    authInFlight = check;
   }
   return authInFlight;
 };
 
 const checkSession = async (): Promise<boolean> => {
-
+  const epoch = authEpoch;
+  const current = (): boolean => epoch === authEpoch;
   const client = getGarminClient();
   try {
     if (hasStoredTokens()) {
@@ -123,7 +160,9 @@ const checkSession = async (): Promise<boolean> => {
 
       if (almostExpired && refreshToken) {
         logger.info('[Garmin] Access token expired/expiring — refreshing…');
-        const refreshed = await refreshAccessToken(refreshToken);
+        const result = await refreshAccessToken(refreshToken, oauth2Token.client_id);
+        const refreshed = result?.data;
+        if (!current()) return false; // logged out or in again meanwhile
         if (refreshed?.access_token) {
           const now = Math.floor(Date.now() / 1000);
           const expiresIn = refreshed.expires_in || 3600;
@@ -135,6 +174,7 @@ const checkSession = async (): Promise<boolean> => {
             expires_at:      now + expiresIn,
             expires_date:    new Date((now + expiresIn) * 1000).toISOString(),
             last_update_date: new Date().toISOString(),
+            client_id:       result!.clientId,
           };
           setSetting(OAUTH2_KEY, JSON.stringify(oauth2Token));
           logger.info('[Garmin] New access token saved to DB.');
@@ -146,6 +186,7 @@ const checkSession = async (): Promise<boolean> => {
       (client.client as any).oauth1Token = oauth1Token;
       (client.client as any).oauth2Token = oauth2Token;
       await withTimeout(client.getUserSettings(), 8000, 'Garmin getUserSettings');
+      if (!current()) return false;
       logger.info('Successfully authenticated using DB-stored tokens.');
       authCache = { valid: true, expiresAt: Date.now() + AUTH_TTL_SUCCESS };
       return true;
@@ -153,6 +194,7 @@ const checkSession = async (): Promise<boolean> => {
   } catch (error: any) {
     logger.warn(`Stored session is invalid or expired: ${error.message}`);
   }
+  if (!current()) return false;
   authCache = { valid: false, expiresAt: Date.now() + AUTH_TTL_FAILURE };
   return false;
 };
@@ -204,7 +246,7 @@ async function exchangeTicketForDIToken(ticket: string, serviceUrl: string): Pro
       );
 
       logger.info(`[Garmin] DI Bearer token obtained with client ID: ${clientId}`);
-      return response.data;
+      return { ...response.data, client_id: clientId };
     } catch (err: any) {
       const status = err.response?.status || 'no-response';
       logger.warn(`[Garmin] DI exchange failed for ${clientId} (${status}): ${err.message}`);
@@ -238,7 +280,8 @@ export const finalizeLogin = async (ticket: string, ssoClient?: GarminSSOClient)
     expires_at: now + expiresIn,
     refresh_token_expires_at: now + refreshExpiresIn,
     last_update_date: new Date().toISOString(),
-    expires_date: new Date((now + expiresIn) * 1000).toISOString()
+    expires_date: new Date((now + expiresIn) * 1000).toISOString(),
+    client_id: diToken.client_id,   // refresh with the client that issued it
   };
 
   // Inject the Bearer token directly into the library's internal client
@@ -255,7 +298,9 @@ export const finalizeLogin = async (ticket: string, ssoClient?: GarminSSOClient)
   setSetting(OAUTH2_KEY, JSON.stringify(oauth2Token));
   logger.info('[Garmin] Tokens saved to database.');
 
-  // Mark session as valid so the next /api/status poll returns immediately
+  // Mark session as valid so the next /api/status poll returns immediately. A check that
+  // started before this login must not overwrite it.
+  authEpoch++;
   authCache = { valid: true, expiresAt: Date.now() + AUTH_TTL_SUCCESS };
 
   logger.info('[Garmin] Login finalized. Bearer token is active.');

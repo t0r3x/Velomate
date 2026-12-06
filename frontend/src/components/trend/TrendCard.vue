@@ -100,7 +100,7 @@
           <span class="trend-stat-value">{{ Math.round(today.fatigue) }}</span>
           <span class="trend-stat-delta">{{ deltaText(today.fatigue, weekAgo?.fatigue) }}</span>
         </div>
-        <div class="trend-stat" :title="formExplanation(formWord)">
+        <div class="trend-stat" @pointerenter="showFormTip" @pointerleave="dataTip.hide()">
           <span class="trend-stat-label">Form</span>
           <span class="trend-stat-value">{{ signed(Math.round(today.form)) }}</span>
           <span class="trend-stat-delta trend-stat-word">{{ formWord }}</span>
@@ -276,8 +276,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useClock } from '@/composables/useClock'
+import { useDataTip } from '@/composables/useDataTip'
 import { useActivitiesStore } from '@/stores/activities.store'
 import { useProfileStore }    from '@/stores/profile.store'
 import { useSettingsStore }   from '@/stores/settings.store'
@@ -401,6 +402,14 @@ const formWord = computed(() =>
   today.value ? formLabel(today.value.form, today.value.fitness, today.value.ridesPerWeek, today.value.historyDays) : ''
 )
 
+/** What the form word means, in the app's data tooltip. */
+const dataTip = useDataTip()
+function showFormTip(e: Event) {
+  if (!formWord.value) return
+  dataTip.show(e.currentTarget as Element, { title: `Form: ${formWord.value}`, rows: [{ text: formExplanation(formWord.value) }] })
+}
+onBeforeUnmount(() => dataTip.hide())
+
 // The coach's view: written with the plan, from this card's own numbers (computed again in the
 // backend, ride-metrics.ts mirrors trainingLoad.ts). It takes the chart's place while open.
 const coachOpen = ref(false)
@@ -514,7 +523,11 @@ function deltaText(now: number, before?: number): string {
   const d = Math.round(now - before)
   return d === 0 ? 'same as last week' : `${signed(d)} vs last week`
 }
-const fmtHours = (min: number) => `${Math.floor(min / 60)}h${String(Math.round(min % 60)).padStart(2, '0')}`
+// Rounded first, then split: rounding the remainder alone turned 119.6 minutes into "1h60".
+const fmtHours = (min: number) => {
+  const m = Math.round(min)
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
+}
 const formatDay = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 </script>
 

@@ -90,8 +90,16 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  /**
+   * Optimistic writes per field, counted. A reload (after every generation, see AppHeader) may
+   * have been read on the server before such a write landed: a field written since it started
+   * keeps the athlete's value instead of snapping back to the one in that response.
+   */
+  const writes = { trendCollapsed: 0, trendHidden: 0, trendView: 0, theme: 0 }
+
   /** Reload settings without resetting the loaded flag (used after save). */
   async function reload() {
+    const before = { ...writes }
     try {
       const data = await getGeminiKeyStatus()
       geminiConfigured.value      = data.hasKey
@@ -101,15 +109,17 @@ export const useSettingsStore = defineStore('settings', () => {
       geminiModel.value           = data.geminiModel || 'gemini-4-hydrogen'
       geminiModelFallback.value   = data.geminiModelFallback ?? true
       geminiLastModel.value       = data.geminiLastModel ?? null
-      trendCollapsed.value        = data.trendCollapsed ?? false
-      trendHidden.value           = data.trendHidden ?? { lines: [], zones: [], rows: [] }
-      trendView.value             = data.trendView ?? { range: '6m', from: null, to: null, table: false }
+      if (writes.trendCollapsed === before.trendCollapsed) trendCollapsed.value = data.trendCollapsed ?? false
+      if (writes.trendHidden === before.trendHidden) trendHidden.value = data.trendHidden ?? { lines: [], zones: [], rows: [] }
+      if (writes.trendView === before.trendView) trendView.value = data.trendView ?? { range: '6m', from: null, to: null, table: false }
       inactivityPauseDays.value   = data.inactivityPauseDays ?? 14
       instantScoreOnNewActivity.value = data.instantScoreOnNewActivity ?? true
       freeTrainingMode.value      = data.freeTrainingMode ?? false
-      theme.value                 = data.uiTheme ?? 'slate'
-      mintberryUnlocked.value     = data.mintberryUnlocked ?? false
-      applyTheme(theme.value)
+      if (writes.theme === before.theme) {
+        theme.value = data.uiTheme ?? 'slate'
+        applyTheme(theme.value)
+      }
+      mintberryUnlocked.value     = data.mintberryUnlocked || mintberryUnlocked.value
     } catch (err) {
       console.warn('[Settings] reload failed:', err)
     }
@@ -117,12 +127,16 @@ export const useSettingsStore = defineStore('settings', () => {
 
   async function saveAll(apiKey: string, model: string, modelFallback: boolean): Promise<boolean> {
     try {
+      const modelChanged = model !== geminiModel.value
       await postGeminiModel(model)
       await postGeminiModelFallback(modelFallback)
       if (apiKey.trim()) {
         await postGeminiKey(apiKey.trim())
       }
       await reload()
+      // The last plan's model was a choice, not a fallback, once the athlete picks another one:
+      // without this the header said the fallback took over until the next plan arrived.
+      if (modelChanged) geminiLastModel.value = null
       return true
     } catch (err) {
       console.error('[Settings] saveAll failed:', err)
@@ -132,6 +146,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   /** Applied immediately; reverted if the write fails. */
   async function saveTrendCollapsed(next: boolean): Promise<boolean> {
+    writes.trendCollapsed++
     const previous = trendCollapsed.value
     trendCollapsed.value = next
     try {
@@ -146,6 +161,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   /** Applied immediately (the chart reacts at once); reverted if the write fails. */
   async function saveTrendHidden(next: TrendHidden): Promise<boolean> {
+    writes.trendHidden++
     const previous = trendHidden.value
     trendHidden.value = next
     try {
@@ -160,6 +176,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   /** Applied immediately (the chart reacts at once); reverted if the write fails. */
   async function saveTrendView(next: TrendView): Promise<boolean> {
+    writes.trendView++
     const previous = trendView.value
     trendView.value = next
     try {
@@ -200,6 +217,7 @@ export const useSettingsStore = defineStore('settings', () => {
    */
   /** Applied immediately so the choice is visible while the write is in flight. */
   async function saveTheme(next: UiTheme): Promise<boolean> {
+    writes.theme++
     const previous = theme.value
     theme.value = next
     applyTheme(next)

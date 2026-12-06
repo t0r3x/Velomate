@@ -153,7 +153,8 @@ export interface Activity {
   /** Power-meter rides only; null when the bike had none. */
   normPower?: number | null
   max20MinPower?: number | null
-  timeInZones?: number[]
+  /** Seconds per zone (Z1..Z5); null when Garmin had no zone split for the ride. */
+  timeInZones?: number[] | null
   perceivedExertion?: number | null
   feelingAfterExercise?: number | null
   fetchedAt: string
@@ -224,7 +225,8 @@ export interface TrendView {
 
 export interface GeminiKeyStatus {
   hasKey: boolean
-  maskedKey: string
+  /** Null when there is no key. */
+  maskedKey: string | null
   setupComplete: boolean
   preferredLongRideDays: string[]
   geminiModel: string
@@ -246,8 +248,9 @@ export interface GeminiKeyStatus {
 // One dateless suggestion instead of a 14-day plan. It only gains a date when the
 // athlete syncs it — that press date is what makes it traceable afterwards.
 
+/** `expired`: an automatic regeneration replaced it (`superseded`: the athlete asked for another). */
 export type FreeSuggestionStatus =
-  | 'open' | 'synced' | 'completed' | 'dismissed' | 'superseded'
+  | 'open' | 'synced' | 'completed' | 'dismissed' | 'superseded' | 'expired'
 
 export interface FreeSuggestion {
   id: number

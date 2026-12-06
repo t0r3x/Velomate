@@ -8,6 +8,7 @@
   <ConfirmDialog />
   <PauseDialog />
   <MoveDayDialog />
+  <DataTip />
 </template>
 
 <script setup lang="ts">
@@ -16,6 +17,7 @@ import ToastContainer from '@/components/ui/ToastContainer.vue'
 import ConfirmDialog  from '@/components/ui/ConfirmDialog.vue'
 import PauseDialog    from '@/components/ui/PauseDialog.vue'
 import MoveDayDialog  from '@/components/ui/MoveDayDialog.vue'
+import DataTip        from '@/components/ui/DataTip.vue'
 import TitleBar       from '@/components/layout/TitleBar.vue'
 import UpdateBanner   from '@/components/layout/UpdateBanner.vue'
 import { isElectron } from '@/utils/electron'

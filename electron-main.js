@@ -20,6 +20,9 @@ const UPDATE_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000 // 4h — mirrors the app's 
 const isMac = process.platform === 'darwin'
 
 let mainWindow = null
+// Where the app is served once the backend is up; a window opened later (macOS: the dock icon
+// after the last window closed) loads the same.
+let appUrl = null
 
 // A second launch (e.g. double-clicking the desktop shortcut again) would otherwise spin up
 // its own backend + DB connection alongside the first, racing the same Garmin session — make
@@ -112,6 +115,7 @@ function createWindow() {
   const win = new BrowserWindow(winOptions)
   mainWindow = win
   win.once('ready-to-show', () => win.show())
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null })
 
   // Electron denies window.open/target="_blank" by default — without this, the
   // external links in Settings/SyncResult (aistudio.google.com, connect.garmin.com)
@@ -121,53 +125,70 @@ function createWindow() {
     return { action: 'deny' }
   })
 
-  ipcMain.on('window:minimize', () => win.minimize())
-  ipcMain.on('window:toggle-maximize', () => {
-    if (win.isMaximized()) win.unmaximize()
-    else win.maximize()
-  })
-  ipcMain.on('window:close', () => win.close())
-
-  // On-demand update check, so the user need not wait out the 4h interval. Returns a
-  // result rather than only firing events: "no update available" fires no event at all,
-  // and a button that silently does nothing is worse than no button.
-  ipcMain.handle('update:supported', () => autoUpdaterActive)
-
-  ipcMain.handle('update:check', async () => {
-    if (!autoUpdaterActive) return { supported: false, current: app.getVersion() }
-    try {
-      const result = await autoUpdater.checkForUpdates()
-      const latest = result && result.updateInfo ? result.updateInfo.version : null
-      return {
-        supported: true,
-        available: !!latest && latest !== app.getVersion(),
-        version: latest,
-        current: app.getVersion()
-      }
-    } catch (err) {
-      console.error('[AutoUpdater] Manual check failed:', err)
-      return { supported: true, error: (err && err.message) || String(err) }
-    }
-  })
   win.on('maximize', () => win.webContents.send('window:maximized-change', true))
   win.on('unmaximize', () => win.webContents.send('window:maximized-change', false))
 
   return win
 }
 
+// IPC is registered once for the app, not per window: a second window (macOS reopens one from
+// the dock) registering the same handle threw, and window controls act on the sender's window.
+const senderWindow = (event) => BrowserWindow.fromWebContents(event.sender)
+ipcMain.on('window:minimize', (event) => { const w = senderWindow(event); if (w) w.minimize() })
+ipcMain.on('window:toggle-maximize', (event) => {
+  const w = senderWindow(event)
+  if (!w) return
+  if (w.isMaximized()) w.unmaximize()
+  else w.maximize()
+})
+ipcMain.on('window:close', (event) => { const w = senderWindow(event); if (w) w.close() })
+
+// On-demand update check, so the user need not wait out the 4h interval. Returns a
+// result rather than only firing events: "no update available" fires no event at all,
+// and a button that silently does nothing is worse than no button.
+ipcMain.handle('update:supported', () => autoUpdaterActive)
+
+ipcMain.handle('update:check', async () => {
+  if (!autoUpdaterActive) return { supported: false, current: app.getVersion() }
+  try {
+    const result = await autoUpdater.checkForUpdates()
+    const latest = result && result.updateInfo ? result.updateInfo.version : null
+    return {
+      supported: true,
+      available: !!latest && latest !== app.getVersion(),
+      version: latest,
+      current: app.getVersion()
+    }
+  } catch (err) {
+    console.error('[AutoUpdater] Manual check failed:', err)
+    return { supported: true, error: (err && err.message) || String(err) }
+  }
+})
+
+/** Sends to the current window, if there is one (on macOS the app outlives its window). */
+function sendToWindow(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload)
+}
+
+// macOS keeps the app running after its last window closes; the dock icon brings one back.
+app.on('activate', () => {
+  if (BrowserWindow.getAllWindows().length > 0 || !appUrl) return
+  createWindow().loadURL(appUrl)
+})
+
 // GitHub Releases-based auto-update: downloads silently in the background once an
 // update is found, then waits for the user to restart — never installs on its own
 // while the app is running.
-function setupAutoUpdater(win) {
+function setupAutoUpdater() {
   autoUpdaterActive = true
   autoUpdater.autoDownload = true
   autoUpdater.autoInstallOnAppQuit = true
 
   autoUpdater.on('update-available', (info) => {
-    win.webContents.send('update:status', { state: 'downloading', version: info.version })
+    sendToWindow('update:status', { state: 'downloading', version: info.version })
   })
   autoUpdater.on('update-downloaded', (info) => {
-    win.webContents.send('update:status', { state: 'ready', version: info.version })
+    sendToWindow('update:status', { state: 'ready', version: info.version })
   })
   autoUpdater.on('error', (err) => {
     console.error('[AutoUpdater] Error:', err == null ? 'unknown' : (err.stack || err).toString())
@@ -204,12 +225,12 @@ app.whenReady().then(async () => {
     require('./backend/dist/server.js')
     await waitForHttp(`http://127.0.0.1:${backendPort}/api/status`)
 
+    appUrl = devUrl || `http://127.0.0.1:${backendPort}`
+    win.loadURL(appUrl)
     if (devUrl) {
-      win.loadURL(devUrl)
       win.webContents.openDevTools({ mode: 'detach' })
-    } else {
-      win.loadURL(`http://127.0.0.1:${backendPort}`)
-      if (app.isPackaged) setupAutoUpdater(win)
+    } else if (app.isPackaged) {
+      setupAutoUpdater()
     }
   } catch (err) {
     console.error('[Electron] Startup failed:', err)

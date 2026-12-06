@@ -1,8 +1,18 @@
 import { getGarminClient, trySessionAuth } from './garmin.service';
 import { calculateDefaultZones, loadProfile } from './profile.service';
-import { updateActivityFeedback } from './database.service';
+import { updateActivityFeedback, markFeedbackChecked } from './database.service';
 import { toRpe, toFeeling } from '../utils';
 import logger from '../logger';
+
+/**
+ * Whether a Garmin activity type is cycling. virtual_ride is Garmin's key for Zwift and other
+ * virtual rides; it matches neither word, so an indoor winter vanished: no completions, zero
+ * load, and an auto-pause.
+ */
+const isCyclingType = (typeKey: unknown): boolean => {
+  const key = String(typeKey ?? '').toLowerCase();
+  return key.includes('cycl') || key.includes('bik') || key === 'virtual_ride';
+};
 
 /** A rounded positive number, or null for anything absent, zero or not numeric. */
 const positiveInt = (v: unknown): number | null =>
@@ -47,10 +57,7 @@ export const fetchCyclingActivities = async (days: number = 90): Promise<{ rides
   logger.info('[Activities] All activities from Garmin: ' + JSON.stringify(sample, null, 2));
 
   const cyclingActivities = activities.filter(act => {
-    const typeKey = (act.activityType?.typeKey || '').toLowerCase();
-    // virtual_ride is Garmin's key for Zwift and other virtual rides; it matches neither word,
-    // so an indoor winter vanished: no completions, zero load, and an auto-pause.
-    const isCycling = typeKey.includes('cycl') || typeKey.includes('bik') || typeKey === 'virtual_ride';
+    const isCycling = isCyclingType(act.activityType?.typeKey);
     const isRecent = act.startTimeLocal
       ? new Date(act.startTimeLocal) >= cutoff
       : true;
@@ -156,7 +163,7 @@ const isNotFound = (err: any): boolean =>
  */
 const MISSING_CHECK_LIMIT = 5;
 const SUSPICIOUS_MISSING = 10;
-/** Missing rides Garmin still knows (another type now, say): not asked again until a restart. */
+/** Missing rides Garmin still has as a ride: not asked again until a restart. */
 const stillInGarmin = new Set<string>();
 
 /**
@@ -185,7 +192,15 @@ export const findDeletedActivities = async (stored: any[], fresh: any[], covered
   for (const act of missing.slice(0, MISSING_CHECK_LIMIT)) {
     const id = String(act.activityId);
     try {
-      await client.getActivity({ activityId: act.activityId });
+      const detail = await client.getActivity({ activityId: act.activityId }) as any;
+      // Retyped in Garmin (a walk recorded as a ride, say): no longer a ride, so it goes here too.
+      // Kept it counted in load and the coach's rides forever, since the list never shows it again.
+      const typeKey = detail?.activityTypeDTO?.typeKey ?? detail?.activityType?.typeKey;
+      if (typeKey && !isCyclingType(typeKey)) {
+        deleted.push(id);
+        logger.info(`[Activities] Ride ${id} "${act.name}" (${act.startTime}) is now "${typeKey}" in Garmin, not a ride: removed here`);
+        continue;
+      }
       stillInGarmin.add(id);
       logger.info(`[Activities] Ride ${id} (${act.startTime}) is not in Garmin's ride list but still exists there: kept`);
     } catch (err: any) {
@@ -250,6 +265,24 @@ export const assessProgression = (activities: any[], realLthr?: number | null) =
  * Capped at FEEDBACK_FETCH_LIMIT to stay within Garmin rate limits.
  */
 const FEEDBACK_FETCH_LIMIT = 5;
+/** A ride is asked again while this young: the athlete may rate it in Garmin Connect later. */
+const FEEDBACK_RECHECK_DAYS = 7;
+/** ...but not more often than this. */
+const FEEDBACK_RECHECK_HOURS = 6;
+
+/**
+ * Rides whose RPE or feeling Garmin should be asked for, newest first. Every ride without
+ * both is asked at least once; a young ride again after a few hours. It used to be "the five
+ * newest without an RPE": a ride never rated (or rated with feeling only) was fetched again at
+ * every sync forever, and an older ride rated later was never reached behind five of those.
+ */
+const needsFeedbackCheck = (a: any, now: number): boolean => {
+  if (a.perceivedExertion != null && a.feelingAfterExercise != null) return false;
+  if (!a.feedbackCheckedAt) return true;
+  const startedMs = a.startTime ? new Date(String(a.startTime).replace(' ', 'T')).getTime() : NaN;
+  if (!(now - startedMs < FEEDBACK_RECHECK_DAYS * 86_400_000)) return false;
+  return now - new Date(a.feedbackCheckedAt).getTime() >= FEEDBACK_RECHECK_HOURS * 3_600_000;
+};
 
 /**
  * Write an athlete-entered RPE / feeling back to Garmin.
@@ -286,12 +319,13 @@ export const pushActivityFeedback = async (
 };
 
 export const fetchAndStoreRecentFeedback = async (storedActivities: any[]): Promise<void> => {
+  const now = Date.now();
   const missing = storedActivities
-    .filter(a => a.perceivedExertion == null)
+    .filter(a => needsFeedbackCheck(a, now))
     .slice(0, FEEDBACK_FETCH_LIMIT);
 
   if (missing.length === 0) {
-    logger.info('[Activities] Feedback: all recent activities already have RPE data');
+    logger.info('[Activities] Feedback: nothing to ask Garmin for');
     return;
   }
 
@@ -303,6 +337,7 @@ export const fetchAndStoreRecentFeedback = async (storedActivities: any[]): Prom
       const detail  = await client.getActivity({ activityId: act.activityId }) as any;
       const summary = detail?.summaryDTO;
       if (!summary) continue;
+      markFeedbackChecked(String(act.activityId));
 
       const rawRpe  = summary.directWorkoutRpe;
       const rawFeel = summary.directWorkoutFeel;

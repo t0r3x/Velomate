@@ -6,7 +6,7 @@
       class="zone-bar-segment"
       :class="seg.key"
       :style="{ width: `${seg.width}%` }"
-      :title="`${seg.key.toUpperCase()}: ${seg.min}–${seg.max} bpm`"
+      @pointerenter="showZone($event, seg)" @pointerleave="dataTip.hide()"
     >
       <span class="zbs-name">{{ seg.key.toUpperCase() }}</span>
       <span class="zbs-range">{{ seg.min }}–{{ seg.max }}</span>
@@ -30,6 +30,7 @@
 import { computed, ref, onBeforeUnmount } from 'vue'
 import type { HrZones } from '@/types'
 import { zonesToSegments, zoneBarScale } from '@/composables/useZones'
+import { useDataTip } from '@/composables/useDataTip'
 
 const props = defineProps<{ zones: HrZones; maxHr: number }>()
 const emit  = defineEmits<{ 'update:zones': [HrZones] }>()
@@ -53,7 +54,15 @@ const draggingIndex = ref<number | null>(null)
 
 const ZONE_KEYS: (keyof HrZones)[] = ['z1', 'z2', 'z3', 'z4', 'z5']
 
+/** A zone's bpm range, in the app's data tooltip. Not while a boundary is being dragged. */
+const dataTip = useDataTip()
+function showZone(e: Event, seg: { key: string; min: number; max: number }) {
+  if (draggingIndex.value !== null) return
+  dataTip.show(e.currentTarget as Element, { title: seg.key.toUpperCase(), rows: [{ text: `${seg.min}–${seg.max} bpm` }] })
+}
+
 function startDrag(i: number, e: PointerEvent) {
+  dataTip.hide()
   draggingIndex.value = i
   ;(e.target as Element).setPointerCapture(e.pointerId)
   window.addEventListener('pointermove', onDrag)
@@ -88,5 +97,5 @@ function stopDrag() {
   window.removeEventListener('pointerup', stopDrag)
 }
 
-onBeforeUnmount(stopDrag)
+onBeforeUnmount(() => { stopDrag(); dataTip.hide() })
 </script>

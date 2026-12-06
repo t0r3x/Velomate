@@ -8,7 +8,7 @@ import {
   getStoredProfile,
   getStoredAnalysis,
   getCurrentFreeSuggestion,
-  getFreeSuggestionHistory,
+  getFreeSuggestionHistory, rememberPlanScores, getPlanScoresByActivity,
   getRecentCheckins,
   getUnscoredFreeSuggestions,
   insertFreeSuggestion,
@@ -621,7 +621,7 @@ const buildCheckinBlock = (): string => {
   const cutoffStr = localDate(cutoff);
 
   // Fetch generously, then bound by date — anything older is history, not current state.
-  const checkins = getRecentCheckins(CHECKIN_HISTORY_DAYS).filter(c => c.date >= cutoffStr);
+  const checkins = getRecentCheckins(CHECKIN_HISTORY_DAYS + 1).filter(c => c.date >= cutoffStr);   // today and the 14 days before
   if (checkins.length === 0) return '';
   const lines = checkins.map(c => {
     const dow  = new Date(c.date + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short' });
@@ -1175,11 +1175,17 @@ const coachViewContext = (include = true): { ctx: CoachViewContext | null; block
     for (const s of getFreeSuggestionHistory(50)) {
       if (s.completedActivityId && s.executionScore != null) scores.set(String(s.completedActivityId), s.executionScore);
     }
+    // Plan days: the stored plan only reaches 14 days back, so its scores are also kept in
+    // plan_score (written here, so every scored day passes through at least once before it
+    // leaves the plan), and read back from there.
     const best = bestRidePerDate(getStoredActivities());
+    const planScores: Array<{ date: string; activityId: string; score: number }> = [];
     for (const e of (getStoredRecommendation()?.weeklyPlan ?? []) as PlanEntry[]) {
       const ride = e?.status === 'completed' && e.executionScore != null ? best.get(e.date) : null;
-      if (ride) scores.set(String(ride.activityId), e.executionScore!);
+      if (ride) planScores.push({ date: e.date, activityId: String(ride.activityId), score: e.executionScore! });
     }
+    if (planScores.length) rememberPlanScores(planScores);
+    for (const [activityId, score] of getPlanScoresByActivity()) scores.set(activityId, score);
     const ctx = buildCoachViewContext(a => scores.get(String(a.activityId)) ?? null);
     return { ctx, block: ctx?.block ?? NO_COACH_VIEW_BLOCK };
   } catch (err: any) {
@@ -1274,6 +1280,9 @@ const _attemptGeneration = async (
 ): Promise<{ truncated: true } | { truncated: false; value: any }> => {
   const key = getGeminiKey()!;
   const coachView = coachViewContext(withCoachView);
+  // The day the prompt calls TODAY. The answer can arrive minutes later, past midnight; dating
+  // it by the clock then moved every workout one day on.
+  const promptDay = localDate();
   const prompt = buildPrompt(previousPlan, pauseContext, activityDays, pinnedTodayType, coachView.block);
 
   // ── Log outgoing prompt ───────────────────────────────────────────────────────
@@ -1359,7 +1368,7 @@ const _attemptGeneration = async (
   // A model that started a day late or skipped a date would otherwise shift every workout
   // onto the wrong day, and the status merge below would attach to the wrong entries.
   const planDates = parsed.weeklyPlan.map((_: any, i: number) => {
-    const d = new Date(localDate() + 'T12:00:00');
+    const d = new Date(promptDay + 'T12:00:00');
     d.setDate(d.getDate() + i);
     return localDate(d);
   });
@@ -1391,6 +1400,9 @@ const _attemptGeneration = async (
     const prev          = prevEntryMap.get(date);
     const status        = (prev && prev.status !== 'planned') ? prev.status : 'planned';
     const alreadyScored = prev?.executionScore != null;
+    // A score only belongs on a day a ride completed. One the model wrote on a planned day was
+    // kept as "already scored" and blocked the real score after the ride.
+    const scorable      = status === 'completed';
     // The type stays what it was when the day is already done or skipped (the history must keep
     // what was planned, not whatever the model wrote over it), and when the athlete moved it
     // during this call (otherwise a reschedule committed mid-flight is silently undone).
@@ -1414,10 +1426,10 @@ const _attemptGeneration = async (
       status,
       executionScore: alreadyScored
                         ? prev!.executionScore!
-                        : (typeof e.executionScore === 'number' ? e.executionScore : null),
+                        : (scorable && typeof e.executionScore === 'number' ? e.executionScore : null),
       executionNote:  alreadyScored
                         ? (prev!.executionNote ?? null)
-                        : (typeof e.executionNote === 'string' ? e.executionNote : null),
+                        : (scorable && typeof e.executionNote === 'string' ? e.executionNote : null),
       structure
     };
   });
@@ -1452,7 +1464,7 @@ const _attemptGeneration = async (
   const pastEntries: PlanEntry[] = statusSource
     .filter(e => !newPlanDates.has(e.date) && e.date >= histCutoffStr)
     .map(e => {
-      const s = scoredMap.get(e.date);
+      const s = e.status === 'completed' ? scoredMap.get(e.date) : undefined;
       return {
         ...e,
         executionScore: e.executionScore != null ? e.executionScore : (s ? s.score : null),
@@ -1674,38 +1686,47 @@ let freeGenerationInFlight: Promise<FreeSuggestion | null> | null = null;
  * @param athleteRequested true when the athlete asked for a different suggestion (refresh),
  *   false for an automatic regeneration. Decides how the outgoing suggestion is recorded,
  *   and therefore whether the AI reads it as a rejection.
+ *
+ * The rejection is tied to the suggestion the athlete saw when they asked, not to "whatever is
+ * current when a run lands". A refresh during an automatic run used to queue a follow-up with
+ * the flag: the automatic run retired the rejected suggestion as 'expired', and the follow-up
+ * then marked the automatic run's result, never seen, as 'superseded'.
  */
-let freeFollowUp: { pauseContext?: PauseContext; athleteRequested: boolean } | null = null;
+const rejectedSuggestionIds = new Set<number>();
+let freeFollowUp: { pauseContext?: PauseContext } | null = null;
 let freeFollowUpPromise: Promise<FreeSuggestion | null> | null = null;
 
 /** Same single-flight + follow-up rule as generateRecommendation(); see GenerateOptions. */
 export const generateFreeSuggestion = (pauseContext?: PauseContext, athleteRequested = false, opts: GenerateOptions = {}): Promise<FreeSuggestion | null> => {
+  if (athleteRequested) {
+    const seen = getCurrentFreeSuggestion();
+    if (seen) rejectedSuggestionIds.add(seen.id);
+  }
   if (freeGenerationInFlight) {
     if (!opts.afterChange) {
       logger.info('[Gemini] Free suggestion generation already in flight — joining it instead of starting a second');
       return freeGenerationInFlight;
     }
     freeFollowUp = {
-      pauseContext:     pauseContext ?? freeFollowUp?.pauseContext,
-      athleteRequested: athleteRequested || !!freeFollowUp?.athleteRequested,
+      pauseContext: pauseContext ?? freeFollowUp?.pauseContext,
     };
     if (!freeFollowUpPromise) {
       logger.info('[Gemini] Free suggestion generation in flight but something just changed — queuing one follow-up run');
       freeFollowUpPromise = freeGenerationInFlight.catch(() => undefined).then(() => {
-        const args = freeFollowUp ?? { athleteRequested: false };
+        const args = freeFollowUp ?? {};
         freeFollowUp = null;
         freeFollowUpPromise = null;
-        return generateFreeSuggestion(args.pauseContext, args.athleteRequested);
+        return generateFreeSuggestion(args.pauseContext);
       });
     }
     return freeFollowUpPromise;
   }
-  freeGenerationInFlight = _generateFree(pauseContext, athleteRequested)
+  freeGenerationInFlight = _generateFree(pauseContext)
     .finally(() => { freeGenerationInFlight = null; });
   return freeGenerationInFlight;
 };
 
-const _generateFree = async (pauseContext?: PauseContext, athleteRequested = false): Promise<FreeSuggestion | null> => {
+const _generateFree = async (pauseContext?: PauseContext): Promise<FreeSuggestion | null> => {
   const key = getGeminiKey();
   if (!key) throw new Error('GEMINI_KEY_NOT_CONFIGURED');
 
@@ -1715,7 +1736,7 @@ const _generateFree = async (pauseContext?: PauseContext, athleteRequested = fal
   const models = getModelChain();
 
   for (const activityDays of ACTIVITY_WINDOWS) {
-    const result = await _attemptFreeGeneration(pauseContext, activityDays, models, athleteRequested, activityDays === ACTIVITY_WINDOWS[0]);
+    const result = await _attemptFreeGeneration(pauseContext, activityDays, models, activityDays === ACTIVITY_WINDOWS[0]);
     if (result.truncated) {
       logger.warn(`[Gemini] Free suggestion truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
       continue;
@@ -1729,7 +1750,6 @@ const _attemptFreeGeneration = async (
   pauseContext: PauseContext | undefined,
   activityDays: number,
   models: string[],
-  athleteRequested = false,
   withCoachView = true
 ): Promise<{ truncated: true } | { truncated: false; value: FreeSuggestion | null }> => {
   const key     = getGeminiKey()!;
@@ -1769,8 +1789,10 @@ const _attemptFreeGeneration = async (
   logger.info(rawText ?? '(empty)');
   logger.info('─'.repeat(72) + '\n');
 
-  if (!rawText) throw new Error('Empty response from Gemini API');
+  // Truncation first, as in the plan path: thinking can use up the budget before a single
+  // character of the answer, and a smaller window is exactly what fixes that.
   if (finishReason === 'MAX_TOKENS') return { truncated: true };
+  if (!rawText) throw new Error('Empty response from Gemini API');
 
   let parsed: any;
   try {
@@ -1817,7 +1839,8 @@ const _attemptFreeGeneration = async (
     structure,
     loadAssessment: parsed.loadAssessment ?? null,
     aiFallback: aiFallbackOf(answeredBy, failuresOf(models))
-  }, athleteRequested ? 'superseded' : 'expired');
+  }, [...rejectedSuggestionIds]);
+  rejectedSuggestionIds.clear();
   storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
 
   logger.info('[Gemini] ── FREE SUGGESTION PARSED ──────────────────────────────────');

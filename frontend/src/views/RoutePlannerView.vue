@@ -130,7 +130,6 @@
             <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/')">Dashboard</button>
           </div>
           <RouteSettingsDialog :open="settingsOpen" @close="settingsOpen = false" />
-          <DataTip />
         </div>
 
         <div class="rp-panel-scroll">
@@ -233,7 +232,8 @@
                   v-for="e in effortLevels" :key="e.level"
                   type="button" role="radio" :aria-checked="shownEffort === e.level" :disabled="store.trainingKm != null"
                   class="rp-seg-btn" :class="[`is-${e.level}`, { 'is-active': shownEffort === e.level }]"
-                  :title="`About ${e.targetKm} km for you`"
+                  @pointerenter="showEffortTip($event, e)" @pointerleave="dataTip.hide()"
+                  @focus="showEffortTip($event, e)" @blur="dataTip.hide()"
                   @click="store.chooseEffort(e.level)"
                 >{{ EFFORT_LABELS[e.level] }}</button>
               </div>
@@ -352,16 +352,16 @@ import RouteCard        from '@/components/routes/RouteCard.vue'
 import ElevationProfile from '@/components/routes/ElevationProfile.vue'
 import RouteSettingsDialog from '@/components/routes/RouteSettingsDialog.vue'
 import ImportDialog from '@/components/routes/ImportDialog.vue'
-import DataTip from '@/components/ui/DataTip.vue'
 import { useRoutesStore } from '@/stores/routes.store'
 import { useAuthStore }       from '@/stores/auth.store'
 import { useActivitiesStore } from '@/stores/activities.store'
 import { useSettingsStore }   from '@/stores/settings.store'
 import { useToast }       from '@/composables/useToast'
 import { useConfirm }     from '@/composables/useConfirm'
+import { useDataTip }     from '@/composables/useDataTip'
 import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
 import { EFFORT_LABELS, ROUTE_TYPES, formatDuration, formatKm, progressText } from '@/utils/routes'
-import type { PlannedRoute, RoutePlace, RouteAdjustment } from '@/types'
+import type { EffortChoice, PlannedRoute, RoutePlace, RouteAdjustment } from '@/types'
 import type { RouteEditChange } from '@/api/client'
 import '@/assets/routes.css'
 
@@ -669,6 +669,11 @@ const effortNow = computed(() => {
   return effortLevels.value?.find(e => e.maxKm == null || km <= e.maxKm)?.level ?? null
 })
 /** The level shown as chosen: the athlete's own, or while the training sets the distance, the one it falls in. */
+/** The distance a level stands for, in the app's data tooltip (not a native title: it is data). */
+const dataTip = useDataTip()
+function showEffortTip(e: Event, level: EffortChoice) {
+  dataTip.show(e.currentTarget as Element, { title: EFFORT_LABELS[level.level], rows: [{ text: `About ${level.targetKm} km for you` }] })
+}
 const shownEffort = computed(() => (store.trainingKm != null ? effortNow.value : store.effort))
 /** Why "Match my training" cannot be switched on, in the words of the mode in use. */
 const noTrainingText = computed(() => settingsStore.freeTrainingMode
@@ -685,9 +690,12 @@ const activitiesStore = useActivitiesStore()
 const settingsStore   = useSettingsStore()
 
 onMounted(() => {
+  const session = typeof routeQuery.query.session === 'string' ? routeQuery.query.session : null
+  // Opened without a session (the header's pill, a reload): a day picked on an earlier visit is
+  // over, so load() reads the next session again instead of keeping that day's.
+  if (!session) store.sessionDate = null
   void store.load().then(async () => {
     // Opened from a session on the training card ("Find a route"): match that session.
-    const session = typeof routeQuery.query.session === 'string' ? routeQuery.query.session : null
     if (!session) return
     void router.replace({ path: '/routes' })
     if (!(await store.useSession(session))) toast('info', 'No session to match', 'That session is no longer in your plan to ride. Set the distance yourself.', 6000)
@@ -699,6 +707,7 @@ onMounted(() => {
   window.addEventListener('keydown', onEditKey)
 })
 onBeforeUnmount(() => {
+  dataTip.hide()
   window.removeEventListener('keydown', onEditKey)
   authStore.stopPolling()
   if (searchTimer) clearTimeout(searchTimer)

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
+import { useClock } from '@/composables/useClock'
 import { getCheckin, postCheckin, deleteCheckin } from '@/api/client'
 import type { DailyCheckin, ReplacedSyncedWorkout } from '@/types'
 
@@ -22,8 +23,12 @@ export const useCheckinStore = defineStore('checkin', () => {
   const loaded  = ref(false)
   const saving  = ref(false)
 
-  /** True once today's answer is in — drives "asked" vs "answered" in the card. */
-  const answeredToday = computed(() => today.value !== null)
+  /**
+   * True once today's answer is in, drives "asked" vs "answered" in the card. Compared by date:
+   * a window left open overnight still holds yesterday's answer until the re-fetch below lands.
+   */
+  const { today: clockToday } = useClock()
+  const answeredToday = computed(() => today.value !== null && today.value.date === clockToday.value)
 
 
   async function fetch() {
@@ -69,6 +74,9 @@ export const useCheckinStore = defineStore('checkin', () => {
       saving.value = false
     }
   }
+
+  // A new day: ask the backend again, so the strip asks instead of showing yesterday's answer.
+  watch(clockToday, () => { if (loaded.value) void fetch() })
 
   return { today, history, loaded, saving, answeredToday, fetch, save, clear }
 })

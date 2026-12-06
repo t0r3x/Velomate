@@ -5,7 +5,7 @@ The REQUEST gives the bike type, the target distance, how many routes are wanted
 
 id | name | point, or segment with its length | who recommended it (road, touring, gravel or mtb riders) | straight-line distance from the start | how many other highlights lie within 500 m of it ("close")
 
-The lines are grouped by compass direction from the start. Within a direction they stand in Komoot's own order, the most recommended first.
+The lines are grouped by compass direction from the start. Within a direction, a gravel or mtb route lists the highlights marked "unpaved" first; next come those recommended by riders of the rider's own bike type; within each of those groups they stand in Komoot's own order, the most recommended first. So the top of a direction is what fits this ride best, not necessarily what is most popular.
 
 HOW YOUR ANSWER IS USED
 You choose which highlights each route visits. You do not draw the route, you do not order the stops and you do not name it. Software takes each set and puts it in the order that makes the shortest loop from the start and back. It draws every stretch between two stops twice, once over the roads riders of this bike type use most and once with a cycling route planner, and keeps the one that passes more highlights. It adds or drops a highlight when the result is too far from the target distance, and last it bends the loop through highlights that lie a short way off its line. So your choice decides where the route goes and what the rider gets to see. The exact distance is not yours to get right, but a sensible set means the software has to change little of what you chose.

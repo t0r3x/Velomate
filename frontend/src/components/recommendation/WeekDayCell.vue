@@ -50,7 +50,10 @@
       <div class="wdc-duration">{{ durationText }}</div>
 
       <!-- Status badge -->
-      <div v-if="isCompleted" class="wdc-scheduled-badge" :class="scoreBadgeClass" :title="entry.executionNote || ''">
+      <div
+        v-if="isCompleted" class="wdc-scheduled-badge" :class="scoreBadgeClass"
+        @pointerenter="showNote" @pointerleave="dataTip.hide()"
+      >
         <i class="fa-solid fa-circle-check"></i>
         {{ entry.executionScore != null ? entry.executionScore : 'Done' }}
       </div>
@@ -62,7 +65,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount } from 'vue'
+import { useDataTip } from '@/composables/useDataTip'
 import type { PlanEntry } from '@/types'
 import { workoutTypeIcon, workoutTypeLabel, DAY_NAMES } from '@/utils'
 
@@ -85,6 +89,17 @@ const typeLabel = computed(() => workoutTypeLabel[props.entry.type] ?? props.ent
 const durationText = computed(() =>
   props.entry.structure?.totalMinutes ? `${props.entry.structure.totalMinutes} min` : ''
 )
+
+/** The coach's note on the score, in the app's data tooltip. */
+const dataTip = useDataTip()
+function showNote(e: Event) {
+  if (!props.entry.executionNote) return
+  dataTip.show(e.currentTarget as Element, {
+    title: props.entry.executionScore != null ? `Coach score ${props.entry.executionScore}` : 'Done',
+    rows: [{ icon: 'fa-brain', text: props.entry.executionNote }],
+  })
+}
+onBeforeUnmount(() => dataTip.hide())
 
 const scoreBadgeClass = computed(() => {
   const score = props.entry.executionScore

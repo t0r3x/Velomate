@@ -261,6 +261,13 @@ const activityTypePk = async (type: RouteType): Promise<number> => {
   return wanted.id;
 };
 
+/**
+ * Answers to the direct course create that mean "this endpoint did not take that body", after
+ * which Garmin's own GPX import is tried. Anything else (5xx, a timeout, no answer) may come after
+ * the course was stored, so it is not retried another way.
+ */
+const GPX_FALLBACK_STATUSES = new Set([400, 404, 405, 415, 422]);
+
 const garminError = (err: any): string =>
   `${err.response?.status ?? 'no response'}: ${JSON.stringify(err.response?.data ?? err.message).slice(0, 300)}`;
 
@@ -319,7 +326,8 @@ const buildCourse = (route: PlannedRoute, typePk: number) => {
  * the course object posted directly, and (when Garmin refuses that) Garmin's own GPX import,
  * which parses the file into a course object that is then posted. The second is the route
  * other open-source clients take; the first avoids a round trip and keeps the altitude.
- * Returns the new course id.
+ * Returns the new course id. A thrown error carries `courseMayExist` when Garmin may have stored
+ * the course anyway (a server error, a timeout, an answer without an id).
  */
 export const createGarminCourse = async (route: PlannedRoute, gpx: string): Promise<string> => {
   if (!(await trySessionAuth())) throw new Error('Not authenticated.');
@@ -336,9 +344,14 @@ export const createGarminCourse = async (route: PlannedRoute, gpx: string): Prom
     logger.info(`[Garmin routes] Course ${id} created for "${route.name}"`);
     return id;
   } catch (err: any) {
-    const status = err.response?.status;
-    // Not a rejection of the body: retrying another way would only fail the same.
-    if (status === 401 || status === 403 || status === 429 || !err.response) throw err;
+    const status: number | undefined = err.response?.status;
+    // Only an answer that says this endpoint did not take the body is worth the other way. A
+    // server error or no answer at all may come after Garmin stored the course: a GPX import
+    // then would leave two, and only the athlete can delete one. Those fail here instead.
+    if (status === undefined || !GPX_FALLBACK_STATUSES.has(status)) {
+      if (status === undefined || status >= 500) err.courseMayExist = true;
+      throw err;
+    }
     logger.warn(`[Garmin routes] Direct course create refused (${garminError(err)}), trying GPX import`);
   }
 
@@ -351,7 +364,12 @@ export const createGarminCourse = async (route: PlannedRoute, gpx: string): Prom
   });
   if (!imported.ok) throw new Error(`Garmin refused the route file (${imported.status}).`);
   const parsed: any = await imported.json();
-  const id = await post({ ...parsed, courseName: route.name.slice(0, 60), activityTypePk: typePk, rulePK: 2, sourceTypeId: 3, coordinateSystem: 'WGS84' });
+  const id = await post({ ...parsed, courseName: route.name.slice(0, 60), activityTypePk: typePk, rulePK: 2, sourceTypeId: 3, coordinateSystem: 'WGS84' })
+    .catch((err: any) => {
+      const status: number | undefined = err.response?.status;
+      if (status === undefined || status >= 500) err.courseMayExist = true;
+      throw err;
+    });
   logger.info(`[Garmin routes] Course ${id} created for "${route.name}" via GPX import`);
   return id;
 };

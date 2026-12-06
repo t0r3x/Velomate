@@ -19,7 +19,7 @@ Threshold (when moderately fresh — core aerobic progression):
   Intervals: 2-3 sets of [Work [Run] 360-720 sec Z4 → Recovery [Recovery] 180-300 sec Z1 or Z2]
   Cool-down [Cooldown]: 480-600 sec Z1
   Reduce interval count/duration when fatigued; increase when athlete is adapting well.
-  If execution scores for Threshold sessions are consistently < 60, the athlete is cutting intervals short — reduce duration.
+  If execution scores for Threshold sessions are consistently < 60 because the athlete cuts intervals short, reduce duration; if they score low by riding harder than prescribed, the execution-score bullet in CALIBRATION applies (move it up).
 
 Tempo (ideal for moderate fatigue — sweet spot, Z3):
   Warm-up [WarmUp]: 480-600 sec Z2

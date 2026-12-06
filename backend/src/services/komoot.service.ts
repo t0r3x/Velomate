@@ -138,7 +138,13 @@ const fetchSportHighlights = async (center: LatLng, radiusM: number, sport: stri
         srid: 4326, fields: 'start_point,mid_point,end_point', sport
       }
     });
-    if (!Array.isArray(data)) break;
+    if (!Array.isArray(data)) {
+      // An answer in a shape this code does not know (a page of HTML, an error object, a changed
+      // API). On the first page it is a failure, not "no highlights here": cached, it would read
+      // as an empty area for twelve hours. Later pages end the list with what was read so far.
+      if (from === 0) throw new Error(`Komoot answered highlights ${sport} in an unknown shape.`);
+      break;
+    }
     data.forEach((raw, i) => {
       const h = mapHighlight(raw, from + i);
       if (h) items.push(h);

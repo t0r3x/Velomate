@@ -152,7 +152,7 @@
 .rp-status,
 .rp-error { margin: -0.4rem 0 0; font-size: 0.78rem; line-height: 1.45; color: var(--text-muted); }
 .rp-error { color: var(--text-primary); }
-.rp-error i { margin-right: 0.3rem; color: #f59e0b; }
+.rp-error i { margin-right: 0.3rem; color: var(--warning); }
 
 /* ── Tabs and list ────────────────────────────────────────────────────────── */
 .rp-tabs { display: flex; gap: 1.5rem; margin: 1.5rem 0 1rem; border-bottom: 1px solid var(--hairline); }
@@ -364,13 +364,13 @@
   color: var(--text-primary);
   background: var(--surface-3);
   border: 1px solid var(--hairline-strong);
-  border-left: 2px solid #f59e0b;
+  border-left: 2px solid var(--warning);
   border-radius: var(--radius-sm);
   box-shadow: var(--shadow-overlay);
 }
 .rp-map-warning p { margin: 0; }
 .rp-map-warning p + p { margin-top: 0.3rem; }
-.rp-map-warning i { margin-right: 0.3rem; color: #f59e0b; }
+.rp-map-warning i { margin-right: 0.3rem; color: var(--warning); }
 .rp-map-hint {
   position: absolute;
   z-index: 800;
@@ -592,8 +592,8 @@
 /* A fourth column for how fresh each highlight is; amber with a triangle once it counts as old. */
 .rp-hl-list li { grid-template-columns: 2.4rem 0.9rem minmax(0, 1fr) auto; }
 .rp-hl-age { font-family: var(--font-numeric); font-size: 0.7rem; color: var(--text-muted); white-space: nowrap; cursor: help; }
-.rp-hl-age.is-stale { color: #f59e0b; }
-.rp-hl-list li .rp-hl-age i { font-size: 0.62rem; color: #f59e0b; }
+.rp-hl-age.is-stale { color: var(--warning); }
+.rp-hl-list li .rp-hl-age i { font-size: 0.62rem; color: var(--warning); }
 .rp-popup-age { padding: 0.25rem 0.9rem 0; font-size: 0.72rem; color: var(--text-muted); }
 .rp-popup-age.is-stale { color: #f59e0b; font-weight: 600; }
 
@@ -628,7 +628,7 @@
 }
 .rp-profile-badge i { font-size: 9px; }
 .rp-profile-badge:not(.is-chosen) { background: #fde68a; }
-.rp-profile-badge.is-stale { background: var(--surface-2); color: #f59e0b; border-color: #f59e0b; }
+.rp-profile-badge.is-stale { background: var(--surface-2); color: var(--warning); border-color: var(--warning); }
 .rp-profile-badge:hover, .rp-profile-badge:focus-visible { z-index: 1; outline: 2px solid var(--primary-color); outline-offset: 1px; }
 .rp-profile-tip-surface { font-size: 0.72rem; color: var(--text-secondary); }
 

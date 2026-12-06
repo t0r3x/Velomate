@@ -65,6 +65,7 @@ import { useRecommendationStore } from '@/stores/recommendation.store'
 import { useFreeTrainingStore } from '@/stores/freeTraining.store'
 import { useSettingsStore } from '@/stores/settings.store'
 import { useToast } from '@/composables/useToast'
+import { useReplacedWorkoutWarning } from '@/composables/useReplacedWorkoutWarning'
 import type { ReplacedSyncedWorkout } from '@/types'
 
 const store               = useCheckinStore()
@@ -72,6 +73,7 @@ const recommendationStore = useRecommendationStore()
 const freeTrainingStore   = useFreeTrainingStore()
 const settingsStore       = useSettingsStore()
 const { show }            = useToast()
+const warnReplaced        = useReplacedWorkoutWarning()
 
 /** Same vocabulary as the post-ride feeling badges, so 1-5 means one thing across the app. */
 const FEELING_MAP: Record<number, { label: string; icon: string }> = {
@@ -140,13 +142,7 @@ function afterWrite(result: { regenerating: boolean; replaced: ReplacedSyncedWor
   const { regenerating, replaced } = result
 
   // A replaced suggestion that was already on the watch leaves a workout behind in Garmin.
-  // Only the athlete can remove it, so saying nothing would quietly orphan it.
-  if (replaced) {
-    const when = new Date(replaced.date + 'T12:00:00')
-      .toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })
-    show('warn', 'Synced workout replaced',
-      `Your ${replaced.type} workout scheduled for ${when} is still on your Garmin calendar. Remove it there if you are not going to ride it.`)
-  }
+  warnReplaced(replaced)
 
   if (!regenerating) return
   show('info', 'Adjusting your plan', message)
