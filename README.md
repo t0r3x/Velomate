@@ -21,11 +21,32 @@ It was built with a clear purpose:
 - **Accessible AI:** Powered by Google Gemini's free tier, bringing intelligent training guidance to everyone without monthly fees.
 - **Privacy-First:** Your credentials, API keys, and ride data stay strictly on your machine.
 
-To keep development moving quickly and make the app as accessible as possible without the hassle of self-hosting, I packaged it as an Electron desktop app. While I can easily see Velomate working perfectly as a native mobile app, I simply don't have the time and financial resources to build and maintain mobile apps right now.
+To keep development moving quickly and make the app as accessible as possible without the hassle of self-hosting, I packaged it as an Electron desktop app. There is also a more fundamental reason you run it yourself, on your own computer or home server, instead of signing up for an online service: see [Why there is no hosted version](#why-there-is-no-hosted-version).
 
 Whether you run it as a lightweight desktop app or self-host it via Docker on your home server, I hope Velomate makes your training a bit smarter and your rides a bit better, entirely on your own terms.
 
 Feedback, bug reports, and contributions are always welcome!
+
+---
+
+## Why there is no hosted version
+
+Velomate talks to Garmin Connect as **you**: you sign in with your own Garmin account, and the app uses the same services the Garmin Connect website and app use. That is what makes the full feature set possible:
+
+- reading your rides with their heart rate zone split, power, RPE and feeling
+- writing RPE and feeling back to Garmin, so both always agree
+- uploading structured workouts and putting them on your Garmin calendar
+- the route planner's popularity routing, unpaved sections and heatmap, and sending routes to Garmin as courses
+
+Garmin does have an official API for third parties (the Garmin Connect Developer Program), but it is aimed at approved companies, works through server-to-server integrations and covers only part of the list above. There is no official way for a personal project to do all of this.
+
+Working the way Velomate does is only sound when every athlete runs **their own copy, on their own computer or server**:
+
+- **Your Garmin session stays with you.** Your login tokens are stored in your own local database and are only ever sent to Garmin. A central service would have to keep the Garmin sessions of all its users on one server, a risk no one should have to accept. See for yourself how the login works: [`sso.service.ts`](backend/src/services/sso.service.ts) signs in to Garmin (two-factor included) and [`garmin.service.ts`](backend/src/services/garmin.service.ts) stores and refreshes the tokens.
+- **Your traffic looks like you.** Every request comes from your own computer and your own account, at the pace of one person, just like using Garmin Connect yourself. Many accounts behind one server address is the kind of traffic that gets rate-limited or blocked.
+- **The rest stays local too.** Your Gemini key and your ride history never leave your machine either.
+
+That is why Velomate comes as a desktop app, or as a web app you host yourself, but never as one shared service.
 
 ---
 
@@ -126,15 +147,15 @@ All data (Garmin activities, AI plans, HR profile, settings) lives in a local SQ
 | OS | Location |
 |---|---|
 | Windows | `%APPDATA%\velomate\velomate.db` |
-| macOS/Linux | `~/.velomate/velomate.db` |
+| macOS/Linux | `~/velomate/velomate.db` |
 
-Logs live alongside it in a `logs/` subfolder there. They are useful for debugging and other insights.
+Logs live in a `logs/` subfolder of the app's own folder: on Windows that is the same `%APPDATA%elomate` folder, on macOS `~/Library/Application Support/Velomate/logs`. They are useful for debugging and other insights.
 
 ---
 
 ## Alternative: self-hosted (Docker)
 
-If you'd rather run Velomate as a headless service on a home server / NAS instead of a desktop app, a Docker setup is included:
+If you'd rather run Velomate as a headless service on a home server / NAS instead of a desktop app, a Docker setup is included. It is still a single-user app (see [Why there is no hosted version](#why-there-is-no-hosted-version)): Velomate has no user accounts or login of its own, so run it for yourself and keep it on your home network rather than exposing it to the internet.
 
 ```bash
 git clone https://github.com/t0r3x/Velomate.git
