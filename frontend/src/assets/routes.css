@@ -413,6 +413,13 @@
 .rp-line.is-selected { stroke: var(--primary-color); stroke-width: 5; stroke-opacity: 1; }
 .rp-line-casing { fill: none; stroke: var(--rp-casing); stroke-width: 9; stroke-opacity: 0.9; stroke-linecap: round; stroke-linejoin: round; }
 .rp-line-hit { fill: none; stroke: transparent; cursor: pointer; pointer-events: stroke; }
+/* Over a map that draws the cycling network itself (CyclOSM) the line is see-through, so the
+   routes it rides along show under it; with Garmin's popularity the tiles lie above the line
+   (own pane) and the casing is lighter, so the heat colours read on top of it. */
+.rp-map.on-cycling .rp-line.is-selected { stroke-opacity: 0.55; }
+.rp-map.on-cycling .rp-line-casing { stroke-opacity: 0.3; }
+.rp-map.on-cycling .rp-line:not(.is-selected) { stroke-opacity: 0.45; }
+.rp-map.with-heat .rp-line-casing { stroke-opacity: 0.5; }
 
 /* Highlights: one warm colour of their own (amber) with a white rim, so they stand out from the
    blue route on both maps. Built around: larger, with a star. Passed: a plain dot. The amber is a

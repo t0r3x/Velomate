@@ -436,7 +436,11 @@ export interface RoutePrefs {
   last: { start: RoutePlace; distanceKm: number; type: RouteType; count: number; adventure?: boolean } | null
   /** The form as it was last left, generated or not. */
   form?: RouteForm | null
+  /** The map's layer choices as they were last left. */
+  map?: RouteMapLayers
 }
+
+export interface RouteMapLayers { base: 'standard' | 'cycling'; heatmap: boolean; kmMarks: boolean; highlights: boolean }
 
 export interface RouteProgress {
   step: 'highlights' | 'history' | 'ai' | 'routing' | 'naming'

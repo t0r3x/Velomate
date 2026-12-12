@@ -2,7 +2,7 @@
   <!-- The planner's map. Leaflet owns everything inside .rp-map-canvas; Vue only renders the
        controls on top of it. Colours come from CSS (class names on the paths), never from
        Leaflet options: a path option becomes an SVG attribute, where var() does not work. -->
-  <div class="rp-map" :class="{ 'is-picking': picking, 'is-editing': editing, 'on-light': !mapIsDark, 'is-far': zoomedOut }">
+  <div class="rp-map" :class="{ 'is-picking': picking, 'is-editing': editing, 'on-light': !mapIsDark, 'is-far': zoomedOut, 'on-cycling': base === 'cycling', 'with-heat': heatmap }">
     <div ref="canvas" class="rp-map-canvas"></div>
 
     <div class="rp-map-controls">
@@ -74,8 +74,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import type { HighlightDates, PlannedRoute, RouteHighlight, RoutePlace, RouteType } from '@/types'
+import type { HighlightDates, PlannedRoute, RouteHighlight, RouteMapLayers, RoutePlace, RouteType } from '@/types'
 import { GARMIN_HEATMAP_TYPE, highlightAge, highlightTipRows } from '@/utils/routes'
+import { useRoutesStore } from '@/stores/routes.store'
 
 const props = defineProps<{
   /** Routes to draw. Every one is drawn; the selected one on top. */
@@ -130,12 +131,16 @@ const BASES: Array<{ id: BaseId; label: string }> = [
 ]
 
 const canvas  = ref<HTMLElement | null>(null)
-const base    = ref<BaseId>('standard')
-const heatmap = ref(false)
+// The layer choices live in the planner's settings, so the map opens the way it was left.
+const store = useRoutesStore()
+const layer = <K extends keyof RouteMapLayers>(key: K) =>
+  computed<RouteMapLayers[K]>({ get: () => store.mapLayers[key], set: v => store.setMapLayers({ [key]: v }) })
+const base    = layer('base')
+const heatmap = layer('heatmap')
 /** Kilometre marks along the selected route: on until switched off, as the athlete asked. */
-const kmMarks = ref(true)
+const kmMarks = layer('kmMarks')
 /** Highlight dots and the rings beside the route; they can be in the way. */
-const showHighlights = ref(true)
+const showHighlights = layer('highlights')
 /** Zoomed out this far, unpaved dashes are drawn shorter and closer together. */
 const FAR_ZOOM = 13
 const zoomedOut = ref(false)
@@ -219,7 +224,7 @@ function applyHeatmap() {
   let loaded = 0
   let failed = 0
   heatLayer = L.tileLayer(`https://gcx.garmin.com/maptile/popular-routes/${GARMIN_HEATMAP_TYPE[props.type]}/{z}/{x}/{y}.png`, {
-    minZoom: 8, maxNativeZoom: 16, maxZoom: 19, opacity: 0.85, className: 'rp-heat-tiles',
+    minZoom: 8, maxNativeZoom: 16, maxZoom: 19, opacity: 0.85, className: 'rp-heat-tiles', pane: 'rp-heat',
     attribution: 'Popularity: Garmin'
   })
     .on('tileload', () => { loaded++; heatFailed.value = false })
@@ -849,6 +854,12 @@ onMounted(() => {
   // The rings' own pane sits above the route lines (overlayPane is 400), so the wide grab line
   // never covers them, and below the markers (600).
   map.createPane('rp-rings').style.zIndex = '450'
+  // Garmin's popularity above the route lines, so a line that follows a popular road takes its
+  // colour and one that leaves it stays blue: underneath, the line hid exactly what the athlete
+  // wanted to compare it with. Below the rings and markers, and never in the way of a click.
+  const heatPane = map.createPane('rp-heat')
+  heatPane.style.zIndex = '420'
+  heatPane.style.pointerEvents = 'none'
   routeLayer.addTo(map)
   nearbyLayer.addTo(map)
   highlightLayer.addTo(map)

@@ -238,7 +238,7 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | Age, same Garmin/manual pattern as FTP (`age.service.ts`). Prompt gets `ATHLETE: N years old` and the AGE bullet in `calibration.md` |
 | `ui_theme` / `mintberry_unlocked` | Theme (validated server-side) and easter-egg discovery flag |
 | `ride_review` | JSON: the last Coach's view (`RideReview`), written by every plan / free generation. Earlier formats (no `progress`) read as none |
-| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread` and `staleMonths` (1-60, default 18) |
+| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread` and `staleMonths` (1-60, default 18); `map` holds the map's layers (`base`, `heatmap`, `kmMarks`, `highlights`), saved on every change |
 
 ---
 
@@ -297,7 +297,7 @@ GET    /api/routes                          ← { suggestions[], saved[], prefs,
 GET    /api/routes/progress
 POST   /api/routes/generate                 ← { start, distanceKm (10-250), type, count (1-10), wishes?, adventure?, matchTraining? }
                                                409 while running, 422 when too few highlights
-POST   /api/routes/form | /api/routes/home
+POST   /api/routes/form | /api/routes/home | /api/routes/map
 GET    /api/routes/places?q=&lat=&lng= | place-name?lat=&lng=
 POST   /api/routes/:id/save
 POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highlights|shorter|longer|custom, adventure?, wish? }
@@ -608,7 +608,7 @@ effort are kept aside and put back when it is switched off. A saved "on" without
 
 **Settings**: the planner's gear (`RouteSettingsDialog.vue`) holds AI routes per generation, spread over directions, adventure mode and the
 outdated-highlights months (they apply to the list, the map and the profile); the map's layer button holds
-Highlights / Km / Popularity.
+Highlights / Km / Popularity. The map opens with the layers it was left with (`route_prefs.map`, `store.mapLayers`).
 
 **Effort** (`routeEffort()`): riding time vs. the athlete's last 90 days (easy ≤ 0.75 × median, moderate ≤ 1.15 ×, hard to longest, very hard beyond). **Effort as a choice**: `effortScale()` maps levels to distances per bike type; a hand-set distance outside the band resets it to Any.
 
@@ -639,6 +639,7 @@ Garmin paths are called on `connectapi.garmin.com` with the bearer token (confir
 - Requests to Komoot carry coordinates only; the AI prompt never carries the start's coordinates or label.
 - Route cards: main action filled, full width (Save / Edit / Done).
 - **Leaflet**: path colours are CSS classes, never options (`var()` fails in SVG attributes); overlay colours follow the map, not the theme. OSM tiles darkened by CSS filter in dark themes. Popup content built as DOM nodes (Komoot names are not markup). Dragging uses pointer events on the elements (`touch-action: none`), not Leaflet mouse events; right-click start is off while editing and on touch (`COARSE`). Map layout below 640px is a **container query** on `.rp-map`.
+- Garmin's popularity tiles sit in their own pane (`rp-heat`, z-index 420, no pointer events) **above** the route lines: a line that follows a popular road takes its colour, one that leaves it stays blue. On CyclOSM the line is see-through (`.on-cycling`), so the cycle network shows under it.
 - The selected line is drawn in runs by `surfaceLine` (`surfaceRuns()` in `RouteMap.vue`): solid on paved,
   dashed (`.is-unpaved`, shorter and closer below zoom 13: `.is-far`) on gravel and unpaved, over one whole casing,
   not clipped (`noClip`), so the dashes do not jump after a pan. Selecting a route without a surface per

@@ -25,7 +25,7 @@ import type {
   RoutePrefs,
   RouteProgress,
   RouteRequest,
-  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteType,
+  RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteMapLayers, RouteType,
   RideReviewState } from '@/types'
 
 class ApiError extends Error {
@@ -292,6 +292,9 @@ export const postGenerateRoutes = (body: RouteRequest) =>
 
 export const postRouteForm = (form: RouteForm) =>
   request<{ prefs: RoutePrefs }>('/api/routes/form', { method: 'POST', body: JSON.stringify(form) })
+
+export const postRouteMap = (layers: RouteMapLayers) =>
+  request<{ prefs: RoutePrefs }>('/api/routes/map', { method: 'POST', body: JSON.stringify(layers) })
 
 export const postRouteHome = (home: RoutePlace | null) =>
   request<{ prefs: RoutePrefs }>('/api/routes/home', { method: 'POST', body: JSON.stringify({ home }) })

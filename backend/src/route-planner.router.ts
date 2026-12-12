@@ -5,7 +5,7 @@ import {
 } from './services/database.service';
 import {
   generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
-  sanitizeForm, setRouteForm,
+  sanitizeForm, setRouteForm, sanitizeMapLayers, setRouteMap,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
   trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
   fillSurfaceLine, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
@@ -257,6 +257,10 @@ for (const direction of ['undo', 'redo'] as const) {
     }
   });
 }
+
+routePlannerRouter.post('/api/routes/map', (req: Request, res: Response) => {
+  res.json({ prefs: setRouteMap(sanitizeMapLayers(req.body)) });
+});
 
 routePlannerRouter.post('/api/routes/home', (req: Request, res: Response) => {
   const home = req.body?.home == null ? null : sanitizeStart(req.body.home);

@@ -2164,7 +2164,19 @@ export interface RoutePrefs {
   home: RouteStart | null;
   last: { start: RouteStart; distanceKm: number; type: RouteType; count: number; adventure: boolean } | null;
   form: RouteForm | null;
+  map: RouteMapLayers;
 }
+
+/** The map's layer choices as the athlete left them: base map, Garmin's popularity, km marks, highlights. */
+export interface RouteMapLayers { base: 'standard' | 'cycling'; heatmap: boolean; kmMarks: boolean; highlights: boolean }
+
+/** Anything unknown falls back to the defaults: standard map, no popularity, km marks and highlights on. */
+export const sanitizeMapLayers = (raw: any): RouteMapLayers => ({
+  base: raw?.base === 'cycling' ? 'cycling' : 'standard',
+  heatmap: raw?.heatmap === true,
+  kmMarks: raw?.kmMarks !== false,
+  highlights: raw?.highlights !== false
+});
 
 const isCoord = (lat: unknown, lng: unknown): boolean =>
   typeof lat === 'number' && typeof lng === 'number' && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
@@ -2203,7 +2215,8 @@ export const getRoutePrefs = (): RoutePrefs => {
     last: lastStart && isRouteType(raw.last.type) && Number.isFinite(raw.last.distanceKm)
       ? { start: lastStart, distanceKm: raw.last.distanceKm, type: raw.last.type, count: Number(raw.last.count) || DEFAULT_ROUTE_COUNT, adventure: raw.last.adventure === true }
       : null,
-    form: sanitizeForm(raw?.form)
+    form: sanitizeForm(raw?.form),
+    map: sanitizeMapLayers(raw?.map)
   };
 };
 
@@ -2212,6 +2225,12 @@ const saveRoutePrefs = (prefs: RoutePrefs): void => setSetting('route_prefs', JS
 /** Remember the form as the athlete left it: bike type, distance, number of routes, adventure. */
 export const setRouteForm = (form: RouteForm): RoutePrefs => {
   const prefs = { ...getRoutePrefs(), form };
+  saveRoutePrefs(prefs);
+  return prefs;
+};
+
+export const setRouteMap = (map: RouteMapLayers): RoutePrefs => {
+  const prefs = { ...getRoutePrefs(), map };
   saveRoutePrefs(prefs);
   return prefs;
 };

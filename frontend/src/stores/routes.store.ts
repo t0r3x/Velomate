@@ -4,11 +4,11 @@ import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
   postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postReverseRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
   postFillRouteSurface, getRouteHighlightDates, postRenameRoute, postImportGarminCourse, postImportGpx, getRouteTraining,
-  postSendRouteWithWorkout,
+  postSendRouteWithWorkout, postRouteMap,
   type RouteEditChange
 } from '@/api/client'
 import { HIGHLIGHT_STALE_MONTHS } from '@/utils/routes'
-import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType } from '@/types'
+import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType, RouteMapLayers } from '@/types'
 
 /**
  * The route planner: the request form, the current batch of suggestions, the saved routes and
@@ -57,6 +57,14 @@ export const useRoutesStore = defineStore('routes', () => {
   const matchTraining = ref(false)
   /** Variety before the wishes: one route follows them, the others head out in other directions. */
   const spread = ref(false)
+  /** The map's layers (base map, popularity, km marks, highlights), kept as the athlete left them. */
+  const mapLayers = ref<RouteMapLayers>({ base: 'standard', heatmap: false, kmMarks: true, highlights: true })
+  function setMapLayers(change: Partial<RouteMapLayers>) {
+    mapLayers.value = { ...mapLayers.value, ...change }
+    postRouteMap(mapLayers.value)
+      .then(r => { prefs.value = r.prefs })
+      .catch(err => console.warn('[Routes] map layers not saved:', err))
+  }
   /** A specific day's session, when the planner was opened from that day on the plan ("Find a route"). */
   const sessionDate = ref<string | null>(null)
   /** The effort asked for, or null (Any): the distance alone decides. */
@@ -108,6 +116,7 @@ export const useRoutesStore = defineStore('routes', () => {
         effort.value = data.prefs.form?.effort ?? null
         staleMonths.value = data.prefs.form?.staleMonths ?? HIGHLIGHT_STALE_MONTHS
         spread.value = data.prefs.form?.spread === true
+        if (data.prefs.map) mapLayers.value = { ...data.prefs.map }
         // Saved as on, but there is no session now: off, so a session coming back later does not
         // silently take over a distance set by hand in the meantime.
         matchTraining.value = data.prefs.form?.matchTraining === true && !!data.training
@@ -677,7 +686,7 @@ export const useRoutesStore = defineStore('routes', () => {
 
   return {
     suggestions, saved, prefs, limits, loaded, effortScale,
-    start, type, distanceKm, count, wishes, spread, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
+    start, type, distanceKm, count, wishes, spread, mapLayers, setMapLayers, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,
