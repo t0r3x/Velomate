@@ -66,7 +66,7 @@
 
     <div v-if="picking" class="rp-map-hint">Click the map to set the start</div>
     <div v-else-if="rerouting" class="rp-map-hint"><i class="fa-solid fa-spinner fa-spin"></i> Rerouting</div>
-    <div v-else-if="editing" class="rp-map-hint">Drag the line or a white point to another road · drop it on a ring to pass that highlight</div>
+    <div v-else-if="editing" class="rp-map-hint">Drag the line or a white point to another road · drop it on a ring to pass that highlight · click a point to remove it</div>
   </div>
 </template>
 
@@ -112,8 +112,8 @@ const emit = defineEmits<{
   select: [id: number]
   /** The athlete chose a start on the map: a click while picking, a right-click, or a drag of the marker. */
   pick: [point: { lat: number; lng: number }]
-  /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. */
-  reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; to: { lat: number; lng: number } }]
+  /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. Or via point `removeIndex` taken out. */
+  reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; removeIndex?: number; to?: { lat: number; lng: number } }]
   'step-edit': [direction: 'undo' | 'redo']
   /** Ride the route being edited the other way round. */
   reverse: []
@@ -515,10 +515,16 @@ function drawRoutes() {
       // The via points the route hangs on, as handles: drag one to move it, or drag the line
       // between two of them to add one. Only the stretch between its neighbours is redrawn.
       ;(selected.waypoints ?? []).forEach(([lat, lng], index) => {
-        const handle = L.marker([lat, lng], { icon: COARSE ? viaIconTouch : viaIcon, zIndexOffset: 800, keyboard: false, title: 'Drag to move this point' })
+        const handle = L.marker([lat, lng], { icon: COARSE ? viaIconTouch : viaIcon, zIndexOffset: 800, keyboard: false, title: 'Drag to move this point, click to remove it' })
           .on('mouseover', hideGrab)
           .addTo(routeLayer)
         handle.getElement()?.addEventListener('pointerdown', ev => startDrag(ev as PointerEvent, index))
+        // Right-click on a point offers the same as a click: removing it.
+        handle.getElement()?.addEventListener('contextmenu', ev => {
+          ev.preventDefault()
+          ev.stopPropagation()
+          if (map && !props.busy) offerRemove(map, index, L.latLng(lat, lng))
+        })
       })
     }
 
@@ -755,12 +761,19 @@ function startDrag(e: PointerEvent, viaIndex?: number) {
     window.removeEventListener('pointerup', up)
     window.removeEventListener('pointercancel', cancel)
     m.dragging.enable()
-    const ring = to ? ringAt(m, to) : null
-    const target = ring ? L.latLng(ring.lat, ring.lng) : to
-    if (!target || m.latLngToContainerPoint(from).distanceTo(m.latLngToContainerPoint(target)) < MIN_DRAG_PX) {
+    // A click or a drag by how far the pointer itself moved, before any snapping: a point beside
+    // a ring snapped onto it on a mere click, and moved there instead of offering its menu.
+    if (!to || m.latLngToContainerPoint(from).distanceTo(m.latLngToContainerPoint(to)) < MIN_DRAG_PX) {
       dragLayer.clearLayers()
+      // A click on a point, not a drag: offer to remove it.
+      if (to && viaIndex != null) {
+        const [lat, lng] = selected.waypoints?.[viaIndex] ?? [from.lat, from.lng]
+        offerRemove(m, viaIndex, L.latLng(lat, lng))
+      }
       return
     }
+    const ring = ringAt(m, to)
+    const target = ring ? L.latLng(ring.lat, ring.lng) : to
     // The elastic stays, at the drop, until the new line has been drawn (drawRoutes clears it).
     ghost.setLatLng(target)
     elastic.setLatLngs([span.prev, target, span.next])
@@ -781,6 +794,36 @@ function startDrag(e: PointerEvent, viaIndex?: number) {
   window.addEventListener('pointermove', move, { passive: false })
   window.addEventListener('pointerup', up)
   window.addEventListener('pointercancel', cancel)
+}
+
+/**
+ * A small menu at a via point with one action, as Garmin's course editor has: remove the point,
+ * after which the line goes the router's way from the point before it to the point after it.
+ * Built as DOM nodes, like the highlight popups.
+ */
+function offerRemove(m: L.Map, index: number, at: L.LatLng) {
+  const el = document.createElement('div')
+  el.className = 'rp-via-menu'
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'rp-via-remove'
+  const icon = document.createElement('i')
+  icon.className = 'fa-solid fa-trash-can'
+  button.append(icon, document.createTextNode(' Remove point'))
+  button.addEventListener('click', () => {
+    m.closePopup()
+    if (!props.busy) emit('reshape', { removeIndex: index })
+  })
+  el.appendChild(button)
+  // After the click that asked for it: opened during that click, the map's own click handling
+  // (closePopupOnClick) closed it again straight away.
+  setTimeout(() => {
+    if (map !== m) return
+    L.popup({ className: 'rp-popup-wrap rp-via-popup', closeButton: false, offset: [0, -6], minWidth: 0, maxWidth: 200 })
+      .setLatLng(at)
+      .setContent(el)
+      .openOn(m)
+  }, 0)
 }
 
 function applyHover() {

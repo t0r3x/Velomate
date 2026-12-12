@@ -44,6 +44,17 @@
           </div>
 
           <label class="rp-check">
+            <input v-model="store.spread" type="checkbox" />
+            <span class="rp-check-text">
+              <span class="rp-check-title">Spread over directions</span>
+              <span class="rp-check-hint">
+                When your wishes name a place or a direction, every route goes there. With this on,
+                one route follows your wishes and the others head out in other directions.
+              </span>
+            </span>
+          </label>
+
+          <label class="rp-check">
             <input v-model="store.adventure" type="checkbox" />
             <span class="rp-check-text">
               <span class="rp-check-title">Adventure mode</span>

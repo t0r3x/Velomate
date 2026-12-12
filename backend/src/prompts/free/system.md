@@ -80,5 +80,5 @@ STRICT RULES:
 - zone MUST be one of: z1, z2, z3, z4, z5
 - durationSec MUST be a positive integer: at least 20 for a work or recovery step, at least 300 for a WarmUp or Cooldown
 - totalMinutes MUST equal Math.round(sum(durationSec) / 60)
-- COMPACT STRUCTURES: Sprint max 6 interval sets, Threshold max 3 sets, VO2Max max 4 sets. Step labels must be ≤ 4 words.
+- COMPACT STRUCTURES: Sprint max 6 interval sets, Threshold max 4 sets, VO2Max max 4 sets (an endurance block is not a set). Step labels must be ≤ 4 words.
 - Do NOT reference a specific weekday or date inside reason/coachNote — the athlete picks the day.

@@ -314,11 +314,15 @@ export const postReworkRoute = (id: number, adjust: RouteAdjustment, adventure: 
     body: JSON.stringify({ adjust, adventure, wish })
   })
 
-/** A hand edit: the line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. */
+/**
+ * A hand edit: the line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`.
+ * Or via point `removeIndex` taken out: the line then goes straight on to the next point.
+ */
 export interface RouteEditChange {
   from?: { lat: number; lng: number }
   moveIndex?: number
-  to: { lat: number; lng: number }
+  removeIndex?: number
+  to?: { lat: number; lng: number }
 }
 
 export const postReshapeRoute = (id: number, change: RouteEditChange) =>

@@ -55,6 +55,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const staleMonths = ref(HIGHLIGHT_STALE_MONTHS)
   /** Build for the coach's next session: the distance follows it. */
   const matchTraining = ref(false)
+  /** Variety before the wishes: one route follows them, the others head out in other directions. */
+  const spread = ref(false)
   /** A specific day's session, when the planner was opened from that day on the plan ("Find a route"). */
   const sessionDate = ref<string | null>(null)
   /** The effort asked for, or null (Any): the distance alone decides. */
@@ -105,6 +107,7 @@ export const useRoutesStore = defineStore('routes', () => {
         if (form) { type.value = form.type; distanceKm.value = form.distanceKm; count.value = form.count; adventure.value = form.adventure }
         effort.value = data.prefs.form?.effort ?? null
         staleMonths.value = data.prefs.form?.staleMonths ?? HIGHLIGHT_STALE_MONTHS
+        spread.value = data.prefs.form?.spread === true
         // Saved as on, but there is no session now: off, so a session coming back later does not
         // silently take over a distance set by hand in the meantime.
         matchTraining.value = data.prefs.form?.matchTraining === true && !!data.training
@@ -167,13 +170,13 @@ export const useRoutesStore = defineStore('routes', () => {
     }
   })
 
-  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining], () => {
+  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining, spread], () => {
     if (!loaded.value) return
     if (formTimer) clearTimeout(formTimer)
     formTimer = setTimeout(() => {
       const km = Number(distanceKm.value)
       if (!Number.isFinite(km) || km < limits.value.minKm || km > limits.value.maxKm) return
-      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value })
+      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value, spread: spread.value })
         .then(r => { prefs.value = r.prefs })
         .catch(err => console.warn('[Routes] form not saved:', err))
     }, FORM_SAVE_DELAY_MS)
@@ -251,7 +254,7 @@ export const useRoutesStore = defineStore('routes', () => {
     const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
     try {
       const data = await postGenerateRoutes({
-        start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value,
+        start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value, spread: spread.value,
         adventure: adventure.value, matchTraining: matchTraining.value && training.value !== null,
         sessionDate: matchTraining.value ? sessionDate.value : null
       })
@@ -674,7 +677,7 @@ export const useRoutesStore = defineStore('routes', () => {
 
   return {
     suggestions, saved, prefs, limits, loaded, effortScale,
-    start, type, distanceKm, count, wishes, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
+    start, type, distanceKm, count, wishes, spread, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,

@@ -121,12 +121,14 @@ routePlannerRouter.post('/api/routes/:id/reshape', async (req: Request, res: Res
   if (!route) return;
   if (route.status !== 'saved') return res.status(400).json({ error: 'Save the route first, then edit it.' });
   // Either the line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`.
+  // Or via point `removeIndex` taken out, which needs no `to`.
   const from = req.body?.from ? parseCoord(req.body.from.lat, req.body.from.lng) : null;
   const moveIndex = Number.isInteger(req.body?.moveIndex) ? req.body.moveIndex : undefined;
+  const removeIndex = Number.isInteger(req.body?.removeIndex) ? req.body.removeIndex : undefined;
   const to = parseCoord(req.body?.to?.lat, req.body?.to?.lng);
-  if (!to || (!from && moveIndex === undefined)) return res.status(400).json({ error: 'Invalid coordinates.' });
+  if (removeIndex === undefined && (!to || (!from && moveIndex === undefined))) return res.status(400).json({ error: 'Invalid coordinates.' });
   try {
-    const edited = await reshapeRoute(route.id, { from: from ?? undefined, moveIndex, to });
+    const edited = await reshapeRoute(route.id, removeIndex !== undefined ? { removeIndex } : { from: from ?? undefined, moveIndex, to: to! });
     res.json({ route: edited, ...editState(route.id), wasInGarmin: !!route.garminCourseId });
   } catch (err: any) {
     fail(res, err, 'The route could not be changed.');

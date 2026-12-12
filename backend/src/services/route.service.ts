@@ -66,6 +66,8 @@ export interface RouteRequest {
   wishes: string | null;
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean;
+  /** Variety before the wishes: one route follows them, the others spread over directions (the planner's settings). */
+  spread?: boolean;
   /** "Match my training": the coach's next session the route is for; `distanceKm` then comes from it. */
   training?: TrainingTarget | null;
 }
@@ -679,11 +681,17 @@ interface FittedLoop {
  * has too few highlights.
  */
 const fitLoop = async (
-  start: LatLng, chosen: Candidate[], candidates: Candidate[], targetKm: number, route: Router
+  start: LatLng, chosen: Candidate[], candidates: Candidate[], targetKm: number, route: Router,
+  pinned: ReadonlySet<number> = new Set()
 ): Promise<FittedLoop> => {
   let stops = [...chosen];
   let factor = INITIAL_DETOUR_FACTOR;
   const banned = new Set<number>();
+  // The rider's wishes (the AI's wishIds): a set that holds one of those places keeps at least
+  // one, whatever fits the distance better. A run asked for Kampina and got its three Kampina
+  // stops taken out here for riding a heath path twice.
+  const holdsWish = (set: Candidate[]) => set.some(c => pinned.has(c.id));
+  const mustHoldWish = holdsWish(chosen);
   // A loop stays in the directions it was chosen for, one to either side included. Without
   // this, every replaced stop came from the area with the most highlights, and three routes
   // that set out north, east and south-west all ended up on the same heath.
@@ -700,6 +708,7 @@ const fitLoop = async (
     let best: Candidate[] | null = null;
     let bestCost = Infinity;
     const consider = (next: Candidate[], penalty: number) => {
+      if (mustHoldWish && !holdsWish(next)) return;
       const miss = offBy(next);
       if (miss >= error || miss + penalty >= bestCost) return;
       best = next;
@@ -756,9 +765,17 @@ const fitLoop = async (
     // The straight-line loop goes out and back to such a stop too, so the factor still holds.
     factor = km / Math.max(loopKm(start, stops), 0.5);
     let changed = false;
-    if (retraced.blamed.size > 0) {
-      retraced.blamed.forEach(id => banned.add(id));
-      logger.info(`[Routes] Out-and-back: ${stops.filter(c => banned.has(c.id)).map(c => c.name.replace(/\s+/g, ' ').slice(0, 30)).join(', ')} taken out (${retraced.twiceKm.toFixed(1)} km ridden twice)`);
+    const blamed = new Set(retraced.blamed);
+    // The last wish place stays, out and back or not: the one with most highlights around it.
+    const wished = stops.filter(c => pinned.has(c.id));
+    if (wished.length > 0 && wished.every(c => blamed.has(c.id))) {
+      const keep = [...wished].sort((a, b) => b.nearby - a.nearby)[0];
+      blamed.delete(keep.id);
+      logger.info(`[Routes] Out-and-back: ${keep.name.replace(/\s+/g, ' ').slice(0, 30)} kept, the rider asked for it`);
+    }
+    if (blamed.size > 0) {
+      blamed.forEach(id => banned.add(id));
+      logger.info(`[Routes] Out-and-back: ${stops.filter(c => blamed.has(c.id)).map(c => c.name.replace(/\s+/g, ' ').slice(0, 30)).join(', ')} taken out (${retraced.twiceKm.toFixed(1)} km ridden twice)`);
       stops = stops.filter(c => !banned.has(c.id));
       changed = true;
     } else if (miss / targetKm <= DISTANCE_TOLERANCE) {
@@ -2087,8 +2104,10 @@ const waypointCache = new Map<number, { key: string; value: Array<[number, numbe
 /**
  * A route's via points as they are used. Stored ones are the route's own and the athlete's
  * drops: kept exactly, in their order, never merged or filtered (a merge once swallowed a
- * point just dropped, and the next drag rerouted straight across it); only gaps over
- * VIA_MAX_GAP_M are filled. A route stored without them gets them from its chosen highlights.
+ * point just dropped, and the next drag rerouted straight across it), and not filled either:
+ * new routes get their gaps filled when made (viaPointsOn()), and a gap the athlete made by
+ * removing a point stays open, as in Garmin's editor (filled on read, the removed point came
+ * straight back). A route stored without them gets them from its chosen highlights.
  */
 const routeWaypoints = (route: PlannedRoute): Array<[number, number]> => {
   const g = route.geometry;
@@ -2102,7 +2121,7 @@ const routeWaypoints = (route: PlannedRoute): Array<[number, number]> => {
         // Where the line passes each point: a handle always sits on the line, also for a point
         // stored beside it (a drop before drops were put on the road).
         const line = indexLine(coords);
-        return placeVias(line, route.waypoints.map(([lat, lng]) => ({ lat, lng }))).map(v => roundPoint(line.pointAt(v.at)));
+        return locateVias(line, route.waypoints.map(([lat, lng]) => ({ lat, lng }))).map(v => roundPoint(line.pointAt(v.at)));
       })()
       : viaPointsOn(coords, route.highlights.filter(h => h.chosen));
   waypointCache.set(route.id, { key, value });
@@ -2128,6 +2147,8 @@ export interface RouteForm {
   type: RouteType; distanceKm: number; count: number; adventure: boolean; effort: RouteEffort['level'] | null;
   /** "Match my training": the distance follows the coach's next session. */
   matchTraining: boolean;
+  /** "Spread over directions": variety comes before the wishes (see RouteRequest.spread). */
+  spread: boolean;
   /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
   staleMonths: number;
 }
@@ -2168,6 +2189,7 @@ export const sanitizeForm = (raw: any): RouteForm | null => {
     adventure: raw?.adventure === true,
     effort: EFFORT_LEVELS.includes(raw?.effort) ? raw.effort : null,
     matchTraining: raw?.matchTraining === true,
+    spread: raw?.spread === true,
     staleMonths: Number.isInteger(raw?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, raw.staleMonths)) : DEFAULT_STALE_MONTHS
   };
 };
@@ -2222,7 +2244,8 @@ export const parseRouteRequest = (body: any): RouteRequest => {
   }
   return {
     start, type: body.type, distanceKm: training ? training.km : Math.round(km),
-    count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true, training
+    count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true, training,
+    spread: body?.spread === true
   };
 };
 
@@ -2395,10 +2418,60 @@ const FIT_CONCURRENCY = 3;
 /**
  * How long each model in the chain may take over choosing highlights: someone is watching.
  * Gemini 4 Hydrogen thinks 3-4k tokens on this prompt and took 21-29s (Dec 2026), so 30s made
- * it fall back to the fast model about one run in three. Every second here is a second the
- * whole generation waits, as routing starts only once the highlights are chosen.
+ * it fall back to the fast model about one run in three; at 45s it still missed twice in a row
+ * on 12 Dec 2026, and the fast model then all but ignored the rider's wishes. Every second here
+ * is a second the whole generation waits, as routing starts only once the highlights are chosen.
  */
-const SELECT_STEP_MS = 45_000;
+const SELECT_STEP_MS = 60_000;
+
+/** At most this many wish highlights are taken from an answer: a direction can name a whole sector. */
+const MAX_WISH_IDS = 12;
+
+/** Compass sectors apart (0-4): neighbours are 1, opposite directions 4. */
+const sectorGap = (a: number, b: number): number => {
+  const d = Math.abs(a - b) % 8;
+  return Math.min(d, 8 - d);
+};
+
+/**
+ * The AI's wishIds as candidates, held in its sets. Without spread every set goes there; with it,
+ * at least one. A set without a wished place gets the one nearest its own stops (the one with
+ * most highlights around it on a tie), in place of its last stop when it is full: every set, or
+ * with spread only the set lying closest to them when none has one.
+ * A set with a wished place keeps only stops within two compass sectors of it (90 degrees): the
+ * fast model put a Kampina stop (east) in sets heading north, south and north-west, which makes
+ * a star through the start. With spread, a set that mostly heads elsewhere loses the wished
+ * place instead, since another set already goes there. Changes `picks` in place (and drops sets
+ * left empty); returns how many sets it changed.
+ */
+const holdWishes = (picks: Candidate[][], wish: Candidate[], spread: boolean): number => {
+  if (wish.length === 0 || picks.length === 0) return 0;
+  const isWish = (c: Candidate) => wish.some(w => w.id === c.id);
+  const has = (set: Candidate[]) => set.some(isWish);
+  const gapToWish = (set: Candidate[]) => Math.min(...set.flatMap(c => wish.map(w => sectorGap(c.sector, w.sector))));
+  const changed = new Set<Candidate[]>();
+  const targets = !spread ? picks.filter(set => !has(set))
+    : picks.some(has) ? [] : [[...picks].sort((a, b) => gapToWish(a) - gapToWish(b))[0]];
+  for (const set of targets) {
+    const near = (w: Candidate) => Math.min(...set.map(c => distanceKm(c, w)));
+    const best = [...wish].sort((a, b) => near(a) - near(b) || b.nearby - a.nearby)[0];
+    if (set.length >= MAX_STOPS) set[set.length - 1] = best; else set.push(best);
+    changed.add(set);
+  }
+  for (const set of picks) {
+    const wished = set.filter(isWish);
+    if (wished.length === 0) continue;
+    const far = set.filter(c => !isWish(c) && wished.every(w => sectorGap(c.sector, w.sector) > 2));
+    if (far.length === 0) continue;
+    const others = set.length - wished.length - far.length;
+    const strayWish = spread && far.length > others && picks.some(o => o !== set && o.some(isWish));
+    const gone = new Set((strayWish ? wished : far).map(c => c.id));
+    set.splice(0, set.length, ...set.filter(c => !gone.has(c.id)));
+    changed.add(set);
+  }
+  for (let i = picks.length - 1; i >= 0; i--) if (picks[i].length === 0) picks.splice(i, 1);
+  return changed.size;
+};
 
 /** Highlights the athlete has already been shown around here: the last batch and everything saved. */
 const alreadyUsedIds = (candidates: Candidate[]): number[] => {
@@ -2734,6 +2807,8 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
 
   const aiDrafts: Draft[] = [];
+  // The highlights the AI read the rider's wishes as (empty without wishes or an AI answer).
+  let wishIds = new Set<number>();
   if (candidates.length >= 3) {
     progress = { step: 'ai' };
     const used = alreadyUsedIds(candidates);
@@ -2743,6 +2818,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       TURNAROUND_KM: Math.round(req.distanceKm * TURNAROUND_SHARE),
       COUNT: req.count + EXTRA_ROUTES,
       WISHES: req.wishes ? `WISHES (the rider's own words): ${req.wishes.replace(/\s+/g, ' ')}\n` : '',
+      SPREAD: req.wishes && req.spread ? 'SPREAD: yes\n' : '',
       ADVENTURE: avoid ? 'ADVENTURE: yes\n' : '',
       TRAINING: req.training ? `TRAINING: ${trainingBrief(req.training)}\n` : '',
       ALREADY_USED: used.length > 0 ? `ALREADY USED: ${used.join(', ')}\n` : '',
@@ -2755,6 +2831,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     // card says so when it is not the chosen model, or when code had to pick.
     let pickedBy: string | null = null;
     const failed: AiFailure[] = [];
+    // The highlights the AI read the wishes as (its wishIds): held in the sets and the fitting.
+    const byId = new Map(candidates.map(c => [c.id, c]));
+    let wish: Candidate[] = [];
     // Warmer than the plan's 0.2: the athlete presses this to see something new.
     const ask = async (limits: { stepMs?: number; quickMs?: number }): Promise<Candidate[][]> => {
       const answer = await generateJson('Route suggestions', SELECT_SYSTEM_INSTRUCTION, prompt, {
@@ -2763,7 +2842,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
       });
       logger.info(`[Routes] AI answer: ${JSON.stringify(answer)}`);
-      const parsed = parsePicks(answer, new Map(candidates.map(c => [c.id, c])), req.count + EXTRA_ROUTES);
+      const parsed = parsePicks(answer, byId, req.count + EXTRA_ROUTES);
+      wish = !req.wishes || !Array.isArray(answer?.wishIds) ? []
+        : [...new Set(answer.wishIds.map((v: any) => Number(v)))].map(id => byId.get(id as number)).filter((c): c is Candidate => !!c).slice(0, MAX_WISH_IDS);
       if (parsed.length === 0 && pickedBy) failed.push({ model: pickedBy, reason: 'unusable' });
       return parsed;
     };
@@ -2799,6 +2880,12 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       picks = fallbackPicks(candidates, req.count, req.distanceKm);
       source = 'highlights';
       logger.warn(`[Routes] No usable AI answer: ${picks.length} set(s) chosen by code instead`);
+      wish = [];
+    }
+    wishIds = new Set(wish.map(c => c.id));
+    if (wish.length > 0) {
+      const changedSets = holdWishes(picks, wish, req.spread === true);
+      logger.info(`[Routes] Wishes read as ${wish.map(c => c.name.replace(/\s+/g, ' ').slice(0, 30)).join(', ')}${req.spread ? ' (spread over directions)' : ''}${changedSets > 0 ? `; added to ${changedSets} set(s)` : ''}`);
     }
     // No AI answer at all is recorded as used: 'none' (the card says the planner picked them itself).
     const aiFallback: AiFallback | null = source === 'ai'
@@ -2818,7 +2905,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         const i = next++;
         try {
           const tilt = trainingTilt(req);
-          const loop = await fitLoop(req.start, picks[i], candidates, req.distanceKm * tilt.fitAim, route);
+          const loop = await fitLoop(req.start, picks[i], candidates, req.distanceKm * tilt.fitAim, route, wishIds);
           const detoured = await addDetours(req.start, loop, pool, req.distanceKm, req.type, route, avoid, tilt);
           const settled = await settleDistance(req.start, detoured, pool, req.distanceKm, ownSport, route, req.type, avoid, tilt);
           // A session that wants flowing road is not sent looking for sand.
@@ -2881,8 +2968,15 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   // One more was built than asked for; the weakest highlight route goes now, before Garmin's
   // loops are compared against the kept ones: a loop must not be left out for repeating a
   // route that is not shown.
-  aiDrafts.sort((a, b) => rank(b) - rank(a));
-  aiDrafts.splice(req.count);
+  // Wishes first: a route that passes none of the wished places goes before any that does.
+  // Spread: at least one route that does stays, even when it ranks last.
+  const followsWish = (d: Draft) => d.highlights.some(h => wishIds.has(h.id));
+  aiDrafts.sort((a, b) => (wishIds.size > 0 && !req.spread ? Number(followsWish(b)) - Number(followsWish(a)) : 0) || rank(b) - rank(a));
+  const spare = aiDrafts.splice(req.count);
+  if (wishIds.size > 0 && req.spread && aiDrafts.length > 0 && !aiDrafts.some(followsWish)) {
+    const kept = spare.find(followsWish);
+    if (kept) aiDrafts[aiDrafts.length - 1] = kept;
+  }
 
   // Garmin's best loops by highlights, leaving out any that repeat a route already kept and,
   // for gravel and mountain bike, any that is mostly asphalt: Garmin's loops follow where
@@ -2894,6 +2988,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   for (const loop of loops) {
     if (shown >= GARMIN_LOOPS_SHOWN || checked >= GARMIN_LOOPS_CHECKED) break;
     if (drafts.some(d => overlapShare(loop.tour, d.line) > SAME_ROUTE_OVERLAP)) continue;
+    // Garmin's loops go where they go: with wishes that come first, only one that passes a
+    // wished place is shown.
+    if (wishIds.size > 0 && !req.spread && !followsWish(loop)) continue;
     // The round-trip answer carries altitude but no surface; that takes one more call.
     const tour = await finishGarminTour(loop.tour);
     checked++;
@@ -3641,13 +3738,15 @@ const endsMeet = (stretch: RoutedTour, from: LatLng, to: LatLng): boolean =>
 
 /**
  * A hand edit: the line grabbed at `from` and dropped at `to` (a new via point between the two
- * around it), or via point `moveIndex` moved to `to`. Only the stretch between the neighbouring
+ * around it), via point `moveIndex` moved to `to`, or via point `removeIndex` taken out (the
+ * line then goes the router's way from the point before it to the point after it, as Garmin's
+ * course editor does on delete). Only the stretch between the neighbouring
  * via points is routed again; the rest of the line stays exactly as it was. The dropped point
  * is the athlete's choice and no rule is applied to it. Distance, climbing, surface and the
  * highlights passed are measured again; the name and description stay. A course in Garmin is
  * now the old version, so the link to it is dropped and the route can be sent again.
  */
-export interface RouteEditChange { from?: LatLng; moveIndex?: number; to: LatLng }
+export interface RouteEditChange { from?: LatLng; moveIndex?: number; removeIndex?: number; to?: LatLng }
 
 /** A U-turn this close to a via point where the new stretch joins the old line is cut (metres). */
 const JOIN_TURN_M = 150;
@@ -3658,7 +3757,8 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   const coords = original.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   const line = indexLine(coords);
   const total = line.along[line.along.length - 1];
-  const to = change.to;
+  // No point to route through when one is removed.
+  const to = change.removeIndex != null ? null : change.to ?? null;
 
   // The route hangs on its via points, as in Garmin's course editor: only the stretch between
   // the two around the change is routed again, and those two stay exactly where they are. The
@@ -3673,7 +3773,17 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   let prevAt: number;
   let nextAt: number;
   let newVia: LatLng[];
-  if (change.moveIndex != null) {
+  if (change.removeIndex != null) {
+    const i = change.removeIndex;
+    if (!Number.isInteger(i) || i < 0 || i >= via.length) throw new RouteError(400, 'That point is not on this route.');
+    // A route without stored points gets them back from its highlights (routeWaypoints()).
+    if (via.length <= 1) throw new RouteError(400, 'This is the last point the route hangs on. Move it instead.');
+    prevAt = i > 0 ? via[i - 1].at : 0;
+    nextAt = i < via.length - 1 ? via[i + 1].at : total;
+    newVia = via.filter((_, k) => k !== i);
+  } else if (!to) {
+    throw new RouteError(400, 'Invalid coordinates.');
+  } else if (change.moveIndex != null) {
     const i = change.moveIndex;
     if (!Number.isInteger(i) || i < 0 || i >= via.length) throw new RouteError(400, 'That point is not on this route.');
     prevAt = i > 0 ? via[i - 1].at : 0;
@@ -3696,8 +3806,13 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   let iB = coords.length - 1;
   while (iB - 1 > iA && line.along[iB - 1] >= nextAt) iB--;
 
+  // Removing the only point between two ends that meet (a loop's start and finish, or both
+  // sides of a dead end) would leave nothing to ride.
+  if (!to && distanceKm(coords[iA], coords[iB]) * 1000 < LOOP_ENDS_M && (line.along[iB] - line.along[iA]) > 2 * LOOP_ENDS_M) {
+    throw new RouteError(400, 'Without this point there is nothing left to ride between its neighbours. Move it instead.');
+  }
   // No `progress` here: it is what a reloaded planner reads as "a generation is running".
-  const stretch = await routeStretch(original.type, [coords[iA], to, coords[iB]], true);
+  const stretch = await routeStretch(original.type, to ? [coords[iA], to, coords[iB]] : [coords[iA], coords[iB]], true);
   let newCoords = [...coords.slice(0, iA), ...stretch.coords, ...coords.slice(iB + 1)];
   // The surface per point goes along: the kept parts as stored, the new stretch as its router said.
   const oldSurface = surfacesOfLine(original.surfaceLine, coords.length);
@@ -3714,7 +3829,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   const turns = stubsOf(newLine).filter(st => {
     const tip = tipOf(newLine, st);
     return joins.some(j => distanceKm(j, tip) * 1000 <= JOIN_TURN_M)
-      && distanceKm(to, tip) * 1000 > JOIN_TURN_M
+      && (!to || distanceKm(to, tip) * 1000 > JOIN_TURN_M)
       && !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
   });
   if (turns.length > 0) {
@@ -3750,7 +3865,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   const added = climbOf(geometry.map(([lat, lng, alt]) => ({ lat, lng, alt })));
 
   const stretchLine = stretch.coords.length > 1 ? indexLine(stretch.coords) : null;
-  const droppedOnLine = stretchLine ? stretchLine.pointAt(stretchLine.nearest(to).at) : to;
+  const droppedOnLine = to && stretchLine ? stretchLine.pointAt(stretchLine.nearest(to).at) : to;
 
   const config = ROUTE_TYPES[original.type];
   const pool = await fetchHighlights(original.start, Math.round(Math.max(distance, original.targetKm ?? distance) * REACH_SHARE * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
@@ -3777,7 +3892,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
     newShare: editedNewShare(original, newCoords),
     // The dropped point as the line passes it: off the road it would hang beside the line as
     // a handle, as Garmin's editor never shows one.
-    waypoints: newVia.map(v => roundPoint(v === to ? droppedOnLine : v)),
+    waypoints: newVia.map(v => roundPoint(to && v === to ? droppedOnLine! : v)),
     surfaceLine
   };
   const history = historyOf(id);
@@ -3785,7 +3900,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   if (history.undo.length > EDIT_HISTORY_MAX) history.undo.shift();
   history.redo = [];
   updateRouteLine(id, update);
-  logger.info(`[Routes] Edit of "${original.name}": ${(removedKm).toFixed(1)} km of ${(total / 1000).toFixed(1)} rerouted, ${original.distanceKm} → ${update.distanceKm} km, ${original.highlightCount} → ${update.highlightCount} highlights`);
+  logger.info(`[Routes] Edit of "${original.name}"${to ? '' : ' (point removed)'}: ${(removedKm).toFixed(1)} km of ${(total / 1000).toFixed(1)} rerouted, ${original.distanceKm} → ${update.distanceKm} km, ${original.highlightCount} → ${update.highlightCount} highlights`);
   const stored = getPlannedRoute(id);
   if (!stored) throw new RouteError(500, 'The edited route could not be stored.');
   return withEstimates(stored);

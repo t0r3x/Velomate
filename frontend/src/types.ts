@@ -429,7 +429,7 @@ export interface HighlightDates {
 }
 
 /** `effort`: the level asked for, or null (Any) when the distance alone decides. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean }
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean; spread?: boolean }
 
 export interface RoutePrefs {
   home: RoutePlace | null
@@ -495,6 +495,8 @@ export interface RouteRequest {
   type: RouteType
   count: number
   wishes: string
+  /** Variety before the wishes: one route follows them, the others spread over directions. */
+  spread?: boolean
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean
   /** Build for the coach's next session: the backend sets the distance from it. */

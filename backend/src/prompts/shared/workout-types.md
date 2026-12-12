@@ -16,8 +16,9 @@ VO2Max (requires good recovery — sustained Z5 is more demanding than Sprint):
 
 Threshold (when moderately fresh — core aerobic progression):
   Warm-up [WarmUp]: 480-720 sec Z2
-  Intervals: 2-3 sets of [Work [Run] 360-720 sec Z4 → Recovery [Recovery] 180-300 sec Z1 or Z2]
+  Intervals: 2-4 sets of [Work [Run] 360-1200 sec Z4 → Recovery [Recovery] 180-300 sec Z1 or Z2]
   Cool-down [Cooldown]: 480-600 sec Z1
+  2-3 sets of 6-12 min is the normal session. 4 sets, or work blocks of up to 20 min, are for an athlete who is READY and whose RECENT ACTIVITIES show long Z4 time ridden by choice (30 min or more in Z4 on one ride at rpe 6 or lower): an athlete who already rides that much Z4 gains little from 30 min of it. Keep the Z4 work at 60 min or less in total.
   Reduce interval count/duration when fatigued; increase when athlete is adapting well.
   If execution scores for Threshold sessions are consistently < 60 because the athlete cuts intervals short, reduce duration; if they score low by riding harder than prescribed, the execution-score bullet in CALIBRATION applies (move it up).
 
@@ -35,4 +36,4 @@ LongRide (aerobic endurance — the right call when the athlete is NOT READY for
 
 Rest: no structure needed — set structure to null.
 
-STRUCTURE SHAPE (all interval types): WarmUp → work/recovery pairs → Cooldown. The LAST work interval goes straight into the Cooldown — never put a Recovery step after it; a recovery followed by a cool-down is the same easy riding split into two steps. Every step in EVERY structure, LongRide included, is real riding with one zone: no zero-length, placeholder or duplicate steps — leave a step out rather than give it 0 seconds.
+STRUCTURE SHAPE (all interval types): WarmUp → work/recovery pairs → Cooldown. The LAST work interval goes straight into the Cooldown — never put a Recovery step after it; a recovery followed by a cool-down is the same easy riding split into two steps. The one exception is an endurance block (the SESSION LENGTH bullet in CALIBRATION): a Z2 [Run] step labelled "Endurance" right after the WarmUp, and if needed a second one between the last interval and the Cooldown. It is riding, not a Recovery, and not an interval set. Every step in EVERY structure, LongRide included, is real riding with one zone: no zero-length, placeholder or duplicate steps — leave a step out rather than give it 0 seconds.

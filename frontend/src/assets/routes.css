@@ -531,6 +531,12 @@
 .rp-popup-name { padding: 0.75rem 2rem 0 0.9rem; font-size: 0.85rem; font-weight: 600; }
 .rp-popup-meta { padding: 0.15rem 0.9rem 0; font-size: 0.74rem; color: var(--text-muted); }
 .rp-popup a[href] { display: inline-block; padding: 0.5rem 0.9rem 0.8rem; font-size: 0.76rem; color: var(--primary-color); }
+/* A via point's menu while editing: one text button, sized to its label. */
+.rp-via-popup .leaflet-popup-content { width: auto !important; }
+.rp-via-menu { padding: 0.25rem; }
+.rp-via-remove { display: flex; align-items: center; gap: 0.45rem; padding: 0.45rem 0.7rem; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-primary); font: inherit; font-size: 0.8rem; cursor: pointer; white-space: nowrap; }
+.rp-via-remove:hover, .rp-via-remove:focus-visible { background: var(--raise); }
+.rp-via-remove i { color: var(--text-secondary); }
 
 /* ── Elevation profile ────────────────────────────────────────────────────── */
 .rp-profile-bar { flex: 0 0 auto; padding: 0.8rem 1.25rem 0.5rem; border-top: 1px solid var(--hairline); }
