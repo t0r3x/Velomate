@@ -126,10 +126,13 @@ routePlannerRouter.post('/api/routes/:id/reshape', async (req: Request, res: Res
   const moveIndex = Number.isInteger(req.body?.moveIndex) ? req.body.moveIndex : undefined;
   const removeIndex = Number.isInteger(req.body?.removeIndex) ? req.body.removeIndex : undefined;
   const to = parseCoord(req.body?.to?.lat, req.body?.to?.lng);
-  if (removeIndex === undefined && (!to || (!from && moveIndex === undefined))) return res.status(400).json({ error: 'Invalid coordinates.' });
+  // Or a point added on the line at `insertAt`: the line itself stays, so does its Garmin course.
+  const insertAt = req.body?.insertAt ? parseCoord(req.body.insertAt.lat, req.body.insertAt.lng) : null;
+  if (req.body?.insertAt && !insertAt) return res.status(400).json({ error: 'Invalid coordinates.' });
+  if (!insertAt && removeIndex === undefined && (!to || (!from && moveIndex === undefined))) return res.status(400).json({ error: 'Invalid coordinates.' });
   try {
-    const edited = await reshapeRoute(route.id, removeIndex !== undefined ? { removeIndex } : { from: from ?? undefined, moveIndex, to: to! });
-    res.json({ route: edited, ...editState(route.id), wasInGarmin: !!route.garminCourseId });
+    const edited = await reshapeRoute(route.id, insertAt ? { insertAt } : removeIndex !== undefined ? { removeIndex } : { from: from ?? undefined, moveIndex, to: to! });
+    res.json({ route: edited, ...editState(route.id), wasInGarmin: !!route.garminCourseId && !insertAt });
   } catch (err: any) {
     fail(res, err, 'The route could not be changed.');
   }

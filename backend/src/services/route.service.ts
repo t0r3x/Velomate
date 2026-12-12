@@ -3765,7 +3765,10 @@ const endsMeet = (stretch: RoutedTour, from: LatLng, to: LatLng): boolean =>
  * highlights passed are measured again; the name and description stay. A course in Garmin is
  * now the old version, so the link to it is dropped and the route can be sent again.
  */
-export interface RouteEditChange { from?: LatLng; moveIndex?: number; removeIndex?: number; to?: LatLng }
+export interface RouteEditChange { from?: LatLng; moveIndex?: number; removeIndex?: number; to?: LatLng; insertAt?: LatLng }
+
+/** A new point closer than this to an existing one is refused: two handles on one spot (metres). */
+const VIA_INSERT_MIN_M = 25;
 
 /** A U-turn this close to a via point where the new stretch joins the old line is cut (metres). */
 const JOIN_TURN_M = 150;
@@ -3789,6 +3792,25 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   // and shift every index after it.
   const via = locateVias(line, routeWaypoints(original).map(([lat, lng]) => ({ lat, lng })))
     .map(v => ({ lat: v.p.lat, lng: v.p.lng, at: v.at }));
+  // A point added on the line by a click: the line stays exactly as it is, it only gets one more
+  // handle to steer the stretch between its neighbours with (Garmin's editor does the same).
+  // The course in Garmin is still this line, so its link stays.
+  if (change.insertAt) {
+    const hit = line.nearestFrom(change.insertAt, 0, VIA_PASS_SLACK_M);
+    if (hit.metres > 300) throw new RouteError(400, 'Click on the line itself to add a point.');
+    const point = line.pointAt(hit.at);
+    if (via.some(v => Math.abs(v.at - hit.at) < VIA_INSERT_MIN_M)) throw new RouteError(400, 'There is already a point here.');
+    const waypoints = [...via.filter(v => v.at <= hit.at), point, ...via.filter(v => v.at > hit.at)].map(v => roundPoint(v));
+    const history = historyOf(id);
+    history.undo.push(lineOf(original));
+    if (history.undo.length > EDIT_HISTORY_MAX) history.undo.shift();
+    history.redo = [];
+    updateRouteLine(id, { ...lineOf(original), waypoints });
+    logger.info(`[Routes] Edit of "${original.name}": point added at ${(hit.at / 1000).toFixed(1)} km (${via.length} → ${waypoints.length} points)`);
+    const stored = getPlannedRoute(id);
+    if (!stored) throw new RouteError(500, 'The edited route could not be stored.');
+    return withEstimates(stored);
+  }
   let prevAt: number;
   let nextAt: number;
   let newVia: LatLng[];

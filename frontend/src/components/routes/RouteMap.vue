@@ -66,7 +66,7 @@
 
     <div v-if="picking" class="rp-map-hint">Click the map to set the start</div>
     <div v-else-if="rerouting" class="rp-map-hint"><i class="fa-solid fa-spinner fa-spin"></i> Rerouting</div>
-    <div v-else-if="editing" class="rp-map-hint">Drag the line or a white point to another road · drop it on a ring to pass that highlight · click a point to remove it</div>
+    <div v-else-if="editing" class="rp-map-hint">Drag the line or a white point to another road · drop it on a ring to pass that highlight · click the line to add a point, a point to remove it</div>
   </div>
 </template>
 
@@ -113,8 +113,8 @@ const emit = defineEmits<{
   select: [id: number]
   /** The athlete chose a start on the map: a click while picking, a right-click, or a drag of the marker. */
   pick: [point: { lat: number; lng: number }]
-  /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. Or via point `removeIndex` taken out. */
-  reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; removeIndex?: number; to?: { lat: number; lng: number } }]
+  /** The line grabbed at `from`, or via point `moveIndex` moved; both dropped at `to`. Or via point `removeIndex` taken out, or a point added on the line at `insertAt`. */
+  reshape: [change: { from?: { lat: number; lng: number }; moveIndex?: number; removeIndex?: number; to?: { lat: number; lng: number }; insertAt?: { lat: number; lng: number } }]
   'step-edit': [direction: 'undo' | 'redo']
   /** Ride the route being edited the other way round. */
   reverse: []
@@ -775,6 +775,8 @@ function startDrag(e: PointerEvent, viaIndex?: number) {
         const [lat, lng] = selected.waypoints?.[viaIndex] ?? [from.lat, from.lng]
         offerRemove(m, viaIndex, L.latLng(lat, lng))
       }
+      // A click on the line: a new point there, to steer the stretch around it by dragging.
+      else if (to) emit('reshape', { insertAt: { lat: from.lat, lng: from.lng } })
       return
     }
     const ring = ringAt(m, to)

@@ -301,7 +301,7 @@ POST   /api/routes/form | /api/routes/home | /api/routes/map
 GET    /api/routes/places?q=&lat=&lng= | place-name?lat=&lng=
 POST   /api/routes/:id/save
 POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highlights|shorter|longer|custom, adventure?, wish? }
-POST   /api/routes/:id/reshape              ← saved only: { from, to } or { moveIndex, to }
+POST   /api/routes/:id/reshape              ← saved only: { from, to }, { moveIndex, to }, { removeIndex } or { insertAt }
 POST   /api/routes/:id/reverse | undo-edit | redo-edit
 GET    /api/routes/:id/nearby               ← highlights within 2.5 km it does not pass (or ?lat&lng&radiusKm)
 POST   /api/routes/:id/surface-line         ← fill a missing surface per point (Garmin paved/unpaved), no history
@@ -528,7 +528,7 @@ selected (matched by its line).
 
 **Editing a saved route** (works like Garmin's course editor):
 - The line hangs on `waypoints` (`viaPointsOn()`: stops and turn-offs merged under 300 m, gaps over 3 km (`VIA_MAX_GAP_M`) filled). **Stored points are never merged, filtered, re-sorted or filled afterwards** (filled on read, a removed point came straight back). They are placed on the line by forward search (`locateVias()`, `nearestFrom()`), the same way in the UI and the reshape.
-- Reshape routes only from the previous via through `to` to the next; the rest stays exactly. **Remove** (`removeIndex`, a click or right-click on a handle opens "Remove point") routes from the previous via straight to the next, as Garmin's editor does; refused for the last point and when its neighbours meet (a loop's ends). Click or drag is decided by the pointer's own movement before ring snapping (a click beside a ring used to move the point onto it); the menu opens after the click, or the map's click handling closes it. U-turns at the joins (`JOIN_TURN_M`) are cut, pre-existing ones stay. Metrics re-measured, name kept, Garmin course link dropped.
+- Reshape routes only from the previous via through `to` to the next; the rest stays exactly. **Remove** (`removeIndex`, a click or right-click on a handle opens "Remove point") routes from the previous via straight to the next, as Garmin's editor does; refused for the last point and when its neighbours meet (a loop's ends). **Add** (`insertAt`, a click on the line) puts a via on the line where it was clicked, between its neighbours in riding order; the line, metrics and Garmin course link stay (refused within 25 m of another via or 300 m off the line), undo removes it. Click or drag is decided by the pointer's own movement before ring snapping (a click beside a ring used to move the point onto it); the menu opens after the click, or the map's click handling closes it. U-turns at the joins (`JOIN_TURN_M`) are cut, pre-existing ones stay. Metrics re-measured, name kept, Garmin course link dropped.
 - Rings = nearby unpassed highlights (`/nearby`, plus the view on pan/zoom via `highlightsInView()`); drops within 22 px snap.
 - **Undo/redo** in memory, up to 50, per route; dropped on restart and when sent to Garmin (undo would orphan the new course). `editHistory` in `GET /api/routes`.
 - **Reverse** re-routes through the via points in reverse order (`reverseRoute()`, `routeStretch()`), never flips the line (one-way streets). A route whose ends lie > 300 m apart moves its start to its new first point (label from Photon); undo restores it. Loops keep their start.

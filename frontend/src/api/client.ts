@@ -325,6 +325,8 @@ export interface RouteEditChange {
   from?: { lat: number; lng: number }
   moveIndex?: number
   removeIndex?: number
+  /** A point added on the line here; the line itself stays. */
+  insertAt?: { lat: number; lng: number }
   to?: { lat: number; lng: number }
 }
 
