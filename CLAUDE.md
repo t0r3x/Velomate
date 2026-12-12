@@ -104,7 +104,8 @@ planned_route -- route planner: one generated or saved route per row
   waypoints (JSON [[lat,lng],...]: the via points / edit handles),
   surfaceLine TEXT (one letter per geometry point: p paved, c cobbles, g gravel, t unpaved, s singletrack, u unknown;
                ignored unless its length matches the geometry),
-  surfaceChecked INTEGER (1 = surfaceLine is Komoot's for the whole line, way types included)
+  surfaceChecked INTEGER (1 = surfaceLine is Komoot's for the whole line, way types included;
+                 2 = that plus Komoot's MTB trails laid over it: `trailsChecked`)
 
 highlight_dates -- Komoot highlight id PK, createdAt, lastActivityAt (newest tip/photo seen), fetchedAt (refetched after 30 days)
 
@@ -541,7 +542,14 @@ stored line says exactly where a stretch begins. **Singletrack** (`single`, lett
 types (`_embedded=way_types`, `wt#trail_d1..d5`, unless the surface is paved or cobbles; `surfacesAlong()`): only
 per point. In shares and everything computed from them it is `trail` (`shareGroupOf()`, `isUnpavedSurface()`),
 so it changes no scoring, pace or unpaved share; it is there to be seen (the athlete, Dec 2026: a gravel ride
-through technical MTB ground). Garmin tells paved / unpaved only, so `surfaceChecked` says whether the line is
+through technical MTB ground). Komoot's way types miss many MTB trails (the MTB route through the Loonse en
+Drunense Duinen is "path, sand" in every profile), so **`markMtbTrails()`** lays Komoot's MTB trails over the
+surface: highlights with category `mtb_park` (asked with `fields=…,categories`, `Highlight.mtbTrail`; sport `mtb`,
+around a 0.05° grid point so routes share the answer), their line from `/v007/highlights/{id}/coordinates`
+(`fetchHighlightLine()`, cached a week); a stretch whose middle lies within 12 m of one and runs along it (35°)
+becomes `s` when it was `t` or `u`. Part of `checkSurface()` and `fillSurfaceLine()` (`trailsChecked`, level 2;
+a route with Komoot's surface already only gets the trails). OSM was considered and dropped: the public
+Overpass servers were down or full and ask apps to run their own; a provincial extract on the Pi was not wanted. Garmin tells paved / unpaved only, so `surfaceChecked` says whether the line is
 Komoot's throughout (`RoutedTour.surfaceChecked`, set by `routeThrough()`). **No pop-in**: `checkSurface()` lets
 Komoot follow every line before it is shown or stored (generation incl. Garmin's loops and the provisional
 routes, rework, an edit's stretch in `routeStretch()`, reverse, import), so the map never draws it coarse first and

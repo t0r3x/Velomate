@@ -7,7 +7,7 @@ import {
   getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure
 } from './database.service';
 import { localDate, toRpe, toFeeling } from '../utils';
-import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface } from './komoot.service';
+import { fetchHighlights, fetchHighlightDates, fetchHighlightLine, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface } from './komoot.service';
 import {
   garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS,
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
@@ -2840,6 +2840,7 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   geometry,
   surfaceLine,
   surfaceChecked: !!d.tour.surfaceChecked && !!surfaceLine,
+  trailsChecked: !!d.tour.trailsChecked && !!surfaceLine,
   highlights: d.highlights,
   surfaces: d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces,
   highlightCount: d.highlights.length,
@@ -3265,6 +3266,7 @@ const spliceTour = (tour: RoutedTour, iA: number, iB: number, stretch: RoutedTou
     elevationDown: !komootOnly ? 0 : before.down > 0 ? tour.elevationDown * (after.down / before.down) : after.down,
     router: komootOnly ? 'komoot' : 'mixed',
     surfaceChecked: !!tour.surfaceChecked && !!stretch.surfaceChecked,
+    trailsChecked: !!tour.trailsChecked && !!stretch.trailsChecked,
     garminShare: Math.round(((garminShareOf(tour) * keptKm + garminShareOf(stretch) * stretchKm) / Math.max(newKm, 0.001)) * 100) / 100,
     // What finish() falls back on when Garmin cannot give the mixed line its altitude: it must be
     // this line, or the route would quietly go back to the old one while listing the new stops.
@@ -3727,7 +3729,7 @@ const lineOf = (route: PlannedRoute): LineVersion => ({
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
   newShare: route.newShare, waypoints: route.waypoints ?? [], surfaceLine: route.surfaceLine,
-  surfaceChecked: route.surfaceChecked, router: route.router, garminShare: route.garminShare
+  surfaceChecked: route.surfaceChecked, trailsChecked: route.trailsChecked, router: route.router, garminShare: route.garminShare
 });
 
 /**
@@ -3982,7 +3984,8 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
     waypoints: newVia.map(v => roundPoint(to && v === to ? droppedOnLine! : v)),
     surfaceLine,
     // Still Komoot's throughout only when it was and Komoot drew the new stretch too.
-    surfaceChecked: !!original.surfaceChecked && !!stretch.surfaceChecked
+    surfaceChecked: !!original.surfaceChecked && !!stretch.surfaceChecked,
+    trailsChecked: !!original.trailsChecked && !!stretch.trailsChecked
   };
   const history = historyOf(id);
   history.undo.push(lineOf(original));
@@ -4119,6 +4122,7 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
     waypoints: vias.map(roundPoint),
     surfaceLine: simplified.surfaceLine,
     surfaceChecked: !!tour.surfaceChecked,
+    trailsChecked: !!tour.trailsChecked,
     // The whole line was drawn again, by whoever routed it now.
     router: tour.router,
     garminShare: tour.garminShare ?? (tour.router === 'garmin' ? 1 : 0)
@@ -4227,23 +4231,123 @@ const sharesOfLine = (coords: LatLng[], groups: SurfaceGroup[]): SurfaceShares =
   return shares;
 };
 
+// ── MTB trails ───────────────────────────────────────────────────────────────
+
+/** A stretch lies on an MTB trail when its middle is this close to the trail's line... */
+const TRAIL_MATCH_M = 12;
+/** ...and runs along it, not across it (degrees, either direction). */
+const TRAIL_MATCH_DEG = 35;
+/** Komoot's highlights are asked around a grid point this coarse, so routes nearby share the answer. */
+const TRAIL_QUERY_SNAP_DEG = 0.05;
+const TRAIL_QUERY_MAX = 400;
+
+/**
+ * Komoot's MTB trails laid over a line's surface: where a stretch runs along a highlight Komoot
+ * files under `mtb_park` and its surface is unpaved or unknown, it becomes singletrack. Komoot's
+ * way types call many of these trails a path (the MTB route through the Loonse en Drunense Duinen
+ * is "path, sand" in every Komoot profile), so `wt#trail` alone missed kilometres of them. Paved,
+ * cobbled and gravel stretches stay what they are. Throws when Komoot's highlights or a trail's
+ * line cannot be read (the line is then not marked checked, and asked again later).
+ */
+const markMtbTrails = async (coords: LatLng[], groups: SurfaceGroup[]): Promise<SurfaceGroup[]> => {
+  if (coords.length < 2 || !groups.some(g => g === 'trail' || g === 'unknown')) return groups;
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  for (const p of coords) {
+    minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+    minLng = Math.min(minLng, p.lng); maxLng = Math.max(maxLng, p.lng);
+  }
+  const snap = (v: number) => Math.round(v / TRAIL_QUERY_SNAP_DEG) * TRAIL_QUERY_SNAP_DEG;
+  const center = { lat: snap((minLat + maxLat) / 2), lng: snap((minLng + maxLng) / 2) };
+  const corners = [{ lat: minLat, lng: minLng }, { lat: minLat, lng: maxLng }, { lat: maxLat, lng: minLng }, { lat: maxLat, lng: maxLng }];
+  // Komoot answers highlights whose point lies within the radius: reach every corner, plus room
+  // for a trail that starts outside the line's box. Rounded up to 5 km so the answer is shared.
+  const radiusKm = Math.ceil((Math.max(...corners.map(c => distanceKm(center, c))) + 3) / 5) * 5;
+  const pool = await fetchHighlights(center, radiusKm * 1000, ['mtb'], TRAIL_QUERY_MAX);
+  const project = projector(center);
+  const line = coords.map(project);
+  const [bx0, by0] = project({ lat: minLat, lng: minLng });
+  const [bx1, by1] = project({ lat: maxLat, lng: maxLng });
+  const outsideBox = (p: LatLng, slackM: number) => {
+    const [x, y] = project(p);
+    return x < bx0 - slackM || x > bx1 + slackM || y < by0 - slackM || y > by1 + slackM;
+  };
+  // A trail can only touch the line when one of its points lies within half its length of the box.
+  const trails = pool.filter(h => h.mtbTrail && h.kind === 'segment' &&
+    [h.start, { lat: h.lat, lng: h.lng }, h.end].some(p => !outsideBox(p, h.lengthM / 2 + 200)));
+  if (trails.length === 0) return groups;
+
+  // The trails' stretches in a grid of CELL_M squares, so each stretch of the line looks at a few.
+  const CELL_M = 50;
+  const cells = new Map<string, Array<[number, number, number, number]>>();
+  for (const h of trails) {
+    const pts = (await fetchHighlightLine(h.id)).map(project);
+    for (let k = 1; k < pts.length; k++) {
+      const [ax, ay] = pts[k - 1], [cx, cy] = pts[k];
+      const x0 = Math.floor((Math.min(ax, cx) - TRAIL_MATCH_M) / CELL_M), x1 = Math.floor((Math.max(ax, cx) + TRAIL_MATCH_M) / CELL_M);
+      const y0 = Math.floor((Math.min(ay, cy) - TRAIL_MATCH_M) / CELL_M), y1 = Math.floor((Math.max(ay, cy) + TRAIL_MATCH_M) / CELL_M);
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > 400) continue; // a jump in the data, not a trail
+      for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+        const key = `${x},${y}`;
+        const list = cells.get(key);
+        if (list) list.push([ax, ay, cx, cy]); else cells.set(key, [[ax, ay, cx, cy]]);
+      }
+    }
+  }
+  const angle = (dx: number, dy: number) => Math.atan2(dy, dx) * 180 / Math.PI;
+  const out = [...groups];
+  let marked = 0;
+  for (let i = 0; i < line.length - 1; i++) {
+    if (out[i] !== 'trail' && out[i] !== 'unknown') continue;
+    const [ax, ay] = line[i], [cx, cy] = line[i + 1];
+    const mx = (ax + cx) / 2, my = (ay + cy) / 2;
+    const own = angle(cx - ax, cy - ay);
+    const near = cells.get(`${Math.floor(mx / CELL_M)},${Math.floor(my / CELL_M)}`) ?? [];
+    const onTrail = near.some(([px, py, qx, qy]) => {
+      const dx = qx - px, dy = qy - py, len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((mx - px) * dx + (my - py) * dy) / len2)) : 0;
+      if (Math.hypot(px + t * dx - mx, py + t * dy - my) > TRAIL_MATCH_M) return false;
+      const diff = Math.abs(((own - angle(dx, dy)) % 180 + 180) % 180);
+      return Math.min(diff, 180 - diff) <= TRAIL_MATCH_DEG;
+    });
+    if (onTrail) { out[i] = 'single'; marked++; }
+  }
+  if (marked > 0) logger.info(`[Routes] Surface: ${marked} stretch(es) on Komoot MTB trails marked singletrack`);
+  return out;
+};
+
+/** A line with Komoot's MTB trails laid over its surface (markMtbTrails()); as it was when that fails. */
+const withMtbTrails = async (tour: RoutedTour): Promise<RoutedTour> => {
+  if (tour.trailsChecked || tour.surfaceAt?.length !== tour.coords.length) return tour;
+  const at = await markMtbTrails(tour.coords, tour.surfaceAt).catch((err: any) => {
+    logger.warn(`[Routes] Surface: MTB trails not read: ${err.message}`);
+    return null;
+  });
+  return at ? { ...tour, surfaceAt: at, trailsChecked: true } : tour;
+};
+
 /**
  * A line with Komoot's surface throughout, way types (singletrack) included: Komoot follows it
  * (komootSurfaceFor()) and its surface is taken wherever it passes; elsewhere the line keeps its
- * own (Garmin's paved / unpaved). Done before a line is shown or stored (generation, rework, an
- * edit's stretch, reverse, import), so the map never draws it coarse first and then changes.
- * A line Komoot does not follow comes back as it was, marked checked (asking again gives the same
- * answer); when Komoot failed, or `komootOk` says this generation has given up on it, it comes
- * back unchecked and is filled later (backfillSurfaces(), or when opened).
+ * own (Garmin's paved / unpaved). Then Komoot's MTB trails are laid over it (markMtbTrails()).
+ * Done before a line is shown or stored (generation, rework, an edit's stretch, reverse, import),
+ * so the map never draws it coarse first and then changes. A line Komoot does not follow comes
+ * back as it was, marked checked (asking again gives the same answer); when Komoot failed, or
+ * `komootOk` says this generation has given up on it, it comes back unchecked and is filled later
+ * (backfillSurfaces(), or when opened).
  */
 const checkSurface = async (type: RouteType, tour: RoutedTour, komootOk: () => boolean = () => true): Promise<RoutedTour> => {
-  if (tour.surfaceChecked || !komootOk()) return tour;
-  const komoot = await komootSurfaceFor(type, tour.coords).catch(() => null);
-  if (komoot === 'off') return { ...tour, surfaceChecked: true };
-  if (!komoot) return tour;
-  const own = tour.surfaceAt?.length === tour.coords.length ? tour.surfaceAt : null;
-  const checked: RoutedTour = { ...tour, surfaceAt: komoot.map((g, i) => (g === 'unknown' ? own?.[i] ?? 'unknown' : g)), surfaceChecked: true };
-  return { ...checked, surfaces: surfaceShares(checked) };
+  if (!komootOk()) return tour;
+  let out = tour;
+  if (!out.surfaceChecked) {
+    const komoot = await komootSurfaceFor(type, out.coords).catch(() => null);
+    if (komoot === 'off') out = { ...out, surfaceChecked: true };
+    else if (komoot) {
+      const own = out.surfaceAt?.length === out.coords.length ? out.surfaceAt : null;
+      out = { ...out, surfaceAt: komoot.map((g, i) => (g === 'unknown' ? own?.[i] ?? 'unknown' : g)), surfaceChecked: true };
+      out = { ...out, surfaces: surfaceShares(out) };
+    }
+  }
+  return komootOk() ? withMtbTrails(out) : out;
 };
 
 /**
@@ -4264,7 +4368,7 @@ const surfaceTooCoarse = (route: PlannedRoute): boolean => {
  * for the whole line (`surfaceChecked`), which is what tells singletrack: a line Garmin drew (part
  * of), an import, an edit Garmin routed, or a route made before singletrack was kept.
  */
-const surfaceNeedsFill = (route: PlannedRoute): boolean => surfaceTooCoarse(route) || !route.surfaceChecked;
+const surfaceNeedsFill = (route: PlannedRoute): boolean => surfaceTooCoarse(route) || !route.surfaceChecked || !route.trailsChecked;
 
 /** The same line, point for point: what a fill read is still what is stored. */
 const sameGeometry = (a: PlannedRoute['geometry'], b: PlannedRoute['geometry']): boolean =>
@@ -4286,7 +4390,10 @@ export const fillSurfaceLine = async (id: number): Promise<PlannedRoute> => {
   if (!surfaceNeedsFill(route)) return withEstimates(route);
   const coords = route.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   const own = surfacesOfLine(route.surfaceLine, coords.length);
-  const komoot = await komootSurfaceFor(route.type, coords);
+  // Komoot is followed only when it has not been yet: a route that has Komoot's surface and
+  // only lacks the MTB trails gets just those.
+  const followed = route.surfaceChecked && !surfaceTooCoarse(route);
+  const komoot = followed ? own : await komootSurfaceFor(route.type, coords);
   const garminFor = async (): Promise<SurfaceGroup[] | null> => {
     if (!(await garminRoutingAvailable())) return null;
     const garmin = await withGarminSurface({
@@ -4303,29 +4410,36 @@ export const fillSurfaceLine = async (id: number): Promise<PlannedRoute> => {
     return false;
   };
   let groups: SurfaceGroup[];
-  if (Array.isArray(komoot)) {
+  if (followed) {
+    groups = own;
+  } else if (Array.isArray(komoot)) {
     groups = komoot.map((g, i) => (g === 'unknown' ? own[i] : g));
     if (groups.some(g => g === 'unknown')) {
       // Komoot passed a few points by on another road the route had no surface for either.
       const garmin = await garminFor();
       if (garmin) groups = groups.map((g, i) => (g === 'unknown' ? garmin[i] : g));
     }
+  } else if (!surfaceTooCoarse(route)) {
+    // Komoot does not follow this line ('off': asking again gives the same answer, so it is
+    // marked checked) or failed (asked again later). The route's own surface stays.
+    groups = own;
   } else {
-    // Komoot does not follow this line: asking again gives the same answer, so it is marked
-    // checked. A failure is not: it is asked again later.
-    if (!surfaceTooCoarse(route)) {
-      if (komoot === 'off' && unchanged()) markRouteSurfaceChecked(id);
-      return withEstimates(getPlannedRoute(id) ?? route);
-    }
     if (!(await garminRoutingAvailable())) throw new RouteError(503, 'The surface could not be looked up right now.');
     const garmin = await garminFor();
     if (!garmin) throw new RouteError(502, 'The surface could not be looked up right now.');
     groups = garmin;
   }
+  const trails = await markMtbTrails(coords, groups).catch((err: any) => {
+    logger.warn(`[Routes] Surface of route ${id}: MTB trails not read: ${err.message}`);
+    return null;
+  });
+  if (trails) groups = trails;
+  // Checked: Komoot's surface (followed now or before, or 'off'); level 2 with the MTB trails.
+  const level = komoot !== null ? (trails ? 2 : 1) : 0;
   const line = encodeSurfaceLine(groups);
   if (unchanged()) {
-    if (line) setRouteSurfaceLine(id, line, sharesOfLine(coords, groups), komoot !== null);
-    else if (komoot !== null) markRouteSurfaceChecked(id);
+    if (line) setRouteSurfaceLine(id, line, sharesOfLine(coords, groups), level);
+    else if (level > 0) markRouteSurfaceChecked(id, level);
   }
   const stored = getPlannedRoute(id);
   if (!stored) throw new RouteError(404, 'Route not found.');
@@ -4563,6 +4677,7 @@ const importLine = async (
     geometry,
     surfaceLine,
     surfaceChecked: !!tour.surfaceChecked,
+    trailsChecked: !!tour.trailsChecked,
     highlights,
     surfaces: tour.surfaces.unknown > 0.5 ? null : tour.surfaces,
     highlightCount: highlights.length,

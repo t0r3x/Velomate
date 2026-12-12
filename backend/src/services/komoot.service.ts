@@ -34,6 +34,12 @@ export interface Highlight {
   close?: number;
   around?: number;
   imageUrl: string | null;
+  /**
+   * Komoot files it under `mtb_park`: a mountain bike trail (the MTB routes of a park, a named
+   * singletrack). Its line (fetchHighlightLine()) marks singletrack where Komoot's way types say
+   * only "path": they call the MTB route through the Loonse en Drunense Duinen a sand path.
+   */
+  mtbTrail?: boolean;
 }
 
 /**
@@ -68,6 +74,8 @@ export interface RoutedTour {
    * in it): a line Komoot drew, or one Komoot followed afterwards (checkSurface() in route.service).
    */
   surfaceChecked?: boolean;
+  /** Whether Komoot's MTB trails were laid over `surfaceAt` (markMtbTrails() in the route planner). */
+  trailsChecked?: boolean;
   /** Share of the line's length (0..1) that Garmin's popularity routing drew. Absent means all or nothing, by `router`. */
   garminShare?: number;
   /** For a mixed line: Komoot's own complete route through the same points, kept for when Garmin cannot supply altitude. */
@@ -80,6 +88,9 @@ const http = axios.create({
 });
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Timeout of a quick request: one attempt, for lookups a line can do without (see routeThrough()). */
+const QUICK_TIMEOUT_MS = 8_000;
 
 /** GET/POST with two retries on a rate limit or a server-side error. Anything else throws at once. */
 const request = async <T = any>(label: string, config: Parameters<typeof http.request>[0], maxAttempts = 3): Promise<{ data: T; headers: any }> => {
@@ -126,7 +137,8 @@ const mapHighlight = (raw: any, rank: number): Highlight | null => {
     end: toLatLng(raw.endPoint) ?? mid,
     lengthM,
     rank,
-    imageUrl: typeof raw.frontImageUrl === 'string' ? raw.frontImageUrl : null
+    imageUrl: typeof raw.frontImageUrl === 'string' ? raw.frontImageUrl : null,
+    mtbTrail: Array.isArray(raw.categories) && raw.categories.includes('mtb_park')
   };
 };
 
@@ -150,7 +162,7 @@ const fetchSportHighlights = async (center: LatLng, radiusM: number, sport: stri
       params: {
         lat: center.lat.toFixed(5), lon: center.lng.toFixed(5),
         max_distance: Math.round(radiusM), items_range: `${from}-${to}`,
-        srid: 4326, fields: 'start_point,mid_point,end_point', sport
+        srid: 4326, fields: 'start_point,mid_point,end_point,categories', sport
       }
     });
     if (!Array.isArray(data)) {
@@ -188,6 +200,35 @@ export const fetchHighlights = async (center: LatLng, radiusM: number, sports: s
   return [...byId.values()];
 };
 
+const LINE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LINE_CACHE_MAX = 300;
+const lineCache = new Map<number, { at: number; line: LatLng[] }>();
+
+/**
+ * The line of a segment highlight, as Komoot draws it (`/v007/highlights/{id}/coordinates`).
+ * Cached a week; a quick request (one attempt, short timeout): only the surface depends on it.
+ */
+export const fetchHighlightLine = async (id: number): Promise<LatLng[]> => {
+  const hit = lineCache.get(id);
+  if (hit && Date.now() - hit.at < LINE_CACHE_TTL_MS) return hit.line;
+  const { data } = await request<any>(`highlight ${id} line`, {
+    method: 'GET',
+    url: `https://api.komoot.de/v007/highlights/${id}/coordinates`,
+    headers: { Accept: 'application/hal+json, application/json;q=0.9' },
+    timeout: QUICK_TIMEOUT_MS
+  }, 1);
+  if (!Array.isArray(data?.items)) throw new Error(`Komoot answered the line of highlight ${id} in an unknown shape.`);
+  const line = data.items
+    .filter((p: any) => Number.isFinite(p?.lat) && Number.isFinite(p?.lng))
+    .map((p: any) => ({ lat: p.lat, lng: p.lng }));
+  if (lineCache.size >= LINE_CACHE_MAX) {
+    const oldest = [...lineCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (oldest) lineCache.delete(oldest[0]);
+  }
+  lineCache.set(id, { at: Date.now(), line });
+  return line;
+};
+
 /**
  * When a highlight was created and the newest tip or photo on it (ISO dates). The list endpoint
  * carries no dates, so this costs three requests per highlight: its own page (`created_at`),
@@ -218,9 +259,6 @@ export const fetchHighlightDates = async (id: number): Promise<{ createdAt: stri
 };
 
 // ── Routing ──────────────────────────────────────────────────────────────────
-
-/** Timeout of a `quick` routing request (see routeThrough()). */
-const QUICK_TIMEOUT_MS = 8_000;
 
 const SURFACE_GROUPS: Record<string, ShareGroup> = {
   asphalt: 'paved', paved: 'paved', concrete: 'paved',
