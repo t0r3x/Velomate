@@ -232,7 +232,8 @@ const FEEL: Record<number, { icon: string; label: string }> = {
 const PLAN_STATE_LABEL: Record<DayPlan['state'], string> = { done: 'ridden', skipped: 'skipped', planned: 'planned' }
 
 const PAD_L = 30, PAD_R = 92, PAD_T = 20, PAD_B = 20
-const plotH       = 162
+// Was 162, then 116: the card stood too tall beside the rest of the dashboard (the athlete kept folding it).
+const plotH       = 92
 const PLOT_BOTTOM = PAD_T + plotH
 const HEIGHT      = PLOT_BOTTOM + PAD_B
 const GAP = 2          // surface gap between stacked segments

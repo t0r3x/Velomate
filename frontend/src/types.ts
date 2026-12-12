@@ -381,9 +381,11 @@ export interface PlannedRoute {
   waypoints?: Array<[number, number]>
   /**
    * The surface of the stretch starting at each point of `geometry`, one letter per point
-   * (p paved, c cobbles, g gravel, t unpaved, u unknown), or null when not known.
+   * (p paved, c cobbles, g gravel, t unpaved, s singletrack, u unknown), or null when not known.
    */
   surfaceLine?: string | null
+  /** Whether that surface is Komoot's for the whole line, singletrack included; else it is looked up when opened. */
+  surfaceChecked?: boolean
   /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
   forSession?: string | null
   forDate?: string | null
@@ -428,8 +430,14 @@ export interface HighlightDates {
   riddenAt?: string | null
 }
 
+/**
+ * Which router draws the line where Garmin's and Komoot's differ: one is kept unless the other
+ * passes clearly more highlights (or unpaved), or `both`: the better line wins, Garmin breaks a tie.
+ */
+export type RoutingPreference = 'garmin' | 'both' | 'komoot'
+
 /** `effort`: the level asked for, or null (Any) when the distance alone decides. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean; spread?: boolean }
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean; spread?: boolean; routing?: RoutingPreference }
 
 export interface RoutePrefs {
   home: RoutePlace | null
@@ -501,6 +509,8 @@ export interface RouteRequest {
   wishes: string
   /** Variety before the wishes: one route follows them, the others spread over directions. */
   spread?: boolean
+  /** Which router's line is preferred where Garmin's and Komoot's differ. */
+  routing?: RoutingPreference
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean
   /** Build for the coach's next session: the backend sets the distance from it. */

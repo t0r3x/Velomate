@@ -645,27 +645,36 @@
 .rp-profile-badge:hover, .rp-profile-badge:focus-visible { z-index: 1; outline: 2px solid var(--primary-color); outline-offset: 1px; }
 .rp-profile-tip-surface { font-size: 0.72rem; color: var(--text-secondary); }
 
-/* Surface colours: their own small palette, read against the profile, away from the route blue. */
+/* Surface colours: their own small palette, the same on the selected line on the map, the strip
+   under the profile and the legend (a sample of the map's line: colour and pattern). Paved is the
+   route's own colour, so a mostly paved route still looks like the selected route. */
 .rp-surface-strip { position: relative; height: 8px; margin-top: 2px; }
 .rp-surface-run { position: absolute; top: 0; bottom: 0; }
 .rp-surface-run:first-child { border-radius: 4px 0 0 4px; }
 .rp-surface-run:last-child { border-radius: 0 4px 4px 0; }
-.rp-surface-run.is-p, .rp-surface-swatch.is-p { --surface-col: #94a3b8; }
-.rp-surface-run.is-c, .rp-surface-swatch.is-c { --surface-col: #a78bfa; }
-.rp-surface-run.is-g, .rp-surface-swatch.is-g { --surface-col: #d6a35c; }
-.rp-surface-run.is-t, .rp-surface-swatch.is-t { --surface-col: #65a30d; }
-.rp-surface-run.is-u, .rp-surface-swatch.is-u { --surface-col: transparent; }
-.rp-surface-run, .rp-surface-swatch { background: var(--surface-col); }
-.rp-surface-run.is-u, .rp-surface-swatch.is-u {
+.rp-surface-run.is-p, .rp-surface-sample .is-surf-p { --surface-col: var(--primary-color); }
+.rp-surface-run.is-c, .rp-surface-sample .is-surf-c { --surface-col: #a78bfa; }
+.rp-surface-run.is-g, .rp-surface-sample .is-surf-g { --surface-col: #d6a35c; }
+.rp-surface-run.is-t, .rp-surface-sample .is-surf-t { --surface-col: #65a30d; }
+.rp-surface-run.is-s, .rp-surface-sample .is-surf-s { --surface-col: #ef4444; }
+.rp-surface-run.is-u, .rp-surface-sample .is-surf-u { --surface-col: var(--text-muted); }
+.rp-surface-run { background: var(--surface-col); }
+.rp-surface-run.is-u {
   background: repeating-linear-gradient(45deg, var(--hairline-strong) 0 3px, transparent 3px 6px);
 }
+/* The legend's sample: a short piece of the map's line in the surface's colour and pattern. */
+.rp-surface-sample { width: 20px; height: 8px; flex: none; overflow: visible; }
+.rp-surface-sample line { stroke: var(--surface-col); stroke-width: 3.5; fill: none; stroke-linecap: butt; }
+.rp-surface-sample .is-surf-g { stroke-dasharray: 5 2.5; }
+.rp-surface-sample .is-surf-t { stroke-dasharray: 2.5 2; }
+.rp-surface-sample .is-surf-s { stroke-dasharray: 0.1 5; stroke-linecap: round; stroke-width: 4; }
+.rp-surface-sample .is-surf-u { stroke-opacity: 0.6; }
 .rp-surface-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.9rem; font-size: 0.72rem; color: var(--text-muted); }
 /* Under the profile it lines up with the chart (its left axis is 38px wide). */
 .rp-profile-legend { margin-top: 0.35rem; padding-left: 38px; }
 /* On the card it reads like the other facts. */
 .rp-facts .rp-surface-legend { font-size: inherit; color: inherit; gap: 0.2rem 0.75rem; }
 .rp-surface-key { display: inline-flex; align-items: center; gap: 0.35rem; font-family: var(--font-numeric); }
-.rp-surface-swatch { width: 10px; height: 10px; border-radius: 3px; }
 
 /* ── Map settings menu (layers and outdated highlights) ── */
 .rp-map-menu-wrap { position: relative; }
@@ -719,11 +728,21 @@
 .rp-ride-score { color: var(--text-primary); font-weight: 600; }
 .rp-ride-note { font-size: 0.72rem; color: var(--text-muted); }
 
-/* Unpaved stretches of the selected line are dashed, paved ones solid (also while editing). The
-   dashes are screen pixels; zoomed out they are made shorter and closer, or a short unpaved
-   stretch shows one dash and reads as solid. */
-.rp-map .rp-line.is-selected.is-unpaved { stroke-dasharray: 6 4; stroke-linecap: butt; }
-.rp-map.is-far .rp-line.is-selected.is-unpaved { stroke-dasharray: 3 2.5; }
+/* The selected line per surface (also while editing): paved solid in the route's colour, cobbles
+   solid violet, gravel long tan dashes, unpaved short green dashes, singletrack red dots, unknown
+   the route's colour dimmed. Colour and pattern both, so either alone tells them apart. Overlay
+   colours follow the map (darker on a light map), not the theme. The dashes are screen pixels;
+   zoomed out they are made shorter and closer, or a short stretch shows one dash and reads as solid. */
+.rp-map { --surf-c: #a78bfa; --surf-g: #e0a85a; --surf-t: #84cc16; --surf-s: #f43f5e; }
+.rp-map.on-light { --surf-c: #7c3aed; --surf-g: #b7791f; --surf-t: #4d7c0f; --surf-s: #dc2626; }
+.rp-map .rp-line.is-selected.is-surf-c { stroke: var(--surf-c); }
+.rp-map .rp-line.is-selected.is-surf-g { stroke: var(--surf-g); stroke-dasharray: 9 5; stroke-linecap: butt; }
+.rp-map .rp-line.is-selected.is-surf-t { stroke: var(--surf-t); stroke-dasharray: 5 4; stroke-linecap: butt; }
+.rp-map .rp-line.is-selected.is-surf-s { stroke: var(--surf-s); stroke-dasharray: 0.1 8; stroke-linecap: round; stroke-width: 6; }
+.rp-map .rp-line.is-selected.is-surf-u { stroke-opacity: 0.6; }
+.rp-map.is-far .rp-line.is-selected.is-surf-g { stroke-dasharray: 5 3; }
+.rp-map.is-far .rp-line.is-selected.is-surf-t { stroke-dasharray: 3 2.5; }
+.rp-map.is-far .rp-line.is-selected.is-surf-s { stroke-dasharray: 0.1 5.5; stroke-width: 5; }
 
 /* A route whose highlights a fallback model (or no model) picked: said in the opened card. */
 .rp-card-fallback-note { margin: 0; }

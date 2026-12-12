@@ -1,13 +1,13 @@
 import {
   getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute, savePlannedRoute,
-  updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
+  updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, markRouteSurfaceChecked, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
   saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
   getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure
 } from './database.service';
 import { localDate, toRpe, toFeeling } from '../utils';
-import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares } from './komoot.service';
+import { fetchHighlights, fetchHighlightDates, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface } from './komoot.service';
 import {
   garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS,
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
@@ -36,7 +36,9 @@ import logger from '../logger';
  * two points is usually the efficient road. The athlete's words: "too linear", efficient roads
  * instead of the ones worth riding. The highlights are the evidence for the second kind. So
  * every stretch between two stops is drawn by both engines and the variant that passes more
- * highlights is kept (crossReference()); popularity only decides a tie. Highlights also steer
+ * highlights is kept (crossReference()). Which line is preferred is the planner's setting
+ * (RoutingPreference): by default Garmin's keeps a stretch unless Komoot's passes clearly more;
+ * "both" lets popularity decide only a tie; "komoot" is the mirror of the default. Highlights also steer
  * the route itself: the AI sees how many others lie around each one, and addDetours() bends a
  * fitted loop through highlights a short way off its line.
  *
@@ -68,6 +70,8 @@ export interface RouteRequest {
   adventure: boolean;
   /** Variety before the wishes: one route follows them, the others spread over directions (the planner's settings). */
   spread?: boolean;
+  /** Which router's line is preferred (the planner's settings, see ROUTER_BONUS). */
+  routing?: RoutingPreference;
   /** "Match my training": the coach's next session the route is for; `distanceKm` then comes from it. */
   training?: TrainingTarget | null;
 }
@@ -210,6 +214,20 @@ const PASS_SEGMENT_END_M = 200;
 const SEGMENT_VALUE = 1.5;
 const OTHER_SPORT_VALUE = 0.75;
 const POPULAR_BONUS = 0.25;
+/**
+ * Which router's line is preferred, the planner's setting. `garmin` is the default since 12 Dec
+ * 2026 (the athlete: "Garmin is better at finding routes, Komoot is for the highlights"):
+ * Komoot's line takes a stretch only when it passes about one well-placed highlight more than
+ * Garmin's (a lone one is worth 0.25-1, one in a cluster up to 1.5), or for gravel some 1.5 km
+ * more unpaved, after its extra kilometres are paid for. `komoot` is the mirror image. `both`
+ * is how it was before: the better line wins, popularity (POPULAR_BONUS) only breaks a tie.
+ * The stops are highlights either way: every line passes them.
+ */
+export type RoutingPreference = 'garmin' | 'both' | 'komoot';
+const ROUTING_PREFERENCES: ReadonlyArray<RoutingPreference> = ['garmin', 'both', 'komoot'];
+export const DEFAULT_ROUTING: RoutingPreference = 'garmin';
+/** Garmin's line's bonus per stretch in crossReference(), per preference. */
+const ROUTER_BONUS: Record<RoutingPreference, number> = { garmin: 1.0, both: POPULAR_BONUS, komoot: -1.0 };
 const EXTRA_KM_COST = 0.1;
 /**
  * The bike type's say in the same comparison, per kilometre of unpaved riding (gravel or
@@ -854,7 +872,7 @@ const storedHighlightsAlong = (line: LineIndex, highlights: RouteHighlight[]): R
 const unpavedKmOf = (tour: RoutedTour): number => {
   let km = 0;
   for (let i = 0; tour.surfaceAt && i < tour.coords.length - 1; i++) {
-    if (tour.surfaceAt[i] === 'gravel' || tour.surfaceAt[i] === 'trail') km += distanceKm(tour.coords[i], tour.coords[i + 1]);
+    if (isUnpavedSurface(tour.surfaceAt[i])) km += distanceKm(tour.coords[i], tour.coords[i + 1]);
   }
   return km;
 };
@@ -1084,7 +1102,8 @@ const waypointIndices = (coords: LatLng[], points: LatLng[]): number[] => {
 /**
  * One line out of two: Garmin's popularity routing and Komoot's routing through the same
  * points, compared stretch by stretch (a stretch runs from one stop to the next). The variant
- * that passes more highlights is kept; with nothing between them the popular one is. The two
+ * that passes more highlights is kept; with nothing between them the popular one is
+ * (`garminBonus`, ROUTER_BONUS: more for "prefer Garmin", negative for "prefer Komoot"). The two
  * can only be swapped at a stop where they actually meet, so the result is always a line that
  * can be ridden; which variant each stretch gets is settled over the whole loop at once.
  *
@@ -1094,7 +1113,7 @@ const waypointIndices = (coords: LatLng[], points: LatLng[]): number[] => {
  */
 const crossReference = (
   garmin: RoutedTour | null, komoots: RoutedTour[], points: LatLng[], pool: Highlight[], type: RouteType, avoid: RiddenIndex | null,
-  unpavedKmValue = UNPAVED_KM_VALUE[type]
+  unpavedKmValue = UNPAVED_KM_VALUE[type], garminBonus = POPULAR_BONUS
 ): RoutedTour => {
   const ownSport = ROUTE_TYPES[type].highlightSports[0];
   const legs = points.length - 1;
@@ -1113,7 +1132,7 @@ const crossReference = (
       km.push(((k === legs - 1 ? line.along[line.along.length - 1] : to) - from) / 1000);
       let unpaved = 0;
       for (let i = at[k]; tour.surfaceAt && i < at[k + 1]; i++) {
-        if (tour.surfaceAt[i] === 'gravel' || tour.surfaceAt[i] === 'trail') unpaved += (line.along[i + 1] - line.along[i]) / 1000;
+        if (isUnpavedSurface(tour.surfaceAt[i])) unpaved += (line.along[i + 1] - line.along[i]) / 1000;
       }
       unpavedKm += unpaved;
       value.push(
@@ -1166,7 +1185,7 @@ const crossReference = (
 
   const score = (v: number, leg: number): number => {
     const shorter = Math.min(...variants.map(x => x.km[leg]));
-    return variants[v].value[leg] - EXTRA_KM_COST * (variants[v].km[leg] - shorter) + (isGarmin(v) ? POPULAR_BONUS : 0);
+    return variants[v].value[leg] - EXTRA_KM_COST * (variants[v].km[leg] - shorter) + (isGarmin(v) ? garminBonus : 0);
   };
   // best[leg][v]: the best total up to and including this stretch when it is drawn by v. Two
   // lines can only be swapped at a stop where they meet.
@@ -1593,8 +1612,8 @@ const keptIndices = (tour: RoutedTour): Uint8Array => {
 };
 
 /** The surface groups as stored in `surfaceLine`, one letter per point. */
-const SURFACE_LETTER: Record<SurfaceGroup, string> = { paved: 'p', cobbles: 'c', gravel: 'g', trail: 't', unknown: 'u' };
-const LETTER_SURFACE: Record<string, SurfaceGroup> = { p: 'paved', c: 'cobbles', g: 'gravel', t: 'trail', u: 'unknown' };
+const SURFACE_LETTER: Record<SurfaceGroup, string> = { paved: 'p', cobbles: 'c', gravel: 'g', trail: 't', single: 's', unknown: 'u' };
+const LETTER_SURFACE: Record<string, SurfaceGroup> = { p: 'paved', c: 'cobbles', g: 'gravel', t: 'trail', s: 'single', u: 'unknown' };
 
 /** A stored surface line back to one group per point; all unknown when there is none. */
 const surfacesOfLine = (line: string | null, count: number): SurfaceGroup[] =>
@@ -2149,6 +2168,8 @@ export interface RouteForm {
   matchTraining: boolean;
   /** "Spread over directions": variety comes before the wishes (see RouteRequest.spread). */
   spread: boolean;
+  /** Which router's line is preferred (see RoutingPreference). */
+  routing: RoutingPreference;
   /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
   staleMonths: number;
 }
@@ -2178,6 +2199,10 @@ export const sanitizeMapLayers = (raw: any): RouteMapLayers => ({
   highlights: raw?.highlights !== false
 });
 
+/** A stored or posted routing preference; anything else is the default. */
+const sanitizeRouting = (raw: unknown): RoutingPreference =>
+  ROUTING_PREFERENCES.includes(raw as RoutingPreference) ? raw as RoutingPreference : DEFAULT_ROUTING;
+
 const isCoord = (lat: unknown, lng: unknown): boolean =>
   typeof lat === 'number' && typeof lng === 'number' && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 
@@ -2202,6 +2227,7 @@ export const sanitizeForm = (raw: any): RouteForm | null => {
     effort: EFFORT_LEVELS.includes(raw?.effort) ? raw.effort : null,
     matchTraining: raw?.matchTraining === true,
     spread: raw?.spread === true,
+    routing: sanitizeRouting(raw?.routing),
     staleMonths: Number.isInteger(raw?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, raw.staleMonths)) : DEFAULT_STALE_MONTHS
   };
 };
@@ -2221,6 +2247,9 @@ export const getRoutePrefs = (): RoutePrefs => {
 };
 
 const saveRoutePrefs = (prefs: RoutePrefs): void => setSetting('route_prefs', JSON.stringify(prefs));
+
+/** The routing preference as last saved, for the paths that carry no form: rework, edits, reverse. */
+const routingPref = (): RoutingPreference => getRoutePrefs().form?.routing ?? DEFAULT_ROUTING;
 
 /** Remember the form as the athlete left it: bike type, distance, number of routes, adventure. */
 export const setRouteForm = (form: RouteForm): RoutePrefs => {
@@ -2264,7 +2293,8 @@ export const parseRouteRequest = (body: any): RouteRequest => {
   return {
     start, type: body.type, distanceKm: training ? training.km : Math.round(km),
     count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true, training,
-    spread: body?.spread === true
+    spread: body?.spread === true,
+    routing: ROUTING_PREFERENCES.includes(body?.routing) ? body.routing : routingPref()
   };
 };
 
@@ -2396,7 +2426,7 @@ const surfaceShares = (tour: RoutedTour): RoutedTour['surfaces'] => {
   let total = 0;
   for (let i = 0; tour.surfaceAt && i < tour.coords.length - 1; i++) {
     const km = distanceKm(tour.coords[i], tour.coords[i + 1]);
-    shares[tour.surfaceAt[i] ?? 'unknown'] += km;
+    shares[shareGroupOf(tour.surfaceAt[i] ?? 'unknown')] += km;
     total += km;
   }
   if (total <= 0) return { ...shares, unknown: 1 };
@@ -2767,7 +2797,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
     }
     if (komootLines.length === 0) throw (komoot as PromiseRejectedResult).reason;
     if (!garminLine && komootLines.length === 1) return { ...komootLines[0], garminShare: 0 };
-    return crossReference(garminLine, komootLines, points, pool, req.type, avoid, tilt.unpavedKm);
+    return crossReference(garminLine, komootLines, points, pool, req.type, avoid, tilt.unpavedKm, ROUTER_BONUS[req.routing ?? DEFAULT_ROUTING]);
   };
   const route = routerFor(tilt);
   // Altitude and surface for a line Garmin drew all or part of. A mixed line that Garmin
@@ -2783,7 +2813,9 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
     return { ...finished, surfaces: surfaceShares(finished) };
   };
 
-  return { config, ownSport, reachM, pool, known, avoid, measured, candidates, garminAtStart, route, routerFor, finish };
+  /** Whether Komoot is still worth asking in this generation (checkSurface() skips it otherwise). */
+  const komootOk = () => komootUp;
+  return { config, ownSport, reachM, pool, known, avoid, measured, candidates, garminAtStart, route, routerFor, finish, komootOk };
 };
 
 /** A measured, named loop as the row that stores it. */
@@ -2807,6 +2839,7 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   start: req.start,
   geometry,
   surfaceLine,
+  surfaceChecked: !!d.tour.surfaceChecked && !!surfaceLine,
   highlights: d.highlights,
   surfaces: d.tour.surfaces.unknown > 0.5 ? null : d.tour.surfaces,
   highlightCount: d.highlights.length,
@@ -2819,7 +2852,7 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
 
 const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   const startedAt = Date.now();
-  const { config, ownSport, reachM: _reachM, pool, avoid, measured, candidates, garminAtStart, route, routerFor, finish } =
+  const { config, ownSport, reachM: _reachM, pool, avoid, measured, candidates, garminAtStart, route, routerFor, finish, komootOk } =
     await prepare(req, trainingTilt(req));
 
   // Started now, so Garmin's loops arrive while the AI is still thinking.
@@ -2933,7 +2966,8 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
             : await offTheAsphalt(req.start,
               await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
               pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
-          const tour = await finish(fitted.tour);
+          // Komoot's surface for the whole line before it is shown, so it arrives with its singletrack.
+          const tour = await checkSurface(req.type, await finish(fitted.tour), komootOk);
           built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours], aiFallback }, tour, fitted };
           // Shown straight away, with a name written in code until the AI names the batch.
           const draft = built[i]!.draft;
@@ -3011,15 +3045,21 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     // wished place is shown.
     if (wishIds.size > 0 && !req.spread && !followsWish(loop)) continue;
     // The round-trip answer carries altitude but no surface; that takes one more call.
-    const tour = await finishGarminTour(loop.tour);
+    let tour = await finishGarminTour(loop.tour);
     checked++;
-    const unpaved = unpavedShare(tour);
     // A gravel or mtb loop whose surface Garmin could not tell is left out too: popular with
-    // gravel riders is often asphalt, and nothing here could show it is not.
-    if (MIN_UNPAVED_SHARE[req.type] > 0 && (unpaved === null || unpaved < MIN_UNPAVED_SHARE[req.type])) {
-      logger.info(`[Routes] Garmin loop of ${loop.km.toFixed(1)} km left out: ${unpaved === null ? 'surface unknown' : `${Math.round(unpaved * 100)}% unpaved is too little`} for ${config.label}`);
-      continue;
-    }
+    // gravel riders is often asphalt, and nothing here could show it is not. Tested on Garmin's
+    // surface first (no Komoot call for a loop that fails it anyway), then again on Komoot's,
+    // which is what the card shows: Komoot may see less unpaved than Garmin does.
+    const tooPaved = (t: RoutedTour, by: string): boolean => {
+      const unpaved = unpavedShare(t);
+      if (MIN_UNPAVED_SHARE[req.type] <= 0 || (unpaved !== null && unpaved >= MIN_UNPAVED_SHARE[req.type])) return false;
+      logger.info(`[Routes] Garmin loop of ${loop.km.toFixed(1)} km left out: ${unpaved === null ? 'surface unknown' : `${Math.round(unpaved * 100)}% unpaved by ${by} is too little`} for ${config.label}`);
+      return true;
+    };
+    if (tooPaved(tour, 'Garmin')) continue;
+    tour = await checkSurface(req.type, tour, komootOk);
+    if (tour.surfaceChecked && tooPaved(tour, 'Komoot')) continue;
     drafts.push({ ...loop, tour: { ...tour, garminShare: 1 } });
     shown++;
   }
@@ -3224,6 +3264,7 @@ const spliceTour = (tour: RoutedTour, iA: number, iB: number, stretch: RoutedTou
     elevationUp: !komootOnly ? 0 : before.up > 0 ? tour.elevationUp * (after.up / before.up) : after.up,
     elevationDown: !komootOnly ? 0 : before.down > 0 ? tour.elevationDown * (after.down / before.down) : after.down,
     router: komootOnly ? 'komoot' : 'mixed',
+    surfaceChecked: !!tour.surfaceChecked && !!stretch.surfaceChecked,
     garminShare: Math.round(((garminShareOf(tour) * keptKm + garminShareOf(stretch) * stretchKm) / Math.max(newKm, 0.001)) * 100) / 100,
     // What finish() falls back on when Garmin cannot give the mixed line its altitude: it must be
     // this line, or the route would quietly go back to the old one while listing the new stops.
@@ -3520,7 +3561,7 @@ const runRework = async (
     start: { lat: original.start.lat, lng: original.start.lng, label: original.start.label },
     type: original.type,
     distanceKm: Math.round(Math.max(MIN_DISTANCE_KM, Math.min(MAX_DISTANCE_KM, baseKm * tilt.distanceScale))),
-    count: 1, wishes: null, adventure
+    count: 1, wishes: null, adventure, routing: routingPref()
   };
   // A route made for a session stays made for it. While that session is still to ride, the
   // rework is held against it (ranking, the AI's TRAINING line); the athlete's adjustment keeps
@@ -3531,7 +3572,7 @@ const runRework = async (
   }
   const startedAt = Date.now();
   const prepared = await prepare(req, tilt, id);
-  const { ownSport, avoid, measured, routerFor, finish } = prepared;
+  const { ownSport, avoid, measured, routerFor, finish, komootOk } = prepared;
   let { pool, candidates, route } = prepared;
 
   // Custom: the AI reads the wish and picks the knobs; from here on it is an ordinary rework.
@@ -3630,7 +3671,7 @@ const runRework = async (
     : await offTheAsphalt(req.start,
       await roughen(req.start, settled, pool, req.distanceKm, req.type, ownSport, routerFor(tiltFor(req.type, 'unpaved'))),
       pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
-  const tour = await finish(fitted.tour);
+  const tour = await checkSurface(req.type, await finish(fitted.tour), komootOk);
   // The new line is the planner's own, whoever drew the original: a Garmin loop or an imported
   // route reworked is a highlight route (stops chosen in code), not Garmin's loop or "Imported
   // from Garmin / a GPX file", which the card would say. An AI route stays one: its stops were the AI's.
@@ -3686,7 +3727,7 @@ const lineOf = (route: PlannedRoute): LineVersion => ({
   surfaces: route.surfaces, highlights: route.highlights, highlightCount: route.highlightCount,
   highlightsPer10Km: route.highlightsPer10Km, garminCourseId: route.garminCourseId, garminSyncedAt: route.garminSyncedAt,
   newShare: route.newShare, waypoints: route.waypoints ?? [], surfaceLine: route.surfaceLine,
-  router: route.router, garminShare: route.garminShare
+  surfaceChecked: route.surfaceChecked, router: route.router, garminShare: route.garminShare
 });
 
 /**
@@ -3715,34 +3756,39 @@ export const editState = (id: number): { canUndo: boolean; canRedo: boolean } =>
 export const forgetRouteEdit = (id: number): void => { editHistory.delete(id); waypointCache.delete(id); };
 
 /**
- * Komoot's line for the bike type through the points, with Garmin's popularity routing when Komoot
- * fails. With `fixedEnds` the line is spliced between two points of a kept line, so it must start
- * and end on them (endsMeet()): a router that snapped either end to another road would leave a
- * straight jump between the kept line and the new stretch. Garmin is then asked too (a line Garmin
- * drew may run where Komoot's profile will not go), and a RouteError says so when neither meets.
+ * One router's line for the bike type through the points, the other's when the first fails:
+ * Garmin's popularity routing first when Garmin is preferred (the default), Komoot's first
+ * otherwise ("both" too: that is how edits always worked). With `fixedEnds` the line is spliced between two points of a kept line, so
+ * it must start and end on them (endsMeet()): a router that snapped either end to another road
+ * would leave a straight jump between the kept line and the new stretch. The other router is
+ * then asked too (one may run where the other will not go), and a RouteError says so when
+ * neither meets. Without a Garmin session Komoot draws it alone.
  */
-const routeStretch = async (type: RouteType, points: LatLng[], fixedEnds = false): Promise<RoutedTour> => {
+const routeStretch = async (type: RouteType, points: LatLng[], fixedEnds = false, routing = routingPref()): Promise<RoutedTour> => {
   const first = points[0];
   const last = points[points.length - 1];
-  let komootErr: any = null;
-  try {
-    const komoot = await routeThrough(ROUTE_TYPES[type].komootSport, points);
-    if (!fixedEnds || endsMeet(komoot, first, last)) return komoot;
-    logger.warn('[Routes] Edit: Komoot\'s stretch does not start or end on the line, trying Garmin');
-  } catch (err: any) {
-    komootErr = err;
-    logger.warn(`[Routes] Edit: Komoot did not route (${err.message}), trying Garmin`);
+  const garminUp = await garminRoutingAvailable();
+  const komoot = { name: 'Komoot', draw: () => routeThrough(ROUTE_TYPES[type].komootSport, points) };
+  const garmin = { name: 'Garmin', draw: async () => finishGarminTour(await garminRouteThrough(type, points)) };
+  const order = !garminUp ? [komoot] : routing === 'garmin' ? [garmin, komoot] : [komoot, garmin];
+  let firstErr: any = null;
+  let missed = false;
+  for (const [i, router] of order.entries()) {
+    const next = order[i + 1] ? `, trying ${order[i + 1].name}` : '';
+    try {
+      const tour = await router.draw();
+      // Komoot's surface for a stretch Garmin drew, so the edited line keeps its singletrack.
+      if (!fixedEnds || endsMeet(tour, first, last)) return checkSurface(type, tour);
+      missed = true;
+      logger.warn(`[Routes] Edit: ${router.name}'s stretch does not start or end on the line${next}`);
+    } catch (err: any) {
+      firstErr ??= err;
+      logger.warn(`[Routes] Edit: ${router.name} did not route (${err.message})${next}`);
+    }
   }
-  if (!(await garminRoutingAvailable())) {
-    if (komootErr) throw komootErr;
-  } else {
-    const garmin = await finishGarminTour(await garminRouteThrough(type, points)).catch((err: any) => {
-      if (komootErr) throw komootErr;
-      logger.warn(`[Routes] Edit: Garmin did not route either (${err.message})`);
-      return null;
-    });
-    if (garmin && (!fixedEnds || endsMeet(garmin, first, last))) return garmin;
-  }
+  // Every router failed outright: the first one's error says why. One that routed but missed the
+  // line: the athlete can place the point differently.
+  if (!missed) throw firstErr;
   throw new RouteError(422, 'The new stretch could not be joined to the route on a road you can ride here. Try placing the point a little differently.');
 };
 
@@ -3934,7 +3980,9 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
     // The dropped point as the line passes it: off the road it would hang beside the line as
     // a handle, as Garmin's editor never shows one.
     waypoints: newVia.map(v => roundPoint(to && v === to ? droppedOnLine! : v)),
-    surfaceLine
+    surfaceLine,
+    // Still Komoot's throughout only when it was and Komoot drew the new stretch too.
+    surfaceChecked: !!original.surfaceChecked && !!stretch.surfaceChecked
   };
   const history = historyOf(id);
   history.undo.push(lineOf(original));
@@ -4070,6 +4118,7 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
     newShare: editedNewShare(original, newCoords),
     waypoints: vias.map(roundPoint),
     surfaceLine: simplified.surfaceLine,
+    surfaceChecked: !!tour.surfaceChecked,
     // The whole line was drawn again, by whoever routed it now.
     router: tour.router,
     garminShare: tour.garminShare ?? (tour.router === 'garmin' ? 1 : 0)
@@ -4103,9 +4152,11 @@ const SURFACE_MIN_COVERAGE = 0.6;
 /**
  * Komoot's surface per point for a stored line: the line is routed again through a point every
  * 500 m with the bike type's profile, and each stored point takes the surface of the stretch
- * Komoot passes it on. Null when Komoot fails or takes other roads for much of it.
+ * Komoot passes it on. 'off' when Komoot takes other roads for much of it (asking again gives
+ * the same answer), null when Komoot failed (worth asking again later). Quick requests: one
+ * attempt each, short timeout.
  */
-const komootSurfaceFor = async (type: RouteType, coords: RoutePoint[]): Promise<SurfaceGroup[] | null> => {
+const komootSurfaceFor = async (type: RouteType, coords: RoutePoint[]): Promise<SurfaceGroup[] | 'off' | null> => {
   const line = indexLine(coords);
   const total = line.along[line.along.length - 1];
   const samples: LatLng[] = [];
@@ -4115,7 +4166,7 @@ const komootSurfaceFor = async (type: RouteType, coords: RoutePoint[]): Promise<
   for (let i = 0; i < samples.length - 1; i += SURFACE_CHUNK_POINTS - 1) {
     const chunk = samples.slice(i, i + SURFACE_CHUNK_POINTS);
     if (chunk.length < 2) break;
-    const piece = await routeThrough(ROUTE_TYPES[type].komootSport, chunk).catch(() => null);
+    const piece = await routeThrough(ROUTE_TYPES[type].komootSport, chunk, { quick: true }).catch(() => null);
     if (!piece?.surfaceAt) return null;
     pieces.push(piece);
   }
@@ -4159,7 +4210,7 @@ const komootSurfaceFor = async (type: RouteType, coords: RoutePoint[]): Promise<
   });
   const coverage = matched / coords.length;
   logger.info(`[Routes] Surface: Komoot followed ${Math.round(coverage * 100)}% of the line${coverage < SURFACE_MIN_COVERAGE ? ', not used' : ''}`);
-  if (coverage < SURFACE_MIN_COVERAGE) return null;
+  if (coverage < SURFACE_MIN_COVERAGE) return 'off';
   return out;
 };
 
@@ -4169,18 +4220,37 @@ const sharesOfLine = (coords: LatLng[], groups: SurfaceGroup[]): SurfaceShares =
   let total = 0;
   for (let i = 0; i < coords.length - 1; i++) {
     const km = distanceKm(coords[i], coords[i + 1]);
-    shares[groups[i] ?? 'unknown'] += km;
+    shares[shareGroupOf(groups[i] ?? 'unknown')] += km;
     total += km;
   }
-  (Object.keys(shares) as SurfaceGroup[]).forEach(k => { shares[k] = total > 0 ? Math.round((shares[k] / total) * 1000) / 1000 : 0; });
+  (Object.keys(shares) as ShareGroup[]).forEach(k => { shares[k] = total > 0 ? Math.round((shares[k] / total) * 1000) / 1000 : 0; });
   return shares;
 };
 
 /**
- * Whether a route needs its surface per point filled in: it has none, or mostly unknown, or only
- * paved / unpaved while its shares (measured when it was made) know cobbles or gravel.
+ * A line with Komoot's surface throughout, way types (singletrack) included: Komoot follows it
+ * (komootSurfaceFor()) and its surface is taken wherever it passes; elsewhere the line keeps its
+ * own (Garmin's paved / unpaved). Done before a line is shown or stored (generation, rework, an
+ * edit's stretch, reverse, import), so the map never draws it coarse first and then changes.
+ * A line Komoot does not follow comes back as it was, marked checked (asking again gives the same
+ * answer); when Komoot failed, or `komootOk` says this generation has given up on it, it comes
+ * back unchecked and is filled later (backfillSurfaces(), or when opened).
  */
-const surfaceNeedsFill = (route: PlannedRoute): boolean => {
+const checkSurface = async (type: RouteType, tour: RoutedTour, komootOk: () => boolean = () => true): Promise<RoutedTour> => {
+  if (tour.surfaceChecked || !komootOk()) return tour;
+  const komoot = await komootSurfaceFor(type, tour.coords).catch(() => null);
+  if (komoot === 'off') return { ...tour, surfaceChecked: true };
+  if (!komoot) return tour;
+  const own = tour.surfaceAt?.length === tour.coords.length ? tour.surfaceAt : null;
+  const checked: RoutedTour = { ...tour, surfaceAt: komoot.map((g, i) => (g === 'unknown' ? own?.[i] ?? 'unknown' : g)), surfaceChecked: true };
+  return { ...checked, surfaces: surfaceShares(checked) };
+};
+
+/**
+ * Whether a route's surface per point is too coarse to show: it has none, or mostly unknown, or
+ * only paved / unpaved while its shares (measured when it was made) know cobbles or gravel.
+ */
+const surfaceTooCoarse = (route: PlannedRoute): boolean => {
   const line = route.surfaceLine;
   if (!line) return true;
   const unknown = [...line].filter(ch => ch === 'u').length;
@@ -4190,40 +4260,106 @@ const surfaceNeedsFill = (route: PlannedRoute): boolean => {
 };
 
 /**
- * Fills in the surface per point of a stored route that has none (routes made before it was kept,
- * or edited since by a router that gave none): Komoot following the line, the same detail a
- * generated route gets; Garmin's paved / unpaved for the line itself when Komoot cannot follow
- * it. The route's surface shares are measured again from the result, so the card and the strip
- * under the profile always agree. Not an edit: no history, the Garmin course link stays.
+ * Whether a route's surface per point is worth filling in: too coarse, or Komoot not yet asked
+ * for the whole line (`surfaceChecked`), which is what tells singletrack: a line Garmin drew (part
+ * of), an import, an edit Garmin routed, or a route made before singletrack was kept.
+ */
+const surfaceNeedsFill = (route: PlannedRoute): boolean => surfaceTooCoarse(route) || !route.surfaceChecked;
+
+/** The same line, point for point: what a fill read is still what is stored. */
+const sameGeometry = (a: PlannedRoute['geometry'], b: PlannedRoute['geometry']): boolean =>
+  a.length === b.length && a.every((p, i) => p[0] === b[i][0] && p[1] === b[i][1]);
+
+/**
+ * Fills in the surface per point of a stored route: Komoot following the line, the same detail
+ * (way types, so singletrack, included) a line Komoot drew gets. Where Komoot passes a point by
+ * on another road, the letter the route already had is kept, else Garmin's paved / unpaved; when
+ * Komoot does not follow it at all, Garmin's for the line itself, but only for a route whose own
+ * is too coarse to show (a better one is never replaced by Garmin's two kinds). The route's
+ * surface shares are measured again from the result, so the card and the strip under the profile
+ * always agree. Not an edit: no history, the Garmin course link stays. Written only when the
+ * stored line is still the one that was followed (an edit or reverse may land during the calls).
  */
 export const fillSurfaceLine = async (id: number): Promise<PlannedRoute> => {
   const route = getPlannedRoute(id);
   if (!route) throw new RouteError(404, 'Route not found.');
   if (!surfaceNeedsFill(route)) return withEstimates(route);
   const coords = route.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
-  let groups = await komootSurfaceFor(route.type, coords);
-  if (groups && groups.some(g => g === 'unknown') && await garminRoutingAvailable()) {
-    // Komoot passed a few points by on another road: Garmin says paved or unpaved for those.
+  const own = surfacesOfLine(route.surfaceLine, coords.length);
+  const komoot = await komootSurfaceFor(route.type, coords);
+  const garminFor = async (): Promise<SurfaceGroup[] | null> => {
+    if (!(await garminRoutingAvailable())) return null;
     const garmin = await withGarminSurface({
       distanceM: route.distanceKm * 1000, durationS: 0, elevationUp: 0, elevationDown: 0,
       coords, surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: route.router
     });
-    if (garmin.surfaceAt?.length === coords.length) groups = groups.map((g, i) => (g === 'unknown' ? garmin.surfaceAt![i] : g));
-  }
-  if (!groups) {
+    return garmin.surfaceAt?.length === coords.length ? garmin.surfaceAt : null;
+  };
+  /** Still the line that was followed? Checked right before a write, with no await in between. */
+  const unchanged = (): boolean => {
+    const now = getPlannedRoute(id);
+    if (now && sameGeometry(now.geometry, route.geometry)) return true;
+    logger.info(`[Routes] Surface of route ${id} not written: the line changed meanwhile`);
+    return false;
+  };
+  let groups: SurfaceGroup[];
+  if (Array.isArray(komoot)) {
+    groups = komoot.map((g, i) => (g === 'unknown' ? own[i] : g));
+    if (groups.some(g => g === 'unknown')) {
+      // Komoot passed a few points by on another road the route had no surface for either.
+      const garmin = await garminFor();
+      if (garmin) groups = groups.map((g, i) => (g === 'unknown' ? garmin[i] : g));
+    }
+  } else {
+    // Komoot does not follow this line: asking again gives the same answer, so it is marked
+    // checked. A failure is not: it is asked again later.
+    if (!surfaceTooCoarse(route)) {
+      if (komoot === 'off' && unchanged()) markRouteSurfaceChecked(id);
+      return withEstimates(getPlannedRoute(id) ?? route);
+    }
     if (!(await garminRoutingAvailable())) throw new RouteError(503, 'The surface could not be looked up right now.');
-    const garmin = await withGarminSurface({
-      distanceM: route.distanceKm * 1000, durationS: 0, elevationUp: 0, elevationDown: 0,
-      coords, surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: route.router
-    });
-    if (!garmin.surfaceAt || garmin.surfaceAt.length !== coords.length) throw new RouteError(502, 'The surface could not be looked up right now.');
-    groups = garmin.surfaceAt;
+    const garmin = await garminFor();
+    if (!garmin) throw new RouteError(502, 'The surface could not be looked up right now.');
+    groups = garmin;
   }
   const line = encodeSurfaceLine(groups);
-  if (line) setRouteSurfaceLine(id, line, sharesOfLine(coords, groups));
+  if (unchanged()) {
+    if (line) setRouteSurfaceLine(id, line, sharesOfLine(coords, groups), komoot !== null);
+    else if (komoot !== null) markRouteSurfaceChecked(id);
+  }
   const stored = getPlannedRoute(id);
   if (!stored) throw new RouteError(404, 'Route not found.');
   return withEstimates(stored);
+};
+
+let backfill: Promise<void> | null = null;
+/** When the backfill last tried a route (ms), so a Komoot or Garmin failure is not retried on every open. */
+const backfillTried = new Map<number, number>();
+const BACKFILL_RETRY_MS = 6 * 60 * 60 * 1000;
+/**
+ * Fills in, one route at a time, the surface of every stored route that is not yet Komoot's
+ * throughout (surfaceNeedsFill()): routes made before singletrack was kept, or whose check
+ * failed. Started at startup and when the planner opens, so a route opened later is already
+ * complete and its line does not change colour on screen. Single-flight; a route is tried at
+ * most once per BACKFILL_RETRY_MS, and one being edited or sent is left for the next run.
+ */
+export const backfillSurfaces = (): Promise<void> => {
+  if (backfill) return backfill;
+  backfill = (async () => {
+    const now = Date.now();
+    const todo = [...getPlannedRoutes('saved'), ...getPlannedRoutes('suggested')]
+      .filter(r => surfaceNeedsFill(r) && now - (backfillTried.get(r.id) ?? 0) > BACKFILL_RETRY_MS);
+    if (todo.length === 0) return;
+    logger.info(`[Routes] Surface: checking ${todo.length} stored route(s) for singletrack`);
+    for (const route of todo) {
+      // A generation or an edit owns the routes meanwhile; the next run picks the rest up.
+      if (inFlight) break;
+      if (isRouteBusy(route.id)) continue;
+      backfillTried.set(route.id, Date.now());
+      await fillSurfaceLine(route.id).catch((err: any) => logger.warn(`[Routes] Surface of route ${route.id} not filled: ${err.message}`));
+    }
+  })().finally(() => { backfill = null; });
+  return backfill;
 };
 
 /** Dates of a highlight are asked again after this long. */
@@ -4391,6 +4527,7 @@ const importLine = async (
     surfaces: { paved: 0, cobbles: 0, gravel: 0, trail: 0, unknown: 1 }, router: 'komoot'
   };
   if (await garminRoutingAvailable()) tour = await withGarminSurface(tour);
+  tour = await checkSurface(meta.type, tour);
   const { geometry, surfaceLine } = simplifyWithSurface(tour);
   const stored = geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   const climb = climbOf(stored);
@@ -4425,6 +4562,7 @@ const importLine = async (
     start: { ...start, label },
     geometry,
     surfaceLine,
+    surfaceChecked: !!tour.surfaceChecked,
     highlights,
     surfaces: tour.surfaces.unknown > 0.5 ? null : tour.surfaces,
     highlightCount: highlights.length,

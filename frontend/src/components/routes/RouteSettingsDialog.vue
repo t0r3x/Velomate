@@ -44,6 +44,18 @@
             </span>
           </div>
 
+          <!-- Which router's line is preferred where Garmin's and Komoot's differ. -->
+          <div class="rp-settings-field">
+            <span id="rp-routing-label" class="rp-check-title">Roads between the highlights</span>
+            <div class="rp-seg" role="radiogroup" aria-labelledby="rp-routing-label">
+              <button
+                v-for="r in ROUTING" :key="r.id" type="button" role="radio" :aria-checked="store.routing === r.id"
+                class="rp-seg-btn" :class="{ 'is-active': store.routing === r.id }" @click="store.routing = r.id"
+              >{{ r.label }}</button>
+            </div>
+            <p class="rp-check-hint">{{ ROUTING.find(r => r.id === store.routing)?.hint }}</p>
+          </div>
+
           <label class="rp-check">
             <input v-model="store.spread" type="checkbox" />
             <span class="rp-check-text">
@@ -78,10 +90,30 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import { useRoutesStore } from '@/stores/routes.store'
+import type { RoutingPreference } from '@/types'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const store = useRoutesStore()
+
+/**
+ * Komoot's highlights choose where a route goes either way; this is about the roads in between.
+ * The hint of the chosen one is shown, since it also covers editing and reversing a saved route.
+ */
+const ROUTING: Array<{ id: RoutingPreference; label: string; hint: string }> = [
+  {
+    id: 'garmin', label: 'Prefer Garmin',
+    hint: 'Garmin\'s popular roads take you from highlight to highlight. Komoot\'s line is only used where it passes clearly more highlights (or, off-road, clearly more unpaved). Editing a saved route asks Garmin first.'
+  },
+  {
+    id: 'komoot', label: 'Prefer Komoot',
+    hint: 'Komoot\'s roads take you from highlight to highlight. Garmin\'s line is only used where it passes clearly more highlights (or, off-road, clearly more unpaved). Editing a saved route asks Komoot first.'
+  },
+  {
+    id: 'both', label: 'Both',
+    hint: 'Garmin and Komoot both draw every stretch, and the one that passes more highlights (or, off-road, more unpaved) is used. Garmin\'s only wins a tie. Editing a saved route asks Komoot first.'
+  }
+]
 
 /** Whole months, 1-60 (what the backend keeps); anything else falls back to the value it had. */
 function setStale(e: Event) {
@@ -131,6 +163,8 @@ watch(() => props.open, async open => {
 .confirm-actions { display: flex; gap: 0.5rem; justify-content: flex-end; }
 .rp-settings-field { display: flex; flex-direction: column; gap: 0.35rem; }
 .rp-settings-field .rp-check-hint { margin: 0 0 0.25rem; }
+/* Three choices in a 400px dialog: less side padding than the form's bike types. */
+.rp-settings-field .rp-seg-btn { padding: 0.5rem 0.5rem; white-space: nowrap; }
 .rp-settings-months { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--text-secondary); }
 .rp-settings-months .rp-input { width: 4.5rem; }
 .confirm-fade-enter-active, .confirm-fade-leave-active { transition: opacity 0.18s ease; }

@@ -421,21 +421,23 @@ function highlightPopup(h: RouteHighlight, beside = false): HTMLElement {
 }
 
 /**
- * The selected line in runs of paved and unpaved, by its surface per point (`surfaceLine`: g
- * gravel and t unpaved count as unpaved). Neighbouring runs share their end point, so the line
- * has no gaps. Without a surface per point it is one paved run.
+ * The selected line in runs of one surface, by its surface per point (`surfaceLine`: p paved,
+ * c cobbles, g gravel, t unpaved, s singletrack, u unknown). Each run is drawn in that surface's
+ * colour and pattern (`.is-surf-<letter>`, the same colours as the legend). Neighbouring runs
+ * share their end point, so the line has no gaps. Without a surface per point it is one run drawn
+ * like paved (code p): dimmed as unknown, the selected route looked unselected.
  */
-function surfaceRuns(route: PlannedRoute): Array<{ unpaved: boolean; points: L.LatLngTuple[] }> {
+function surfaceRuns(route: PlannedRoute): Array<{ code: string; points: L.LatLngTuple[] }> {
   const g = route.geometry
   const line = route.surfaceLine
   const all = g.map(([lat, lng]) => [lat, lng] as L.LatLngTuple)
-  if (!line || line.length !== g.length) return [{ unpaved: false, points: all }]
-  const runs: Array<{ unpaved: boolean; points: L.LatLngTuple[] }> = []
+  if (!line || line.length !== g.length) return [{ code: 'p', points: all }]
+  const runs: Array<{ code: string; points: L.LatLngTuple[] }> = []
   for (let i = 0; i < g.length - 1; i++) {
-    const unpaved = line[i] === 'g' || line[i] === 't'
+    const code = 'pcgtsu'.includes(line[i]) ? line[i] : 'u'
     const last = runs[runs.length - 1]
-    if (last && last.unpaved === unpaved) last.points.push(all[i + 1])
-    else runs.push({ unpaved, points: [all[i], all[i + 1]] })
+    if (last && last.code === code) last.points.push(all[i + 1])
+    else runs.push({ code, points: [all[i], all[i + 1]] })
   }
   return runs
 }
@@ -499,12 +501,13 @@ function drawRoutes() {
   if (selected) {
     const line = selected.geometry.map(([lat, lng]) => [lat, lng] as L.LatLngTuple)
     L.polyline(line, { className: 'rp-line-casing', interactive: false, noClip: true }).addTo(routeLayer)
-    // Solid on paved, dashed on unpaved (gravel, sand, forest track): the casing under it stays
-    // whole, so the dashes read as one line with gaps rather than as pieces.
+    // A colour and pattern per surface (solid paved, dashed gravel and unpaved, dotted
+    // singletrack): the casing under it stays whole, so the dashes read as one line with gaps
+    // rather than as pieces.
     // Not clipped to the view: a clipped path is cut again after every pan, which restarted the
     // dash pattern (the dashes jumped) and left the line missing beyond the edge while dragging.
     for (const run of surfaceRuns(selected)) {
-      L.polyline(run.points, { className: run.unpaved ? 'rp-line is-selected is-unpaved' : 'rp-line is-selected', interactive: false, noClip: true }).addTo(routeLayer)
+      L.polyline(run.points, { className: `rp-line is-selected is-surf-${run.code}`, interactive: false, noClip: true }).addTo(routeLayer)
     }
     arrowsFor(selected).forEach(m => m.addTo(routeLayer))
     // Editing: a wide grab line on top, pressed and dragged to move the route.

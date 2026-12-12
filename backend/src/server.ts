@@ -1,5 +1,5 @@
 import express, { Request, Response } from 'express';
-import { linkRiddenRoutes } from './services/route.service';
+import { linkRiddenRoutes, backfillSurfaces } from './services/route.service';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -1854,4 +1854,7 @@ app.listen(PORT, BIND_HOST, () => {
     : `Plan: ${rec ? `${rec.workoutType} (${rec.loadAssessment?.fatigue} fatigue)` : 'none'}`;
   logger.info(`Gemini key: ${geminiKey ? maskKey(geminiKey) : 'not configured'} | Mode: ${freeMode ? 'free training' : 'weekly plan'} | Last generated: ${lastGen && lastGen !== '0' ? lastGen : 'never'} | ${output}`);
   logger.info('='.repeat(60));
+  // Stored routes whose surface is not complete yet (no singletrack) are finished in the
+  // background, a minute after startup so it stays out of the way of the first sync.
+  setTimeout(() => { void backfillSurfaces(); }, 60_000);
 });

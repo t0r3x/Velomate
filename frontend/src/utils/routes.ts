@@ -149,12 +149,16 @@ export const highlightAge = (d: HighlightDates | undefined, staleMonths = HIGHLI
   }
 }
 
-/** The surface groups of `surfaceLine`, in legend order, with their labels. */
+/**
+ * The surface groups of `surfaceLine`, in legend order, with their labels. Singletrack (Komoot's
+ * way type `trail`) is only known per point: in the stored shares it is part of Unpaved.
+ */
 export const SURFACE_LEGEND: Array<{ code: string; label: string }> = [
   { code: 'p', label: 'Paved' },
   { code: 'c', label: 'Cobbles' },
   { code: 'g', label: 'Gravel' },
   { code: 't', label: 'Unpaved' },
+  { code: 's', label: 'Singletrack' },
   { code: 'u', label: 'Unknown' }
 ]
 

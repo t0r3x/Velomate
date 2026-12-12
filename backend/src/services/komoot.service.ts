@@ -36,8 +36,18 @@ export interface Highlight {
   imageUrl: string | null;
 }
 
-export type SurfaceGroup = 'paved' | 'cobbles' | 'gravel' | 'trail' | 'unknown';
-export type SurfaceShares = Record<SurfaceGroup, number>;
+/**
+ * The surface of a stretch. `single` is singletrack (Komoot's way type `trail`, a narrow path),
+ * kept apart per point so the map can show it; in shares and everything computed from them it
+ * counts as `trail` (unpaved): see shareGroupOf().
+ */
+export type SurfaceGroup = 'paved' | 'cobbles' | 'gravel' | 'trail' | 'single' | 'unknown';
+/** The groups surface shares are kept in: singletrack is part of `trail`. */
+export type ShareGroup = Exclude<SurfaceGroup, 'single'>;
+export type SurfaceShares = Record<ShareGroup, number>;
+export const shareGroupOf = (g: SurfaceGroup): ShareGroup => (g === 'single' ? 'trail' : g);
+/** Gravel, unpaved and singletrack: what the bike type's unpaved share is made of. */
+export const isUnpavedSurface = (g: SurfaceGroup | undefined): boolean => g === 'gravel' || g === 'trail' || g === 'single';
 
 export interface RoutedTour {
   distanceM: number;
@@ -53,6 +63,11 @@ export interface RoutedTour {
   router: 'garmin' | 'komoot' | 'mixed';
   /** The surface of the stretch that starts at each point of `coords`, where the engine tells. */
   surfaceAt?: SurfaceGroup[];
+  /**
+   * Whether `surfaceAt` is Komoot's for the whole line, way types included (so singletrack is
+   * in it): a line Komoot drew, or one Komoot followed afterwards (checkSurface() in route.service).
+   */
+  surfaceChecked?: boolean;
   /** Share of the line's length (0..1) that Garmin's popularity routing drew. Absent means all or nothing, by `router`. */
   garminShare?: number;
   /** For a mixed line: Komoot's own complete route through the same points, kept for when Garmin cannot supply altitude. */
@@ -67,7 +82,7 @@ const http = axios.create({
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** GET/POST with two retries on a rate limit or a server-side error. Anything else throws at once. */
-const request = async <T = any>(label: string, config: Parameters<typeof http.request>[0]): Promise<{ data: T; headers: any }> => {
+const request = async <T = any>(label: string, config: Parameters<typeof http.request>[0], maxAttempts = 3): Promise<{ data: T; headers: any }> => {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await http.request<T>(config);
@@ -75,7 +90,7 @@ const request = async <T = any>(label: string, config: Parameters<typeof http.re
     } catch (err: any) {
       const status = err.response?.status;
       const retryable = status === 429 || (status >= 500 && status < 600) || err.code === 'ECONNABORTED';
-      if (!retryable || attempt >= 3) {
+      if (!retryable || attempt >= maxAttempts) {
         logger.warn(`[Komoot] ${label} failed (${status ?? err.code ?? 'no response'}): ${err.message}`);
         throw err;
       }
@@ -204,7 +219,10 @@ export const fetchHighlightDates = async (id: number): Promise<{ createdAt: stri
 
 // ── Routing ──────────────────────────────────────────────────────────────────
 
-const SURFACE_GROUPS: Record<string, SurfaceGroup> = {
+/** Timeout of a `quick` routing request (see routeThrough()). */
+const QUICK_TIMEOUT_MS = 8_000;
+
+const SURFACE_GROUPS: Record<string, ShareGroup> = {
   asphalt: 'paved', paved: 'paved', concrete: 'paved',
   cobbles: 'cobbles', paving_stones: 'cobbles', sett: 'cobbles',
   compacted: 'gravel', gravel: 'gravel', fine_gravel: 'gravel',
@@ -224,19 +242,34 @@ const groupSurfaces = (raw: any): SurfaceShares => {
   }
   const total = Object.values(shares).reduce((a, b) => a + b, 0);
   if (total <= 0) return { ...shares, unknown: 1 };
-  (Object.keys(shares) as SurfaceGroup[]).forEach(k => { shares[k] = Math.round((shares[k] / total) * 1000) / 1000; });
+  (Object.keys(shares) as ShareGroup[]).forEach(k => { shares[k] = Math.round((shares[k] / total) * 1000) / 1000; });
   return shares;
 };
 
-/** Komoot's surface per stretch ({ from, to, element } over coordinate indices), as one group per point. */
-const surfacesAlong = (items: any, count: number): SurfaceGroup[] | undefined => {
-  if (!Array.isArray(items) || items.length === 0) return undefined;
+/**
+ * Komoot's surface per stretch ({ from, to, element } over coordinate indices), as one group per
+ * point, with its singletrack on top: a way type `wt#trail` (`wt#trail_d1`..`_d5`, the suffix is
+ * Komoot's difficulty) is `single` unless its surface is paved or cobbles. Komoot's other way
+ * types (street, minor_road, service, cycleway, way: a field or forest track) say nothing the
+ * surface does not.
+ */
+const surfacesAlong = (items: any, wayTypes: any, count: number): SurfaceGroup[] | undefined => {
+  const hasSurface = Array.isArray(items) && items.length > 0;
+  const hasWays = Array.isArray(wayTypes) && wayTypes.length > 0;
+  if (!hasSurface && !hasWays) return undefined;
   const at: SurfaceGroup[] = new Array(count).fill('unknown');
-  for (const s of items) {
-    const group = SURFACE_GROUPS[String(s?.element ?? '').replace(/^[a-z]+#/, '')] ?? 'unknown';
-    const from = Math.max(0, Number(s?.from) || 0);
-    const to = Math.min(count - 1, Number(s?.to) || 0);
-    for (let i = from; i < to; i++) at[i] = group;
+  const spans = (list: any[], each: (s: any, i: number) => void) => {
+    for (const s of list) {
+      const from = Math.max(0, Number(s?.from) || 0);
+      const to = Math.min(count - 1, Number(s?.to) || 0);
+      for (let i = from; i < to; i++) each(s, i);
+    }
+  };
+  if (hasSurface) spans(items, (s, i) => { at[i] = SURFACE_GROUPS[String(s?.element ?? '').replace(/^[a-z]+#/, '')] ?? 'unknown'; });
+  if (hasWays) {
+    spans(wayTypes, (w, i) => {
+      if (/^(?:[a-z]+#)?trail(?:_|$)/.test(String(w?.element ?? '')) && at[i] !== 'paved' && at[i] !== 'cobbles') at[i] = 'single';
+    });
   }
   return at;
 };
@@ -246,12 +279,17 @@ const surfacesAlong = (items: any, count: number): SurfaceGroup[] | undefined =>
  * (racebike / mtb_easy / mtb). The sport decides which roads and surfaces it prefers, which is
  * the whole point of asking Komoot rather than a generic router.
  */
-export const routeThrough = async (sport: string, points: LatLng[]): Promise<RoutedTour> => {
+/**
+ * `quick`: one attempt with a short timeout, for lookups a line can do without (following a
+ * stored line for its surface): a slow Komoot must not hold up a generation or an edit.
+ */
+export const routeThrough = async (sport: string, points: LatLng[], opts: { quick?: boolean } = {}): Promise<RoutedTour> => {
   if (points.length < 2) throw new Error('A route needs at least two points.');
   const { data } = await request<any>(`routing ${sport} (${points.length} points)`, {
+    ...(opts.quick ? { timeout: QUICK_TIMEOUT_MS } : {}),
     method: 'POST',
     url: 'https://www.komoot.com/api/routing/tour',
-    params: { sport, _embedded: 'coordinates,surfaces' },
+    params: { sport, _embedded: 'coordinates,surfaces,way_types' },
     headers: { 'Content-Type': 'application/json' },
     data: {
       sport,
@@ -259,7 +297,7 @@ export const routeThrough = async (sport: string, points: LatLng[]): Promise<Rou
       path: points.map(p => ({ location: { lat: p.lat, lng: p.lng } })),
       segments: points.slice(1).map(() => ({ type: 'Routed', geometry: [] }))
     }
-  });
+  }, opts.quick ? 1 : 3);
 
   const rawCoords: any[] = data?._embedded?.coordinates?.items ?? [];
   const coords: RoutePoint[] = rawCoords
@@ -267,6 +305,8 @@ export const routeThrough = async (sport: string, points: LatLng[]): Promise<Rou
     .map(c => ({ lat: c.lat, lng: c.lng, alt: Number.isFinite(c.alt) ? c.alt : 0 }));
   if (coords.length < 2 || !Number.isFinite(data?.distance)) throw new Error('Komoot returned no route.');
 
+  // Indices only line up when no coordinate was dropped above.
+  const surfaceAt = coords.length === rawCoords.length ? surfacesAlong(data?._embedded?.surfaces?.items, data?._embedded?.way_types?.items, coords.length) : undefined;
   return {
     distanceM: data.distance,
     durationS: Number(data.duration) || 0,
@@ -274,8 +314,8 @@ export const routeThrough = async (sport: string, points: LatLng[]): Promise<Rou
     elevationDown: Number(data.elevation_down) || 0,
     coords,
     surfaces: groupSurfaces(data?.summary?.surfaces),
-    // Indices only line up when no coordinate was dropped above.
-    surfaceAt: coords.length === rawCoords.length ? surfacesAlong(data?._embedded?.surfaces?.items, coords.length) : undefined,
+    surfaceAt,
+    surfaceChecked: !!surfaceAt,
     router: 'komoot'
   };
 };

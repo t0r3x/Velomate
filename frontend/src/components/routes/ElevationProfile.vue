@@ -54,7 +54,7 @@
         :style="{ left: `${x(r.from)}px`, width: `${Math.max(1, x(r.to) - x(r.from))}px` }"
       ></span>
     </div>
-    <SurfaceLegend v-if="runs.length && !surfaceLoading" class="rp-profile-legend" :route="route" />
+    <SurfaceLegend v-if="runs.length" class="rp-profile-legend" :route="route" />
     <div v-else class="rp-surface-legend rp-profile-legend">
       <span class="rp-surface-key">{{ surfaceLoading ? 'Looking up the surface…' : 'Surface not known for this line' }}</span>
     </div>

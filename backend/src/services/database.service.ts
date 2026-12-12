@@ -197,6 +197,11 @@ if (!hasColumn('planned_route', 'newShare')) {
 if (!hasColumn('planned_route', 'surfaceLine')) {
   db.exec('ALTER TABLE planned_route ADD COLUMN surfaceLine TEXT');
 }
+// 1 when Komoot's surface and way types cover the whole stored line (singletrack included):
+// a line Komoot drew alone, or one Komoot followed afterwards (fillSurfaceLine()).
+if (!hasColumn('planned_route', 'surfaceChecked')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN surfaceChecked INTEGER NOT NULL DEFAULT 0');
+}
 
 // The training session a route was made for ("Match my training"): the plan's date (null in
 // free mode) and the workout type. What lets the route and that day's workout go to Garmin together.
@@ -999,9 +1004,14 @@ export interface PlannedRoute {
   waypoints: Array<[number, number]>;
   /**
    * The surface of the stretch starting at each point of `geometry`, one letter per point
-   * (p paved, c cobbles, g gravel, t unpaved, u unknown), or null when not known.
+   * (p paved, c cobbles, g gravel, t unpaved, s singletrack, u unknown), or null when not known.
    */
   surfaceLine: string | null;
+  /**
+   * Whether `surfaceLine` is Komoot's for the whole line, way types included (so singletrack
+   * shows). False for lines Garmin drew (part of): they are followed by Komoot when opened.
+   */
+  surfaceChecked?: boolean;
   /** The session it was made for with "Match my training": workout type, and the plan's date (null in free mode). */
   forSession?: string | null;
   forDate?: string | null;
@@ -1057,6 +1067,7 @@ const rowToRoute = (row: any): PlannedRoute | null => {
     waypoints: parseJson<Array<[number, number]>>(row.waypoints, []),
     // Only valid while it matches the line point for point.
     surfaceLine: typeof row.surfaceLine === 'string' && row.surfaceLine.length === geometry.length ? row.surfaceLine : null,
+    surfaceChecked: row.surfaceChecked === 1 && typeof row.surfaceLine === 'string' && row.surfaceLine.length === geometry.length,
     forSession: row.forSession ?? null,
     forDate: row.forDate ?? null,
     aiFallback: parseAiFallback(row.aiFallback),
@@ -1131,7 +1142,7 @@ export const getPlannedRoute = (id: number): PlannedRoute | null =>
 const ROUTE_COLUMNS = [
   'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
   'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
-  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'forSession', 'forDate', 'aiFallback'
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'surfaceChecked', 'forSession', 'forDate', 'aiFallback'
 ];
 
 /** A new route as the row's named parameters. */
@@ -1146,6 +1157,7 @@ const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
   source: r.source, router: r.router, garminShare: r.garminShare, newShare: r.newShare,
   waypoints: JSON.stringify(r.waypoints ?? []),
   surfaceLine: r.surfaceLine ?? null,
+  surfaceChecked: r.surfaceChecked && r.surfaceLine ? 1 : 0,
   forSession: r.forSession ?? null,
   forDate: r.forDate ?? null,
   aiFallback: r.aiFallback ? JSON.stringify(r.aiFallback) : null
@@ -1219,6 +1231,8 @@ export interface RouteLineUpdate {
   waypoints: Array<[number, number]>;
   /** The surface per point of `geometry`, or null when not known. */
   surfaceLine: string | null;
+  /** Whether that surface is Komoot's for the whole line (see PlannedRoute.surfaceChecked); absent is false. */
+  surfaceChecked?: boolean;
   /** Who drew the line, when the whole line was drawn again (a reverse); absent keeps what is stored. */
   router?: PlannedRoute['router'];
   garminShare?: number;
@@ -1234,7 +1248,7 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
   db.prepare(`UPDATE planned_route SET geometry = @geometry, distanceKm = @distanceKm, elevationUp = @elevationUp,
       elevationDown = @elevationDown, surfaces = @surfaces, highlights = @highlights, highlightCount = @highlightCount,
       highlightsPer10Km = @highlightsPer10Km, garminCourseId = @garminCourseId, garminSyncedAt = @garminSyncedAt,
-      newShare = @newShare, waypoints = @waypoints, surfaceLine = @surfaceLine,
+      newShare = @newShare, waypoints = @waypoints, surfaceLine = @surfaceLine, surfaceChecked = @surfaceChecked,
       router = COALESCE(@router, router), garminShare = COALESCE(@garminShare, garminShare),
       startLat = COALESCE(@startLat, startLat), startLng = COALESCE(@startLng, startLng),
       startLabel = CASE WHEN @startLat IS NULL THEN startLabel ELSE @startLabel END WHERE id = @id`)
@@ -1245,6 +1259,7 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
       garminCourseId: u.garminCourseId, garminSyncedAt: u.garminSyncedAt, newShare: u.newShare,
       waypoints: JSON.stringify(u.waypoints),
       surfaceLine: u.surfaceLine ?? null,
+      surfaceChecked: u.surfaceChecked && u.surfaceLine ? 1 : 0,
       router: u.router ?? null, garminShare: u.garminShare ?? null,
       startLat: u.start?.lat ?? null, startLng: u.start?.lng ?? null, startLabel: u.start?.label ?? null
     }).changes > 0;
@@ -1253,9 +1268,16 @@ export const updateRouteLine = (id: number, u: RouteLineUpdate): boolean =>
  * The surface per point filled in afterwards for a route stored without one. Only written while
  * the line is still the one it was measured on (same number of points), so an edit in between wins.
  */
-export const setRouteSurfaceLine = (id: number, surfaceLine: string, surfaces: Record<string, number>): boolean =>
-  db.prepare(`UPDATE planned_route SET surfaceLine = ?, surfaces = ? WHERE id = ? AND json_array_length(geometry) = ?`)
-    .run(surfaceLine, JSON.stringify(surfaces), id, surfaceLine.length).changes > 0;
+export const setRouteSurfaceLine = (id: number, surfaceLine: string, surfaces: Record<string, number>, checked: boolean): boolean =>
+  db.prepare(`UPDATE planned_route SET surfaceLine = ?, surfaces = ?, surfaceChecked = ? WHERE id = ? AND json_array_length(geometry) = ?`)
+    .run(surfaceLine, JSON.stringify(surfaces), checked ? 1 : 0, id, surfaceLine.length).changes > 0;
+
+/**
+ * A route Komoot was asked to follow for its surface but could not (it takes other roads for
+ * much of it): marked checked, so it is not asked again until the line changes.
+ */
+export const markRouteSurfaceChecked = (id: number): boolean =>
+  db.prepare('UPDATE planned_route SET surfaceChecked = 1 WHERE id = ?').run(id).changes > 0;
 
 export interface HighlightDates { createdAt: string | null; lastActivityAt: string | null }
 

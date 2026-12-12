@@ -8,7 +8,7 @@ import {
   type RouteEditChange
 } from '@/api/client'
 import { HIGHLIGHT_STALE_MONTHS } from '@/utils/routes'
-import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType, RouteMapLayers } from '@/types'
+import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType, RouteMapLayers, RoutingPreference } from '@/types'
 
 /**
  * The route planner: the request form, the current batch of suggestions, the saved routes and
@@ -57,6 +57,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const matchTraining = ref(false)
   /** Variety before the wishes: one route follows them, the others head out in other directions. */
   const spread = ref(false)
+  /** Which router's line is preferred where Garmin's and Komoot's differ (Garmin by default). */
+  const routing = ref<RoutingPreference>('garmin')
   /** The map's layers (base map, popularity, km marks, highlights), kept as the athlete left them. */
   const mapLayers = ref<RouteMapLayers>({ base: 'standard', heatmap: false, kmMarks: true, highlights: true })
   function setMapLayers(change: Partial<RouteMapLayers>) {
@@ -116,6 +118,7 @@ export const useRoutesStore = defineStore('routes', () => {
         effort.value = data.prefs.form?.effort ?? null
         staleMonths.value = data.prefs.form?.staleMonths ?? HIGHLIGHT_STALE_MONTHS
         spread.value = data.prefs.form?.spread === true
+        routing.value = data.prefs.form?.routing ?? 'garmin'
         if (data.prefs.map) mapLayers.value = { ...data.prefs.map }
         // Saved as on, but there is no session now: off, so a session coming back later does not
         // silently take over a distance set by hand in the meantime.
@@ -179,13 +182,13 @@ export const useRoutesStore = defineStore('routes', () => {
     }
   })
 
-  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining, spread], () => {
+  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining, spread, routing], () => {
     if (!loaded.value) return
     if (formTimer) clearTimeout(formTimer)
     formTimer = setTimeout(() => {
       const km = Number(distanceKm.value)
       if (!Number.isFinite(km) || km < limits.value.minKm || km > limits.value.maxKm) return
-      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value, spread: spread.value })
+      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value, spread: spread.value, routing: routing.value })
         .then(r => { prefs.value = r.prefs })
         .catch(err => console.warn('[Routes] form not saved:', err))
     }, FORM_SAVE_DELAY_MS)
@@ -263,7 +266,7 @@ export const useRoutesStore = defineStore('routes', () => {
     const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
     try {
       const data = await postGenerateRoutes({
-        start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value, spread: spread.value,
+        start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value, spread: spread.value, routing: routing.value,
         adventure: adventure.value, matchTraining: matchTraining.value && training.value !== null,
         sessionDate: matchTraining.value ? sessionDate.value : null
       })
@@ -602,11 +605,12 @@ export const useRoutesStore = defineStore('routes', () => {
   /** Routes whose surface lookup was already tried this session (it costs a Garmin call). */
   const surfaceTried = new Set<number>()
   /** Whether a route's surface per point is mostly unknown. */
-  // The same rule as the backend's surfaceNeedsFill(): none, mostly unknown, or only paved /
-  // unpaved while the route's shares know cobbles or gravel (a coarser lookup than it deserves).
+  // The same rule as the backend's surfaceNeedsFill(): none, mostly unknown, only paved /
+  // unpaved while the route's shares know cobbles or gravel (a coarser lookup than it deserves),
+  // or not yet Komoot's for the whole line (Garmin's stretches do not tell singletrack).
   const surfaceMissing = (route: PlannedRoute) => {
     const line = route.surfaceLine
-    if (!line || line.length !== route.geometry.length) return true
+    if (!line || line.length !== route.geometry.length || !route.surfaceChecked) return true
     let unknown = 0
     for (const ch of line) if (ch === 'u') unknown++
     if (unknown > line.length / 2) return true
@@ -624,7 +628,7 @@ export const useRoutesStore = defineStore('routes', () => {
       const { route: filled } = await postFillRouteSurface(id)
       // Only when the line is still the one that was measured.
       const update = (r: PlannedRoute) => (r.id === id && r.geometry.length === filled.geometry.length
-        ? { ...r, surfaceLine: filled.surfaceLine, surfaces: filled.surfaces } : r)
+        ? { ...r, surfaceLine: filled.surfaceLine, surfaceChecked: filled.surfaceChecked, surfaces: filled.surfaces } : r)
       saved.value = saved.value.map(update)
       suggestions.value = suggestions.value.map(update)
     } catch (err) {
@@ -686,7 +690,7 @@ export const useRoutesStore = defineStore('routes', () => {
 
   return {
     suggestions, saved, prefs, limits, loaded, effortScale,
-    start, type, distanceKm, count, wishes, spread, mapLayers, setMapLayers, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
+    start, type, distanceKm, count, wishes, spread, routing, mapLayers, setMapLayers, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,

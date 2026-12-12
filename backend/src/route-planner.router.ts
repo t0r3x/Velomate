@@ -8,7 +8,7 @@ import {
   sanitizeForm, setRouteForm, sanitizeMapLayers, setRouteMap,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
   trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
-  fillSurfaceLine, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
+  fillSurfaceLine, backfillSurfaces, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
 import { searchPlaces, reversePlace } from './services/komoot.service';
@@ -55,6 +55,8 @@ const refuseBusy = (res: Response, id: number): boolean => {
 
 /** Everything the planner view needs to draw itself: both lists, the preferences, and whether a generation is running. */
 routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
+  // Stored routes whose surface is not yet complete are finished in the background (not awaited).
+  void backfillSurfaces();
   const saved = withEstimatesAll(getPlannedRoutes('saved'));
   res.json({
     suggestions: withEstimatesAll(getPlannedRoutes('suggested')),

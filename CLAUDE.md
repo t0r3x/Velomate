@@ -102,8 +102,9 @@ planned_route -- route planner: one generated or saved route per row
   geometry (JSON [[lat,lng,alt],...], thinned to 4 m), highlights (JSON), surfaces (JSON|null),
   highlightCount, highlightsPer10Km, generatedAt, savedAt, garminCourseId, garminSyncedAt,
   waypoints (JSON [[lat,lng],...]: the via points / edit handles),
-  surfaceLine TEXT (one letter per geometry point: p paved, c cobbles, g gravel, t unpaved, u unknown;
-               ignored unless its length matches the geometry)
+  surfaceLine TEXT (one letter per geometry point: p paved, c cobbles, g gravel, t unpaved, s singletrack, u unknown;
+               ignored unless its length matches the geometry),
+  surfaceChecked INTEGER (1 = surfaceLine is Komoot's for the whole line, way types included)
 
 highlight_dates -- Komoot highlight id PK, createdAt, lastActivityAt (newest tip/photo seen), fetchedAt (refetched after 30 days)
 
@@ -238,7 +239,7 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | Age, same Garmin/manual pattern as FTP (`age.service.ts`). Prompt gets `ATHLETE: N years old` and the AGE bullet in `calibration.md` |
 | `ui_theme` / `mintberry_unlocked` | Theme (validated server-side) and easter-egg discovery flag |
 | `ride_review` | JSON: the last Coach's view (`RideReview`), written by every plan / free generation. Earlier formats (no `progress`) read as none |
-| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread` and `staleMonths` (1-60, default 18); `map` holds the map's layers (`base`, `heatmap`, `kmMarks`, `highlights`), saved on every change |
+| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread`, `routing` (`garmin` | `both` | `komoot`, default `garmin`) and `staleMonths` (1-60, default 18); `map` holds the map's layers (`base`, `heatmap`, `kmMarks`, `highlights`), saved on every change |
 
 ---
 
@@ -488,8 +489,8 @@ One dateless "best next workout" instead of the 14-day plan, toggled under Train
 A separate view (`/routes`) sharing only the Garmin session and AI key with training. Pick a start, bike type (road/gravel/mtb) and distance; get loops built around **Komoot Highlights**, drawn by cross-referencing **Garmin popularity routing** with **Komoot routing**. Own router file, lazy-loaded chunk (Leaflet), own stylesheet. The planner reads the coach (training fit, Match my training, Send with workout); the only thing that reaches the coach is a ridden route's name and unpaved share on that ride's line (see "Coach and planner joined"). Nothing the planner does changes the plan.
 
 **Popular is not the same as worth riding.** Highlights and surface decide the line, not just the score (see memory: route quality).
-- **`crossReference()`**: every loop is routed by all engines and compared **stretch by stretch** (stop to stop). Highlights passed, unpaved km (`UNPAVED_KM_VALUE`: positive for gravel/mtb, negative for road), extra km and a small popularity bonus. Variants are chosen over the whole loop (small DP) and only swapped where the arriving line's stop point lies within 25 m of the other line (`SWITCH_GAP_M`, measured to its segments, looked for only up to that line's own stop so its highlight is not skipped; `joinAt()` picks the line up at that nearest place). At 60 m between stop points the join could cut across a path closed to bikes. The cross-reference log line counts the swaps that were possible: near zero on real loops means 25 m is too tight.
-- **No straight pieces no router drew**: cutting a stub joins where the way in and out are still the same road (`withoutSpans()`, used by `cutStubs()`, reshape and reverse), never the nearest kept points (that drew diagonals across junction corners). A stretch spliced into a kept line (reshape, `offTheAsphalt()`) must start and end on it within 25 m (`endsMeet()`); a reshape then tries Garmin, else 422. `POPULAR_BONUS` decides ties only; raising it brings back the efficient road.
+- **`crossReference()`**: every loop is routed by all engines and compared **stretch by stretch** (stop to stop). Highlights passed, unpaved km (`UNPAVED_KM_VALUE`: positive for gravel/mtb, negative for road), extra km and a bonus for Garmin's line by the planner setting **`routing`** (`ROUTER_BONUS`): `garmin` +1.0 (about one clustered highlight or 1.5 km more unpaved; the default since 12 Dec 2026: the athlete finds Garmin better at the way there, Komoot for the highlights), `both` +0.25 (`POPULAR_BONUS`, ties only: the behaviour before), `komoot` -1.0 (the mirror). Before the default changed about half the stretches were Garmin's (1447 of 2809 over 189 loops on the Pi). Variants are chosen over the whole loop (small DP) and only swapped where the arriving line's stop point lies within 25 m of the other line (`SWITCH_GAP_M`, measured to its segments, looked for only up to that line's own stop so its highlight is not skipped; `joinAt()` picks the line up at that nearest place). At 60 m between stop points the join could cut across a path closed to bikes. The cross-reference log line counts the swaps that were possible: near zero on real loops means 25 m is too tight.
+- **No straight pieces no router drew**: cutting a stub joins where the way in and out are still the same road (`withoutSpans()`, used by `cutStubs()`, reshape and reverse), never the nearest kept points (that drew diagonals across junction corners). A stretch spliced into a kept line (reshape, `offTheAsphalt()`) must start and end on it within 25 m (`endsMeet()`); `routeStretch()` (reshape, reverse) asks Garmin first with `routing: 'garmin'` (read from the saved form, `routingPref()`), Komoot first otherwise, then the other, else 422. With `routing: 'both'`, `POPULAR_BONUS` decides ties only; raising it brings back the efficient road.
 - **Density is the quality measure**: `markDensity()` counts distinct neighbours within 500 m (`close`) and 1.5 km; `densityWeight()` 0.25 (alone) to 1.5. Used in `highlightValue()` and the ranking (`quality` per 10 km).
 - **`addDetours()`**: highlights up to 1.5 km off the line become stops (at most 8, `DETOUR_MAX`); the base loop is fitted to 88% (`FIT_AIM`) and may grow to 110%. A turn-off costs the cheaper of out-and-back and a **way around** (`turnOffCostKm()`: leave the line up to 2 km before, rejoin up to 2 km after, never skipping a stop, earlier turn-off or passed highlight): a gravel strip beside a straight road is a few hundred metres more, not 2 km.
 - **Out-and-back**: `sticksOf()` / `retracing()` remove stops beyond > 400 m of doubled road (unless the beyond part is ≥ 4× longer). **`cutStubs()`** removes 40 m-5 km in-and-backs from every router line (`STUB_MAX_M`), and again after joining. `fitLoop()` only keeps a dead-end loop when nothing better exists.
@@ -536,17 +537,35 @@ selected (matched by its line).
 - `isRouteBusy()` (reshaping or sending): Send to Garmin, Send with workout and delete return 409 meanwhile; one upload per route at a time (`beginSend()` refuses a second). A suggestion being sent when a new batch lands is kept (`replaceSuggestedRoutes(routes, keepIds)`).
 
 **Surface per point** (`surfaceLine`): `simplifyWithSurface()` keeps every point where the surface changes, so the
-stored line says exactly where a stretch begins. Reshape splices old letters + the new stretch's `surfaceAt`;
+stored line says exactly where a stretch begins. **Singletrack** (`single`, letter `s`) comes from Komoot's way
+types (`_embedded=way_types`, `wt#trail_d1..d5`, unless the surface is paved or cobbles; `surfacesAlong()`): only
+per point. In shares and everything computed from them it is `trail` (`shareGroupOf()`, `isUnpavedSurface()`),
+so it changes no scoring, pace or unpaved share; it is there to be seen (the athlete, Dec 2026: a gravel ride
+through technical MTB ground). Garmin tells paved / unpaved only, so `surfaceChecked` says whether the line is
+Komoot's throughout (`RoutedTour.surfaceChecked`, set by `routeThrough()`). **No pop-in**: `checkSurface()` lets
+Komoot follow every line before it is shown or stored (generation incl. Garmin's loops and the provisional
+routes, rework, an edit's stretch in `routeStretch()`, reverse, import), so the map never draws it coarse first and
+changes colour after; `backfillSurfaces()` (single-flight, one route at a time, a minute after startup and on
+`GET /api/routes`, each route at most once per 6 h, busy routes skipped) does the same for stored routes. An edit
+keeps the flag only when both the route and the new stretch had it. The follow uses `routeThrough(…, { quick })`
+(one attempt, 8 s) and is skipped once a generation has given up on Komoot (`komootOk`). `komootSurfaceFor()`
+tells 'off' (Komoot takes other roads: marked checked, `markRouteSurfaceChecked()`, never asked again for that
+line) from a failure (null: asked again later). A fill writes only when the stored geometry is still the one it
+followed (`sameGeometry()`, checked with no await before the write). Garmin's gravel/mtb loops are tested against
+`MIN_UNPAVED_SHARE` on Garmin's surface and again on Komoot's after the check. Reshape splices old letters + the new stretch's `surfaceAt`;
 reverse takes the router's; undo/redo carry it in `RouteLineUpdate`. Routes without it (older ones, or mostly
-`u`, or only p/t while the shares know cobbles or gravel: `surfaceNeedsFill()`) are filled when selected via
+`u`, or only p/t while the shares know cobbles or gravel: `surfaceTooCoarse()`), or not `surfaceChecked`
+(`surfaceNeedsFill()`), are filled when selected via
 `fillSurfaceLine()`: Komoot follows the stored line (a point every 500 m, matched within 25 m, looked for at most
 1.5 km ahead of the last match, or a loop crossing itself matches the later pass), used when it follows 60%+;
-Garmin's paved / unpaved fills the rest or the whole. The shares are measured again from the result. Written
-only while the point count still matches.
+where it passes a point by, the route's own letter stays, else Garmin's paved / unpaved. When Komoot cannot
+follow, Garmin's replaces the line only when the route's own is too coarse. The shares are measured again from
+the result. Written only while the point count still matches.
 
 **Edit-mode profile** (`ElevationProfile.vue`, `editing` prop): highlight badges above it at their km (merged
 within 58 px, amber triangle when outdated, hover marks the point on the map) and a surface strip with a legend
-below it. Legend says "Unpaved" for `t`: Komoot's trail group and Garmin's unpaved both land there.
+below it. Legend says "Unpaved" for `t`: Komoot's trail group and Garmin's unpaved both land there. The legend
+(`SurfaceLegend.vue`, also on the card) shows each surface as a piece of the map's line, colour and pattern.
 
 **Highlight age** (`fetchHighlightDates()`, `highlightDates()`): the list endpoint has no dates, so per highlight
 `/v007/highlights/{id}` (`created_at`), `/tips/` and `/images/` (first page only, not date-sorted, so
@@ -606,7 +625,7 @@ effort are kept aside and put back when it is switched off. A saved "on" without
   the base loop fitted to 95%, an unpaved km worth half, no rougher second try, and highlights count by their
   square root in the ranking. Long Ride, Sprint and rides without a session keep discovering.
 
-**Settings**: the planner's gear (`RouteSettingsDialog.vue`) holds AI routes per generation, spread over directions, adventure mode and the
+**Settings**: the planner's gear (`RouteSettingsDialog.vue`) holds AI routes per generation, the routing preference (Prefer Garmin / Prefer Komoot / Both), spread over directions, adventure mode and the
 outdated-highlights months (they apply to the list, the map and the profile); the map's layer button holds
 Highlights / Km / Popularity. The map opens with the layers it was left with (`route_prefs.map`, `store.mapLayers`).
 
@@ -640,10 +659,12 @@ Garmin paths are called on `connectapi.garmin.com` with the bearer token (confir
 - Route cards: main action filled, full width (Save / Edit / Done).
 - **Leaflet**: path colours are CSS classes, never options (`var()` fails in SVG attributes); overlay colours follow the map, not the theme. OSM tiles darkened by CSS filter in dark themes. Popup content built as DOM nodes (Komoot names are not markup). Dragging uses pointer events on the elements (`touch-action: none`), not Leaflet mouse events; right-click start is off while editing and on touch (`COARSE`). Map layout below 640px is a **container query** on `.rp-map`.
 - Garmin's popularity tiles sit in their own pane (`rp-heat`, z-index 420, no pointer events) **above** the route lines: a line that follows a popular road takes its colour, one that leaves it stays blue. On CyclOSM the line is see-through (`.on-cycling`), so the cycle network shows under it.
-- The selected line is drawn in runs by `surfaceLine` (`surfaceRuns()` in `RouteMap.vue`): solid on paved,
-  dashed (`.is-unpaved`, shorter and closer below zoom 13: `.is-far`) on gravel and unpaved, over one whole casing,
-  not clipped (`noClip`), so the dashes do not jump after a pan. Selecting a route without a surface per
-  point fills it in (`ensureSurface()`, once per session).
+- The selected line is drawn in runs by `surfaceLine` (`surfaceRuns()` in `RouteMap.vue`, `.is-surf-<letter>`):
+  paved solid in the accent, cobbles solid violet, gravel long tan dashes, unpaved short green dashes,
+  singletrack red dots, unknown the accent dimmed (patterns shorter below zoom 13: `.is-far`; colours darker on a
+  light map, `--surf-*` on `.rp-map`), over one whole casing, not clipped (`noClip`), so the dashes do not jump
+  after a pan. The strip under the profile and the legend use the same colours. Selecting a route without a
+  surface per point, or not `surfaceChecked`, fills it in (`ensureSurface()`, once per session).
 - `ElevationProfile.vue` never scales below 80 m.
 
 ---
