@@ -12,7 +12,7 @@
 
           <!-- A slider like the distance: up to ten routes. -->
           <div class="rp-settings-field">
-            <label class="rp-check-title" for="rp-count">AI routes per generation</label>
+            <label class="rp-check-title" for="rp-count">AI routes per generation, at most</label>
             <div class="rp-distance">
               <input
                 id="rp-count" v-model.number="store.count" type="range" class="rp-range"
@@ -21,8 +21,9 @@
               <span class="rp-count-num">{{ store.count }}</span>
             </div>
             <p class="rp-check-hint">
-              Garmin's own popular loops come on top. More routes take longer: every one is routed and
-              checked one by one, so above four it takes a few minutes.
+              Fewer come back when the area or your wishes leave fewer different rides, or when two
+              would ride the same roads. Garmin's own popular loops come on top. More routes take
+              longer: every one is routed and checked one by one, so above four it takes a few minutes.
             </p>
           </div>
 

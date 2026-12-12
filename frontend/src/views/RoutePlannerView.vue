@@ -252,7 +252,7 @@
 
             <!-- The settings behind the gear, said in one line so nothing is hidden. -->
             <p class="rp-field-hint rp-settings-line">
-              {{ store.count }} AI {{ store.count === 1 ? 'route' : 'routes' }}<template v-if="store.spread"> · spread over directions</template><template v-if="store.adventure"> · <i class="fa-solid fa-compass"></i> adventure mode</template>
+              {{ store.count === 1 ? '1 AI route' : `Up to ${store.count} AI routes` }}<template v-if="store.spread"> · spread over directions</template><template v-if="store.adventure"> · <i class="fa-solid fa-compass"></i> adventure mode</template>
               <button type="button" class="rp-link" @click="settingsOpen = true">Change</button>
             </p>
 
