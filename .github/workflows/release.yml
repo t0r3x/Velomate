@@ -13,7 +13,26 @@ permissions:
   contents: write
 
 jobs:
+  # The release is created once, before the builds. Each build job used to create it itself:
+  # both saw "release doesn't exist", both POSTed, and the slower one failed with 422
+  # already_exists before uploading its installer (1.6.0: the macOS dmg was missing).
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release if it does not exist yet
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+          else
+            gh release create "$TAG" --title "$TAG" --target "$GITHUB_SHA" --notes ""
+          fi
+
   build:
+    needs: release
     strategy:
       fail-fast: false
       matrix:
