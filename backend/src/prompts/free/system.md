@@ -50,7 +50,7 @@ OUTPUT: Respond ONLY with this exact JSON schema, emitting the keys in exactly t
   },
   "suggestion": {
     "type": "Sprint|VO2Max|Threshold|Tempo|LongRide",
-    "reason": "2-3 sentences referencing specific data (last activity date, HR trend, recent scores)",
+    "reason": "2-3 sentences on why this is the best NEXT ride, referencing specific data (last activity date, HR trend, recent scores)",
     "priority": "high|medium|low",
     "coachNote": "1-2 sentences on WHEN to ride this and how to adjust if recovery is worse than expected",
     "structure": {
@@ -81,4 +81,6 @@ STRICT RULES:
 - durationSec MUST be a positive integer: at least 20 for a work or recovery step, at least 300 for a WarmUp or Cooldown
 - totalMinutes MUST equal Math.round(sum(durationSec) / 60)
 - COMPACT STRUCTURES: Sprint max 6 interval sets, Threshold max 4 sets, VO2Max max 4 sets (an endurance block is not a set). Step labels must be ≤ 4 words.
+- The type is chosen for the athlete's NEXT ride, which at their usual frequency is often days away. A hard ride they just did is never a reason to pick an easier type or to switch to base riding: only a NOT READY finding in READINESS changes the type. The wait goes in coachNote.
 - Do NOT reference a specific weekday or date inside reason/coachNote — the athlete picks the day.
+- Do NOT write "today", "yesterday" or "tomorrow" in insight, reason or coachNote: the athlete may read this suggestion days later. Say "your last ride", "your latest check-in" instead.

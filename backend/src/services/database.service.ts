@@ -898,6 +898,11 @@ export const markFreeSuggestionDismissed = (id: number): void => {
   db.prepare(`UPDATE free_suggestion SET status = 'dismissed' WHERE id = ?`).run(id);
 };
 
+/** Undo a dismissal whose replacement the athlete cancelled: the suggestion is current again. */
+export const restoreDismissedFreeSuggestion = (id: number, status: 'open' | 'synced'): void => {
+  db.prepare(`UPDATE free_suggestion SET status = ? WHERE id = ? AND status = 'dismissed'`).run(status, id);
+};
+
 /** Apply an AI execution score to a past suggestion. Never overwrites an existing score. */
 export const setFreeSuggestionScore = (id: number, score: number, note: string | null): void => {
   db.prepare(

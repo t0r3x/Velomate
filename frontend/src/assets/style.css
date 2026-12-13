@@ -2373,20 +2373,27 @@ html[data-theme='mintberry'] .bg-glow-2 {
 }
 .ai-rec-error i { font-size: 1.4rem; }
 
-/* Inline banner shown above still-visible content while a background AI regen runs
-   (refresh/skip/reschedule/resume/dismiss) — never blanks the card the way the full
-   `.ai-rec-loading` state does. */
-.ai-rec-regenerating {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin: 0 0 0.75rem;
-  padding: 0.5rem 0.75rem;
-  font-size: 0.85rem;
+/* What the AI is doing, as quiet text beside the refresh button (whose icon is the one
+   spinner). Not a banner above the content: that pushed the card down and back again. */
+.ai-rec-status {
+  font-size: 0.78rem;
   color: var(--text-muted);
-  background: var(--surface-2);
-  border: 1px solid rgba(var(--primary-rgb), 0.15);
-  border-radius: var(--radius-md);
+  white-space: nowrap;
+}
+@media (max-width: 480px) {
+  .ai-rec-status { display: none; }
+}
+
+/* The refresh button doubles as "stop updating" while an update runs: spinner, cross on hover.
+   Touch screens have no hover, so there the cross shows outright (the label says it is busy). */
+.btn-icon-refresh .btn-icon-cancel { display: none; }
+.btn-icon-refresh.is-busy:not(:disabled):hover .fa-spinner,
+.btn-icon-refresh.is-busy:not(:disabled):focus-visible .fa-spinner { display: none; }
+.btn-icon-refresh.is-busy:not(:disabled):hover .btn-icon-cancel,
+.btn-icon-refresh.is-busy:not(:disabled):focus-visible .btn-icon-cancel { display: inline-block; }
+@media (hover: none) {
+  .btn-icon-refresh.is-busy:not(:disabled) .fa-spinner { display: none; }
+  .btn-icon-refresh.is-busy:not(:disabled) .btn-icon-cancel { display: inline-block; }
 }
 
 /* The plan/suggestion on screen while a replacement is being generated: still readable,
@@ -2397,7 +2404,7 @@ html[data-theme='mintberry'] .bg-glow-2 {
 }
 
 .ai-rec-content.is-updating {
-  opacity: 0.45;
+  opacity: 0.6;
   pointer-events: none;
 }
 

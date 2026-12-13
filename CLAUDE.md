@@ -285,6 +285,7 @@ POST   /api/training/pause | /api/training/resume
 
 GET    /api/recommendation                  ← plan, or { notConfigured } / { paused } / { noData };
                                                stale (>23h), regenerating
+POST   /api/recommendation/cancel           ← stop the running plan update (`cancelGeneration()`), nothing written
 POST   /api/recommendation/refresh | skip-today | reschedule { fromDate, toDate }
                                                skip: 400 on Rest, 409 when the day is no longer planned;
                                                reschedule: 409 when either day is no longer planned (both
@@ -292,6 +293,7 @@ POST   /api/recommendation/refresh | skip-today | reschedule { fromDate, toDate 
 
 GET    /api/free-training                   ← free mode only (409 otherwise)
 POST   /api/free-training/refresh | dismiss | sync
+POST   /api/free-training/cancel            ← stop the running update; after a dismiss the dismissed suggestion comes back
 
 GET    /api/debug/raw-activity | garmin-power-data | garmin-hr-data | garmin-routing   ← diagnostic only
 
@@ -374,7 +376,7 @@ On Trend, AI Training Plan, Free Training and Recent Rides. Teleported, `positio
   - Polls continue while `regenerating` is true, up to `POLL_HARD_CAP` (10 min), **also after a new `generatedAt` arrived**: a change made during a run queues a follow-up, and the plan that just landed predates it. `isRegenerating` counts running polls, so the first of two to end does not switch it off.
   - `fetchCached()` never blanks loaded data; it only enters `'loading'` when nothing is shown. A failed explicit refresh keeps what was on screen too (only the toast says it failed).
   - `settings.reload()` never overwrites trend or theme fields written since the reload started.
-  - While regenerating, card content is dimmed and sync/dismiss disabled.
+  - While regenerating, card content is dimmed (0.6) and sync/dismiss disabled; one spinner (the refresh button) with a quiet "Updating…" label left of the header buttons (never between them: the buttons must not move). The refresh button then stops the update (cross on hover): `cancel()` aborts the Gemini request server-side (`AbortController` per mode, also a retry wait; no fallback model, follow-up dropped) and ends the polls at once (`utils/pollCanceller.ts`).
 - **`checkin`**, **`profile`**, **`activities`** (`loadFromDb()` fast, `syncFromGarmin()` full).
 - `useClock()`: one shared minute timer for "now"/"today". `DashboardView` reloads from the DB every 10 minutes.
 - First paint is gated (`utils/boot.ts`): fonts + first data load, 1.5s timeout.

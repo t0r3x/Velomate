@@ -33,7 +33,8 @@ import {
   getFreeSuggestionHistory,
   markFreeSuggestionSynced,
   markFreeSuggestionCompleted,
-  markFreeSuggestionDismissed
+  markFreeSuggestionDismissed,
+  restoreDismissedFreeSuggestion
 } from './services/database.service';
 import {
   generateRecommendation,
@@ -48,7 +49,9 @@ import {
   generateFreeSuggestion,
   isFreeTrainingMode,
   findRideForFreeSuggestion,
-  isGenerationInFlight
+  isGenerationInFlight,
+  cancelGeneration,
+  isGenerationCancelled
 } from './services/gemini.service';
 import {
   getPowerProfile, getFtp, setFtpFromAthlete, applyGarminFtp, findFtpInPayload,
@@ -580,7 +583,7 @@ const triggerAdaptiveRegen = (context: string): AdaptiveRegenResult => {
     : generateRecommendation(getStoredRecommendation()?.weeklyPlan, undefined, undefined, { afterChange: true });
   regen
     .then(() => setSetting('gemini_last_generated', new Date().toISOString()))
-    .catch((err: any) => logger.warn(`[${context}] Regen failed: ${err.message}`));
+    .catch((err: any) => { if (!isGenerationCancelled(err)) logger.warn(`[${context}] Regen failed: ${err.message}`); });
 
   return { regenerating: true, replacedSyncedWorkout };
 };
@@ -1131,7 +1134,7 @@ app.post('/api/recommendation/refresh', async (req: Request, res: Response) => {
       // read arrive in the background (frontend polls, same pattern as the sync auto-regen).
       generateRecommendation(current.weeklyPlan)
         .then(() => setSetting('gemini_last_generated', new Date().toISOString()))
-        .catch((err: any) => logger.warn(`[Gemini] Manual refresh regen failed: ${err.message}`));
+        .catch((err: any) => { if (!isGenerationCancelled(err)) logger.warn(`[Gemini] Manual refresh regen failed: ${err.message}`); });
       res.json({ ...current, regenerating: true });
       return;
     }
@@ -1148,6 +1151,12 @@ app.post('/api/recommendation/refresh', async (req: Request, res: Response) => {
   } catch (error: any) {
     handleGeminiError(res, error, 'Refresh error');
   }
+});
+
+/** Stop the plan update that is running: nothing is written and the plan on screen stays. */
+app.post('/api/recommendation/cancel', (_req: Request, res: Response) => {
+  if (!requireMode(res, false)) return;
+  res.json({ cancelled: cancelGeneration('plan') });
 });
 
 app.post('/api/recommendation/skip-today', async (req: Request, res: Response) => {
@@ -1291,6 +1300,27 @@ app.get('/api/free-training', (_req: Request, res: Response) => {
   res.json(freeTrainingPayload());
 });
 
+/**
+ * A dismissed suggestion whose replacement is still being generated. Cancelling that run puts
+ * it back: the athlete stopped the change, so the suggestion they had is theirs again.
+ */
+let pendingDismissal: { id: number; status: 'open' | 'synced' } | null = null;
+
+/**
+ * Stop the update that is running (refresh, dismiss, check-in, rating, automatic): nothing is
+ * written and the suggestion on screen stays. After a dismiss, the dismissed one comes back.
+ */
+app.post('/api/free-training/cancel', (_req: Request, res: Response) => {
+  if (!requireMode(res, true)) return;
+  const cancelled = cancelGeneration('free');
+  if (pendingDismissal && !getCurrentFreeSuggestion()) {
+    restoreDismissedFreeSuggestion(pendingDismissal.id, pendingDismissal.status);
+    logger.info(`[Free] Dismissal of #${pendingDismissal.id} undone: its replacement was cancelled`);
+  }
+  pendingDismissal = null;
+  res.json({ cancelled });
+});
+
 /** Force a new suggestion. Also used for "generate my first suggestion". */
 app.post('/api/free-training/refresh', async (_req: Request, res: Response) => {
   try {
@@ -1310,7 +1340,7 @@ app.post('/api/free-training/refresh', async (_req: Request, res: Response) => {
       // (marked regenerating) and let the frontend poll for the replacement.
       generateFreeSuggestion(undefined, true, { afterChange: true })
         .then(() => setSetting('gemini_last_generated', new Date().toISOString()))
-        .catch((err: any) => logger.warn(`[Free] Refresh regen failed: ${err.message}`));
+        .catch((err: any) => { if (!isGenerationCancelled(err)) logger.warn(`[Free] Refresh regen failed: ${err.message}`); });
       res.json({ ...freeTrainingPayload(), regenerating: true });
       return;
     }
@@ -1348,6 +1378,7 @@ app.post('/api/free-training/dismiss', async (_req: Request, res: Response) => {
     // actually did it, and that ride still needs to be scored.
     const current = getCurrentFreeSuggestion();
     if (current) {
+      pendingDismissal = current.status === 'synced' ? { id: current.id, status: 'synced' } : { id: current.id, status: 'open' };
       markFreeSuggestionDismissed(current.id);
       logger.info(`[Free] Suggestion #${current.id} (${current.workoutType}) dismissed by athlete — generating a replacement`);
 
@@ -1356,8 +1387,12 @@ app.post('/api/free-training/dismiss', async (_req: Request, res: Response) => {
       // `current` (already in hand) rather than re-querying — the instant it's marked
       // dismissed, getCurrentFreeSuggestion()/freeTrainingPayload() would report none at all.
       generateFreeSuggestion(undefined, false, { afterChange: true })
-        .then(() => setSetting('gemini_last_generated', new Date().toISOString()))
-        .catch((err: any) => logger.warn(`[Free] Dismiss regen failed (dismissal already committed): ${err.message}`));
+        .then(() => { pendingDismissal = null; setSetting('gemini_last_generated', new Date().toISOString()); })
+        .catch((err: any) => {
+          if (isGenerationCancelled(err)) return;   // /api/free-training/cancel puts the suggestion back
+          pendingDismissal = null;
+          logger.warn(`[Free] Dismiss regen failed (dismissal already committed): ${err.message}`);
+        });
       res.json({ suggestion: current, history: getFreeSuggestionHistory(FREE_UI_HISTORY_DEPTH), stale: true, regenerating: true });
       return;
     }
@@ -1815,6 +1850,8 @@ const runGeminiAutoCheck = async () => {
       // Stamp now so the 23h freshness check doesn't retry on next server restart
       setSetting('gemini_last_generated', new Date().toISOString());
       logger.warn(`[Gemini] Auto-check: 429 — ${geminiErrorMessage(err)} — backed off for 23h`);
+    } else if (isGenerationCancelled(err)) {
+      logger.info('[Gemini] Auto-check: stopped by the athlete — the next check tries again');
     } else {
       logger.warn(`[Gemini] Auto-check failed: ${geminiErrorMessage(err)}`);
     }

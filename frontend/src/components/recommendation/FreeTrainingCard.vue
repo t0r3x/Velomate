@@ -49,11 +49,23 @@
         </dl>
       </HelpPopover>
       <div v-if="freeStore.state === 'loaded'" class="card-header-actions">
+        <span v-if="statusText" class="ai-rec-status">{{ statusText }}</span>
         <button class="btn-icon-sm btn-icon-pause" title="Pause training (injury, illness or travel)" :disabled="pausing" @click="handlePause">
           <i class="fa-solid" :class="pausing ? 'fa-spinner fa-spin' : 'fa-circle-pause'"></i>
         </button>
-        <button class="btn-icon-sm" title="Refresh suggestion" :disabled="isUpdating" @click="handleRefresh">
+        <!-- While an update runs this button stops it: the spinner turns into a cross on hover (a
+             cross outright on touch screens). Not during the Garmin step, so a double-click on
+             Refresh does not stop the refresh it just started. -->
+        <button
+          class="btn-icon-sm btn-icon-refresh"
+          :class="{ 'is-busy': isUpdating }"
+          :title="isUpdating ? 'Stop updating' : 'Refresh suggestion'"
+          :aria-label="isUpdating ? 'Stop updating' : 'Refresh suggestion'"
+          :disabled="cancelling || freeStore.refreshStep === 'garmin'"
+          @click="isUpdating ? handleCancel() : handleRefresh()"
+        >
           <i class="fa-solid" :class="isUpdating ? 'fa-spinner fa-spin' : 'fa-rotate'"></i>
+          <i v-if="isUpdating" class="fa-solid fa-xmark btn-icon-cancel" aria-hidden="true"></i>
         </button>
       </div>
     </div>
@@ -126,12 +138,7 @@
       <!-- State: loaded -->
       <div v-show="freeStore.state === 'loaded'" class="ai-rec-state">
         <template v-if="suggestion">
-          <!-- One status line from click to result, naming the step it is waiting on. The
-               suggestion below stays visible but dimmed: it is about to be replaced. -->
-          <p v-if="statusText" class="ai-rec-regenerating">
-            <i class="fa-solid fa-spinner fa-spin"></i><span>{{ statusText }}</span>
-          </p>
-          <AiFallbackNote v-else :fallback="suggestion.aiFallback" what="This suggestion" class="ai-rec-fallback" />
+          <AiFallbackNote :fallback="suggestion.aiFallback" what="This suggestion" class="ai-rec-fallback" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <div class="week-preview-header">
@@ -279,14 +286,22 @@ async function handleGenerateFirst() {
 const isUpdating = computed(() => freeStore.refreshStep !== null || freeStore.isRegenerating)
 
 const statusText = computed(() => {
-  if (freeStore.refreshStep === 'garmin') return 'Checking Garmin for new rides…'
-  if (freeStore.refreshStep === 'ai')     return 'Picking your next workout…'
-  if (freeStore.isRegenerating)           return 'Your next suggestion is on its way…'
+  if (freeStore.refreshStep === 'garmin') return 'Checking Garmin…'
+  if (freeStore.refreshStep !== null || freeStore.isRegenerating) return 'Updating…'
   return ''
 })
 
+const cancelling = ref(false)
+
+/** Stops the running update; what is on screen stays. */
+async function handleCancel() {
+  cancelling.value = true
+  try { await freeStore.cancel() } finally { cancelling.value = false }
+}
+
 async function handleRefresh() {
   const outcome = await freeStore.refresh()
+  if (outcome === 'cancelled') return   // the athlete stopped it: nothing to report
   const label   = workoutTypeLabel[suggestion.value?.workoutType ?? ''] ?? suggestion.value?.workoutType
 
   if (outcome === 'changed') {
@@ -403,7 +418,7 @@ async function handleSync() {
 /* Under the check-in, outside the scroll area: same 1rem gap as the other blocks in the card,
    and dimmed with the rest while a new suggestion is on its way. */
 .ft-coach-note-top { margin: 0 0 1rem; }   /* the check-in above already leaves 1rem */
-.ft-coach-note-top.is-updating { opacity: 0.45; }
+.ft-coach-note-top.is-updating { opacity: 0.6; }
 .ft-coach-note::before {
   content: 'Coach note';
   display: block;

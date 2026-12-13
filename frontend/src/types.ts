@@ -196,7 +196,7 @@ export type RefreshStep = 'garmin' | 'ai'
  * the same thing — and has to be said out loud, or it is indistinguishable from nothing
  * having happened. 'timeout' means still running when the poll gave up, not failed.
  */
-export type RefreshOutcome = 'changed' | 'unchanged' | 'failed' | 'timeout'
+export type RefreshOutcome = 'changed' | 'unchanged' | 'failed' | 'timeout' | 'cancelled'
 
 export interface PausedResponse {
   paused: true

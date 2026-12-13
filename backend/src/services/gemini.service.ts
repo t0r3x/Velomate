@@ -191,11 +191,29 @@ const MAX_GEMINI_ATTEMPTS = 4;
 const GEMINI_TIMEOUT_MS = 420_000;
 
 /**
+ * Thrown when the athlete stops a plan or free generation (cancelGeneration()). Nothing is
+ * written: the plan or suggestion on screen stays, and no fallback model is tried.
+ */
+export class GenerationCancelledError extends Error {
+  constructor() { super('Generation cancelled'); this.name = 'GenerationCancelledError'; }
+}
+export const isGenerationCancelled = (err: unknown): boolean => err instanceof GenerationCancelledError;
+
+/** A wait between retries that ends at once, with GenerationCancelledError, when the signal aborts. */
+const waitUnlessCancelled = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new GenerationCancelledError());
+    const onAbort = () => { clearTimeout(timer); reject(new GenerationCancelledError()); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/**
  * POST a generateContent request, retrying transient failures. A 429 honours Retry-After
  * (quota exhaustion sends a long one); a 5xx backs off 3s, 6s, 12s, because an overloaded
  * model needs longer to recover than a rate window does.
  */
-const callGemini = async (label: string, model: string, key: string, body: object, deadline?: number): Promise<any> => {
+const callGemini = async (label: string, model: string, key: string, body: object, deadline?: number, signal?: AbortSignal): Promise<any> => {
   const startedAt = Date.now();
   for (let attempt = 1; ; attempt++) {
     try {
@@ -207,11 +225,12 @@ const callGemini = async (label: string, model: string, key: string, body: objec
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
         body,
         // With a deadline (a fallback model is waiting) an attempt gets only what is left of it.
-        { timeout: deadline ? Math.max(1_000, Math.min(GEMINI_TIMEOUT_MS, deadline - Date.now())) : GEMINI_TIMEOUT_MS }
+        { timeout: deadline ? Math.max(1_000, Math.min(GEMINI_TIMEOUT_MS, deadline - Date.now())) : GEMINI_TIMEOUT_MS, signal }
       );
       logUsage(label, startedAt, response);
       return response;
     } catch (err: any) {
+      if (signal?.aborted) throw new GenerationCancelledError();
       const status = err.response?.status;
       const reason = err.response?.data?.error?.message ?? err.message;
       if (!RETRYABLE_STATUSES.has(status) || attempt >= MAX_GEMINI_ATTEMPTS) {
@@ -229,7 +248,7 @@ const callGemini = async (label: string, model: string, key: string, body: objec
         throw err;
       }
       logger.warn(`[Gemini] ${label}: ${status} (${reason}) — retry ${attempt}/${MAX_GEMINI_ATTEMPTS - 1} in ${waitMs}ms`);
-      await new Promise(resolve => setTimeout(resolve, waitMs));
+      await waitUnlessCancelled(waitMs, signal);
     }
   }
 };
@@ -266,17 +285,20 @@ const callGeminiWithFallback = async (
   key: string,
   buildBody: (model: string) => object,
   recordModel = true,
-  fallbackAfterMs = FALLBACK_AFTER_MS
+  fallbackAfterMs = FALLBACK_AFTER_MS,
+  signal?: AbortSignal
 ): Promise<{ response: any; model: string }> => {
   while (models.length > 0) {
     const [model, next] = models;
     try {
-      const response = await callGemini(label, model, key, buildBody(model), next ? Date.now() + fallbackAfterMs : undefined);
+      const response = await callGemini(label, model, key, buildBody(model), next ? Date.now() + fallbackAfterMs : undefined, signal);
       // The header shows when the last plan came from a fallback model rather than the chosen one.
       // Calls that are not a plan or suggestion (the route planner) leave that record alone.
       if (recordModel) setSetting('gemini_last_model', model);
       return { response, model };
     } catch (err: any) {
+      // Stopped by the athlete: not a model failure, and no reason to ask the next model.
+      if (isGenerationCancelled(err)) throw err;
       failuresOf(models).push({ model, reason: aiFailReason(err) });
       if (!next) throw withFailures(err, failuresOf(models));
       const status = err.response?.status;
@@ -1207,6 +1229,47 @@ const coachViewContext = (include = true): { ctx: CoachViewContext | null; block
  */
 let planGenerationInFlight: Promise<any> | null = null;
 
+/** The running generation's abort switch per mode, set by _generatePlan() / _generateFree(). */
+const generationAborts: { plan: AbortController | null; free: AbortController | null } = { plan: null, free: null };
+
+/**
+ * What the running run (or its queued follow-up) was for beyond "look again": a resume's pause
+ * context, a move to today's pinned type. A cancel must not lose them, or the next plan forgets
+ * the pause or replaces the workout the athlete moved to today; cancelGeneration() hands them
+ * to the next run as a carry. A pin only holds on the day it was made.
+ */
+interface PlanRunArgs { pauseContext?: PauseContext; pinnedTodayType?: string; day: string }
+let runningPlanArgs: PlanRunArgs | null = null;
+let planCarry: PlanRunArgs | null = null;
+let runningFreePause: PauseContext | undefined;
+let freeCarry: PauseContext | undefined;
+
+/**
+ * The athlete stops an update: the running Gemini request (or the wait before its retry) is
+ * aborted and nothing is written, so the plan or suggestion on screen stays. A queued follow-up
+ * run goes too; whatever it was for (a check-in, a rating) is stored and read by the next
+ * generation. A refresh's "the athlete asked for another one" is forgotten: they changed their
+ * mind. Returns whether anything was running.
+ */
+export const cancelGeneration = (mode: 'plan' | 'free'): boolean => {
+  const abort = generationAborts[mode];
+  let cancelled = false;
+  if (mode === 'plan') {
+    const pauseContext    = planFollowUp?.pauseContext    ?? (abort ? runningPlanArgs?.pauseContext : undefined);
+    const pinnedTodayType = planFollowUp?.pinnedTodayType ?? (abort ? runningPlanArgs?.pinnedTodayType : undefined);
+    if (pauseContext || pinnedTodayType) planCarry = { pauseContext, pinnedTodayType, day: localDate() };
+    if (planFollowUp) { planFollowUp = null; cancelled = true; }
+  } else {
+    const pauseContext = freeFollowUp?.pauseContext ?? (abort ? runningFreePause : undefined);
+    if (pauseContext) freeCarry = pauseContext;
+    if (freeFollowUp) { freeFollowUp = null; cancelled = true; }
+    rejectedSuggestionIds.clear();
+  }
+  if (abort && !abort.signal.aborted) { abort.abort(); cancelled = true; }
+  if (cancelled) logger.info(`[Gemini] ${mode === 'plan' ? 'Plan generation' : 'Free suggestion'} cancelled by the athlete`);
+  return cancelled;
+};
+
 /** True while a plan or free suggestion is being generated — lets the API tell the UI the truth. */
 export const isGenerationInFlight = (): boolean =>
   planGenerationInFlight !== null || freeGenerationInFlight !== null ||
@@ -1238,36 +1301,50 @@ export const generateRecommendation = (previousPlan?: PlanEntry[], pauseContext?
     if (!planFollowUpPromise) {
       logger.info('[Gemini] Plan generation in flight but the plan just changed — queuing one follow-up run');
       planFollowUpPromise = planGenerationInFlight.catch(() => undefined).then(() => {
-        const args = planFollowUp ?? {};
+        const args = planFollowUp;
         planFollowUp = null;
         planFollowUpPromise = null;
+        // Dropped by cancelGeneration(): rejected, not resolved, so no caller stamps
+        // gemini_last_generated for a run that never happened (that held off the next one 23h).
+        if (!args) throw new GenerationCancelledError();
         return generateRecommendation(getStoredRecommendation()?.weeklyPlan, args.pauseContext, args.pinnedTodayType);
       });
     }
     return planFollowUpPromise;
   }
+  if (planCarry) {
+    pauseContext ??= planCarry.pauseContext;
+    if (!pinnedTodayType && planCarry.day === localDate()) pinnedTodayType = planCarry.pinnedTodayType;
+    planCarry = null;
+  }
+  runningPlanArgs = { pauseContext, pinnedTodayType, day: localDate() };
   planGenerationInFlight = _generatePlan(previousPlan, pauseContext, pinnedTodayType)
-    .finally(() => { planGenerationInFlight = null; });
+    .finally(() => { planGenerationInFlight = null; runningPlanArgs = null; });
   return planGenerationInFlight;
 };
 
 const _generatePlan = async (previousPlan?: PlanEntry[], pauseContext?: PauseContext, pinnedTodayType?: string): Promise<any> => {
   const key = getGeminiKey();
   if (!key) throw new Error('GEMINI_KEY_NOT_CONFIGURED');
+  const abort = new AbortController();
+  generationAborts.plan = abort;
+  try {
+    // Retry with progressively smaller activity windows if Gemini truncates the response
+    const ACTIVITY_WINDOWS = [21, 14, 10];
+    const models = getModelChain();
 
-  // Retry with progressively smaller activity windows if Gemini truncates the response
-  const ACTIVITY_WINDOWS = [21, 14, 10];
-  const models = getModelChain();
-
-  for (const activityDays of ACTIVITY_WINDOWS) {
-    const result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0]);
-    if (result.truncated) {
-      logger.warn(`[Gemini] Response truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
-      continue;
+    for (const activityDays of ACTIVITY_WINDOWS) {
+      const result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0], abort.signal);
+      if (result.truncated) {
+        logger.warn(`[Gemini] Response truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
+        continue;
+      }
+      return result.value;
     }
-    return result.value;
+    throw new Error('[Gemini] Response truncated even with minimal activity window (10 days). Try a model with higher output limits.');
+  } finally {
+    if (generationAborts.plan === abort) generationAborts.plan = null;
   }
-  throw new Error('[Gemini] Response truncated even with minimal activity window (10 days). Try a model with higher output limits.');
 };
 
 const _attemptGeneration = async (
@@ -1276,7 +1353,8 @@ const _attemptGeneration = async (
   activityDays: number,
   models: string[],
   pinnedTodayType?: string,
-  withCoachView = true
+  withCoachView = true,
+  signal?: AbortSignal
 ): Promise<{ truncated: true } | { truncated: false; value: any }> => {
   const key = getGeminiKey()!;
   const coachView = coachViewContext(withCoachView);
@@ -1304,7 +1382,7 @@ const _attemptGeneration = async (
       maxOutputTokens: 16384,
       thinkingConfig: thinkingConfigFor(model)
     }
-  }));
+  }), true, FALLBACK_AFTER_MS, signal);
 
   const candidate  = response.data?.candidates?.[0];
   const parts: any[] = candidate?.content?.parts || [];
@@ -1713,44 +1791,55 @@ export const generateFreeSuggestion = (pauseContext?: PauseContext, athleteReque
     if (!freeFollowUpPromise) {
       logger.info('[Gemini] Free suggestion generation in flight but something just changed — queuing one follow-up run');
       freeFollowUpPromise = freeGenerationInFlight.catch(() => undefined).then(() => {
-        const args = freeFollowUp ?? {};
+        const args = freeFollowUp;
         freeFollowUp = null;
         freeFollowUpPromise = null;
+        // Dropped by cancelGeneration(): rejected, see the plan's follow-up.
+        if (!args) throw new GenerationCancelledError();
         return generateFreeSuggestion(args.pauseContext);
       });
     }
     return freeFollowUpPromise;
   }
+  pauseContext ??= freeCarry;
+  freeCarry = undefined;
+  runningFreePause = pauseContext;
   freeGenerationInFlight = _generateFree(pauseContext)
-    .finally(() => { freeGenerationInFlight = null; });
+    .finally(() => { freeGenerationInFlight = null; runningFreePause = undefined; });
   return freeGenerationInFlight;
 };
 
 const _generateFree = async (pauseContext?: PauseContext): Promise<FreeSuggestion | null> => {
   const key = getGeminiKey();
   if (!key) throw new Error('GEMINI_KEY_NOT_CONFIGURED');
+  const abort = new AbortController();
+  generationAborts.free = abort;
+  try {
+    // Same shrinking-window retry as the plan: a single workout rarely truncates, but the
+    // activity JSON is the same size and a small-output model can still run out of room.
+    const ACTIVITY_WINDOWS = [21, 14, 10];
+    const models = getModelChain();
 
-  // Same shrinking-window retry as the plan: a single workout rarely truncates, but the
-  // activity JSON is the same size and a small-output model can still run out of room.
-  const ACTIVITY_WINDOWS = [21, 14, 10];
-  const models = getModelChain();
-
-  for (const activityDays of ACTIVITY_WINDOWS) {
-    const result = await _attemptFreeGeneration(pauseContext, activityDays, models, activityDays === ACTIVITY_WINDOWS[0]);
-    if (result.truncated) {
-      logger.warn(`[Gemini] Free suggestion truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
-      continue;
+    for (const activityDays of ACTIVITY_WINDOWS) {
+      const result = await _attemptFreeGeneration(pauseContext, activityDays, models, activityDays === ACTIVITY_WINDOWS[0], abort.signal);
+      if (result.truncated) {
+        logger.warn(`[Gemini] Free suggestion truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
+        continue;
+      }
+      return result.value;
     }
-    return result.value;
+    throw new Error('[Gemini] Free suggestion truncated even with minimal activity window (10 days). Try a model with higher output limits.');
+  } finally {
+    if (generationAborts.free === abort) generationAborts.free = null;
   }
-  throw new Error('[Gemini] Free suggestion truncated even with minimal activity window (10 days). Try a model with higher output limits.');
 };
 
 const _attemptFreeGeneration = async (
   pauseContext: PauseContext | undefined,
   activityDays: number,
   models: string[],
-  withCoachView = true
+  withCoachView = true,
+  signal?: AbortSignal
 ): Promise<{ truncated: true } | { truncated: false; value: FreeSuggestion | null }> => {
   const key     = getGeminiKey()!;
   const current = getCurrentFreeSuggestion();
@@ -1776,7 +1865,7 @@ const _attemptFreeGeneration = async (
       maxOutputTokens: 16384,
       thinkingConfig: thinkingConfigFor(model)
     }
-  }));
+  }), true, FALLBACK_AFTER_MS, signal);
 
   const candidate    = response.data?.candidates?.[0];
   const parts: any[] = candidate?.content?.parts || [];

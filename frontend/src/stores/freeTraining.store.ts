@@ -4,12 +4,14 @@ import {
   getFreeTraining,
   postFreeTrainingRefresh,
   postFreeTrainingDismiss,
+  postFreeTrainingCancel,
   postFreeTrainingSync,
   postPauseTraining,
   postResumeTraining
 } from '@/api/client'
 import { useAuthStore } from '@/stores/auth.store'
 import { REFRESH_POLL_ATTEMPTS, POLL_HARD_CAP } from '@/utils'
+import { createPollCanceller } from '@/utils/pollCanceller'
 import type { FreeSuggestion, FreeState, RefreshOutcome, RefreshStep, SyncResult } from '@/types'
 
 /**
@@ -33,6 +35,7 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
   const isRegenerating = computed(() => indicatorPolls.value > 0)
   /** Which half of an explicit refresh is running — see recommendation.store. */
   const refreshStep = ref<RefreshStep | null>(null)
+  const canceller = createPollCanceller()
 
   /** A Rest suggestion is real advice, but there is no workout file to push to Garmin. */
   const isSyncable = computed(() =>
@@ -101,8 +104,14 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
     if (isFirstGeneration) state.value = 'loading'
     refreshStep.value = 'garmin'
     errorMessage.value = ''
+    const epoch = canceller.epoch
     try {
       const result = await postFreeTrainingRefresh()
+      // Cancelled during the Garmin step: the AI run started after the cancel went out.
+      if (canceller.epoch !== epoch) {
+        if (result.regenerating) await postFreeTrainingCancel().catch(() => undefined)
+        return 'cancelled'
+      }
       applyPayload(result)
       if (!result.regenerating) return 'changed'
       refreshStep.value = 'ai'
@@ -133,6 +142,16 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
       await fetchCached()
       return 'failed'
     }
+  }
+
+  /**
+   * Stop the update that is running, whatever started it. The backend aborts the AI call and
+   * writes nothing (after a dismiss the dismissed suggestion comes back); the polls end at once.
+   */
+  async function cancel() {
+    canceller.cancel()
+    try { await postFreeTrainingCancel() } catch (err) { console.error('[FreeTraining] cancel failed:', err) }
+    await fetchCached()
   }
 
   /**
@@ -201,6 +220,7 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
     detectFailure = false
   ): Promise<RefreshOutcome> {
     const previousType = suggestion.value?.workoutType
+    const epoch = canceller.epoch
     if (showIndicator) indicatorPolls.value++
     try {
       // maxAttempts counts only polls with nothing in flight; see POLL_HARD_CAP.
@@ -208,7 +228,8 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
       /** Set once a new suggestion has arrived, kept while a follow-up run is still going. */
       let arrived: RefreshOutcome | null = null
       for (let i = 0; i < POLL_HARD_CAP && idle < maxAttempts; i++) {
-        await new Promise<void>(r => setTimeout(r, 4000))
+        await canceller.nap(4000)
+        if (canceller.epoch !== epoch) return 'cancelled'
         try {
           const data = await getFreeTraining()
           if ('notConfigured' in data || 'paused' in data) return arrived ?? 'failed'
@@ -257,6 +278,7 @@ export const useFreeTrainingStore = defineStore('freeTraining', () => {
     fetchCached,
     pollForUpdate,
     refresh,
+    cancel,
     dismiss,
     syncWorkout,
     pauseTraining,

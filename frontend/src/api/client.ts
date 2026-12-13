@@ -232,6 +232,9 @@ export const getRecommendation = () =>
 export const postRefreshRecommendation = () =>
   request<Recommendation>('/api/recommendation/refresh', { method: 'POST' })
 
+export const postCancelRecommendation = () =>
+  request<{ cancelled: boolean }>('/api/recommendation/cancel', { method: 'POST' })
+
 export const postSkipToday = (date?: string) =>
   request<Recommendation>('/api/recommendation/skip-today', {
     method: 'POST',
@@ -262,6 +265,9 @@ export const getFreeTraining = () =>
 
 export const postFreeTrainingRefresh = () =>
   request<FreeTraining>('/api/free-training/refresh', { method: 'POST' })
+
+export const postFreeTrainingCancel = () =>
+  request<{ cancelled: boolean }>('/api/free-training/cancel', { method: 'POST' })
 
 export const postFreeTrainingDismiss = () =>
   request<FreeTraining>('/api/free-training/dismiss', { method: 'POST' })

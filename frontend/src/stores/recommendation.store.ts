@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 import {
   getRecommendation,
   postRefreshRecommendation,
+  postCancelRecommendation,
   postSkipToday,
   postReschedule,
   postSyncWorkouts,
@@ -14,6 +15,7 @@ import {
 import { useClock } from '@/composables/useClock'
 import { useAuthStore } from '@/stores/auth.store'
 import { isoDate, REFRESH_POLL_ATTEMPTS, POLL_HARD_CAP } from '@/utils'
+import { createPollCanceller } from '@/utils/pollCanceller'
 import type { Recommendation, RecState, RefreshOutcome, RefreshStep, SyncResult } from '@/types'
 
 /** Workout types that become a Garmin workout (SYNCABLE_TYPES in the backend's workout.service). */
@@ -42,6 +44,7 @@ export const useRecommendationStore = defineStore('recommendation', () => {
   /** Which half of an explicit refresh is running: the Garmin sync the backend does first,
    *  then the AI. Null outside a refresh. Lets the card say what it is waiting on. */
   const refreshStep = ref<RefreshStep | null>(null)
+  const canceller = createPollCanceller()
 
   /**
    * Something the sync would send: a planned workout (not Rest) from today to today+6, local
@@ -106,8 +109,14 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     if (isFirstGeneration) state.value = 'loading'
     refreshStep.value = 'garmin'
     errorMessage.value = ''
+    const epoch = canceller.epoch
     try {
       const result = await postRefreshRecommendation()
+      // Cancelled during the Garmin step: the AI run started after the cancel went out.
+      if (canceller.epoch !== epoch) {
+        if (result.regenerating) await postCancelRecommendation().catch(() => undefined)
+        return 'cancelled'
+      }
       recommendation.value = result
       state.value = 'loaded'
       if (!result.regenerating) return 'changed'
@@ -175,6 +184,7 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     showIndicator = false,
     detectFailure = false
   ): Promise<RefreshOutcome> {
+    const epoch = canceller.epoch
     if (showIndicator) indicatorPolls.value++
     try {
       // maxAttempts counts only polls with nothing in flight; see POLL_HARD_CAP.
@@ -182,7 +192,8 @@ export const useRecommendationStore = defineStore('recommendation', () => {
       /** Set once a new plan has arrived: the outcome, kept while a follow-up run is still going. */
       let arrived: RefreshOutcome | null = null
       for (let i = 0; i < POLL_HARD_CAP && idle < maxAttempts; i++) {
-        await new Promise<void>(r => setTimeout(r, 4000))
+        await canceller.nap(4000)
+        if (canceller.epoch !== epoch) return 'cancelled'
         try {
           const data = await getRecommendation()
           if ('notConfigured' in data || 'noData' in data || 'paused' in data) return arrived ?? 'failed'
@@ -206,6 +217,16 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     } finally {
       if (showIndicator) indicatorPolls.value--
     }
+  }
+
+  /**
+   * Stop the update that is running, whatever started it. The backend aborts the AI call and
+   * writes nothing (after a dismiss the dismissed suggestion comes back); the polls end at once.
+   */
+  async function cancel() {
+    canceller.cancel()
+    try { await postCancelRecommendation() } catch (err) { console.error('[Recommendation] cancel failed:', err) }
+    await fetchCached()
   }
 
   async function pauseTraining(reason?: string): Promise<boolean> {
@@ -262,6 +283,7 @@ export const useRecommendationStore = defineStore('recommendation', () => {
     fetchCached,
     pollForUpdate,
     refresh,
+    cancel,
     skipToday,
     reschedule,
     pauseTraining,

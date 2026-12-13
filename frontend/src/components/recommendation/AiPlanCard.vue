@@ -58,6 +58,7 @@
         </dl>
       </HelpPopover>
       <div v-if="recStore.state === 'loaded'" class="card-header-actions">
+        <span v-if="statusText" class="ai-rec-status">{{ statusText }}</span>
         <!-- Only when the latest update actually has something to say (never on a first plan). -->
         <button
           v-if="hasChangeInfo"
@@ -71,8 +72,19 @@
         <button class="btn-icon-sm btn-icon-pause" title="Pause training (injury, illness or travel)" :disabled="pausing" @click="handlePause">
           <i class="fa-solid" :class="pausing ? 'fa-spinner fa-spin' : 'fa-circle-pause'"></i>
         </button>
-        <button class="btn-icon-sm" title="Refresh recommendation" :disabled="isUpdating" @click="handleRefresh">
+        <!-- While an update runs this button stops it: the spinner turns into a cross on hover (a
+             cross outright on touch screens). Not during the Garmin step, so a double-click on
+             Refresh does not stop the refresh it just started. -->
+        <button
+          class="btn-icon-sm btn-icon-refresh"
+          :class="{ 'is-busy': isUpdating }"
+          :title="isUpdating ? 'Stop updating' : 'Refresh recommendation'"
+          :aria-label="isUpdating ? 'Stop updating' : 'Refresh recommendation'"
+          :disabled="cancelling || recStore.refreshStep === 'garmin'"
+          @click="isUpdating ? handleCancel() : handleRefresh()"
+        >
           <i class="fa-solid" :class="isUpdating ? 'fa-spinner fa-spin' : 'fa-rotate'"></i>
+          <i v-if="isUpdating" class="fa-solid fa-xmark btn-icon-cancel" aria-hidden="true"></i>
         </button>
       </div>
     </div>
@@ -135,13 +147,8 @@
       <!-- State: loaded -->
       <div v-show="recStore.state === 'loaded'" class="ai-rec-state">
         <template v-if="rec">
-          <!-- One status line from click to result, naming the step it is waiting on. The
-               plan below stays visible but dimmed: it is about to be replaced. -->
-          <p v-if="statusText" class="ai-rec-regenerating">
-            <i class="fa-solid fa-spinner fa-spin"></i><span>{{ statusText }}</span>
-          </p>
           <!-- Not the chosen model: the athlete should know who wrote this plan and its scores. -->
-          <AiFallbackNote v-else :fallback="rec.aiFallback" what="This plan" class="ai-rec-fallback" />
+          <AiFallbackNote :fallback="rec.aiFallback" what="This plan" class="ai-rec-fallback" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <!-- This week: rolling "today onwards" window — always shows the next 7 days in
@@ -254,14 +261,22 @@ async function handleGenerateFirst() {
 const isUpdating = computed(() => recStore.refreshStep !== null || recStore.isRegenerating)
 
 const statusText = computed(() => {
-  if (recStore.refreshStep === 'garmin') return 'Checking Garmin for new rides…'
-  if (recStore.refreshStep === 'ai')     return 'Reworking your plan…'
-  if (recStore.isRegenerating)           return 'Your plan is being updated…'
+  if (recStore.refreshStep === 'garmin') return 'Checking Garmin…'
+  if (recStore.refreshStep !== null || recStore.isRegenerating) return 'Updating…'
   return ''
 })
 
+const cancelling = ref(false)
+
+/** Stops the running update; what is on screen stays. */
+async function handleCancel() {
+  cancelling.value = true
+  try { await recStore.cancel() } finally { cancelling.value = false }
+}
+
 async function handleRefresh() {
   const outcome = await recStore.refresh()
+  if (outcome === 'cancelled') return   // the athlete stopped it: nothing to report
   const changed = rec.value?.changedEntries?.length ?? 0
 
   if (outcome === 'changed') {
