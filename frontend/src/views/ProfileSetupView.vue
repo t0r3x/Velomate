@@ -156,19 +156,36 @@
                 : 'The AI will prefer these days for long endurance rides.' }}
             </p>
 
-            <!-- ── Goals & Preferences ── -->
+            <!-- ── Goal Event ── -->
+            <div class="tp-section-label tp-section-divider">
+              <i class="fa-solid fa-flag-checkered"></i>
+              Goal Event
+            </div>
+            <div class="ps-goal-row">
+              <input
+                v-model="goalName" type="text" class="ps-goal-name" :maxlength="GOAL_NAME_MAX"
+                placeholder="e.g. Gravel tour, 120 km" aria-label="Event name"
+              >
+              <input v-model="goalDate" type="date" class="ps-goal-date" :min="today" aria-label="Event date">
+              <button v-if="goalName || goalDate" type="button" class="btn btn-secondary btn-sm" @click="goalName = ''; goalDate = ''">
+                <span>Clear</span>
+              </button>
+            </div>
+            <p class="helper-text tp-hint">{{ goalHint }}</p>
+
+            <!-- ── Other goals & constraints ── -->
             <div class="tp-section-label tp-section-divider">
               <i class="fa-solid fa-bullseye"></i>
-              Goals &amp; Preferences
+              Other Goals &amp; Constraints
             </div>
             <textarea
               v-model="goals"
               class="goals-textarea"
-              placeholder="e.g. Build stamina for a 100 km ride in August, no more than 3 sessions a week, etc."
+              placeholder="e.g. Build stamina for longer rides, no more than 3 sessions a week, long rides max 2.5 h, I ride a road bike and a gravel bike"
               maxlength="500"
               rows="3"
             ></textarea>
-            <p class="helper-text tp-hint">Share your goals, events, or constraints. The AI uses this as secondary input alongside your training data.</p>
+            <p class="helper-text tp-hint">Anything else the coach should know: what you want from your riding, your time, your bikes. A race or tour with a date goes in Goal Event above.</p>
 
             <!-- ── Auto-pause ── -->
             <div class="tp-section-label tp-section-divider">
@@ -212,7 +229,13 @@ import { useActivitiesStore } from '@/stores/activities.store'
 import { useToast }    from '@/composables/useToast'
 import { calcZones }   from '@/composables/useZones'
 import type { HrZones } from '@/types'
-import { getTrainingGoals, postTrainingGoals } from '@/api/client'
+import { getTrainingGoals, postTrainingGoals, apiErrorText } from '@/api/client'
+import { useClock } from '@/composables/useClock'
+import { useReplacedWorkoutWarning } from '@/composables/useReplacedWorkoutWarning'
+import { useRecommendationStore } from '@/stores/recommendation.store'
+import { useFreeTrainingStore } from '@/stores/freeTraining.store'
+import { goalStatus, countdown, GOAL_NAME_MAX, PHASE_LABELS } from '@/utils/goalEvent'
+
 import HrZonesBar from '@/components/profile/HrZonesBar.vue'
 
 const ALL_DAYS = [
@@ -233,6 +256,8 @@ const profileStore   = useProfileStore()
 const settingsStore  = useSettingsStore()
 const activitiesStore = useActivitiesStore()
 const { show }       = useToast()
+const recStore       = useRecommendationStore()
+const freeStore      = useFreeTrainingStore()
 
 // Form state
 const maxHr        = ref(profileStore.profile?.maxHr ?? 190)
@@ -243,6 +268,24 @@ const lthr         = ref(profileStore.profile?.lthr  ?? 165)
 const zones        = ref<HrZones>(profileStore.profile?.zones ?? calcZones(lthr.value, maxHr.value))
 const selectedDays        = ref<string[]>([...settingsStore.preferredLongRideDays])
 const goals               = ref('')
+// The goal event: both fields, or neither. Saved only when it differs from the stored one.
+const goalName            = ref(settingsStore.goalEvent?.name ?? '')
+const goalDate            = ref(settingsStore.goalEvent?.date ?? '')
+const { today }           = useClock()
+const warnReplaced        = useReplacedWorkoutWarning()
+const goalPreview = computed(() =>
+  goalName.value.trim() && goalDate.value ? goalStatus({ name: goalName.value.trim(), date: goalDate.value }, today.value) : null)
+const goalHint = computed(() => {
+  const s = goalPreview.value
+  if (!s && goalName.value.trim() && goalDate.value && goalDate.value < today.value) {
+    return 'This event is behind you, so the coach no longer plans around it. Clear it, or set your next one.'
+  }
+  if (s && s.daysToGo < 0) {
+    return `The event was ${countdown(s.daysToGo)}: the coach keeps the days after it easy, then plans as usual. Set your next one whenever you like.`
+  }
+  if (!s) return 'Optional. A race, tour or big ride with a date: the coach plans the weeks towards it (base, build, peak) and tapers in the last 10 days, so you arrive fresh.'
+  return `The coach plans towards it. Right now: ${PHASE_LABELS[s.phase].toLowerCase()} (${countdown(s.daysToGo)}). The event day itself stays free of workouts.`
+})
 const inactivityPauseDays = ref(settingsStore.inactivityPauseDays)
 const freeTrainingMode    = ref(settingsStore.freeTrainingMode)
 // '' when the field is emptied (v-model.number leaves a blank input as a string)
@@ -408,6 +451,21 @@ async function handleConfirm() {
   }
   // Checked here because the input is not inside a <form>, so its min/max are never enforced,
   // and the backend's 400 used to disappear behind a "Training Profile Updated" toast.
+  const name = goalName.value.trim()
+  if (!!name !== !!goalDate.value) {
+    show('error', 'Check your goal event', 'Give the event both a name and a date, or clear both.')
+    return
+  }
+  const goalNext = name ? { name, date: goalDate.value } : null
+  const stored = settingsStore.goalEvent
+  const goalChanged = (goalNext?.name ?? '') !== (stored?.name ?? '') || (goalNext?.date ?? '') !== (stored?.date ?? '')
+  // Only a date the athlete just typed is held to "not in the past": an event that has since
+  // passed stays stored (the coach uses it for the recovery days after), and must not block
+  // saving the rest of the profile.
+  if (goalChanged && goalDate.value && goalDate.value < today.value) {
+    show('error', 'Check your goal event', 'The event date has already passed.')
+    return
+  }
   const pauseDays = Number(inactivityPauseDays.value)
   if (!Number.isInteger(pauseDays) || pauseDays < 1 || pauseDays > 365) {
     show('error', 'Check auto-pause', 'Auto-pause must be a whole number of days between 1 and 365.')
@@ -445,6 +503,20 @@ async function handleConfirm() {
     if (failed.length) {
       show('error', 'Partly saved', `Your zones were saved, but ${failed.join(', ')} could not be. Please try again.`)
       return
+    }
+    // Last, and on its own: the server re-plans when the event changed, and its 400 has a message.
+    if (goalChanged) {
+      try {
+        const res = await settingsStore.saveGoalEvent(goalNext)
+        warnReplaced(res.replacedSyncedWorkout)
+        if (res.regenerating) {
+          if (settingsStore.freeTrainingMode) freeStore.pollForUpdate(freeStore.suggestion?.generatedAt, 20, true)
+          else recStore.pollForUpdate(recStore.recommendation?.generatedAt, 20, true)
+        }
+      } catch (err) {
+        show('error', 'Partly saved', `Your profile was saved, but the goal event was not. ${apiErrorText(err) ?? "Please try again."}`)
+        return
+      }
     }
     if (props.modalMode) {
       if (modeChanged) {

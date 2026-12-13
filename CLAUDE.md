@@ -18,6 +18,8 @@ npm run electron:dev        # build backend, then launch frontend dev server + E
 npm run electron:build      # build everything, package installers (dist-electron/), no publish
 npm run electron:publish    # same, but uploads installers as a GitHub Release (needs GH_TOKEN, repo scope)
 npm run electron:rebuild    # rebuild better-sqlite3's native binding against Electron's Node ABI
+npm run test:unit           # unit tests (node:test via tsx, backend/src/test/unit/): no network, no AI
+npm run test:plans          # AI plan test harness, six synthetic athletes (spends Gemini quota)
 ```
 
 In dev, the frontend on :5173 proxies API calls to :2012. In a build (Docker, Node-only, packaged Electron), Express serves `frontend/dist` directly. Backend port: `process.env.PORT || 2012`.
@@ -42,6 +44,8 @@ velomate/
 │   │       ├── gemini.service.ts      ← Gemini API, prompt building, auto-skip detection, parseZones()
 │   │       ├── review.service.ts      ← Trend card "Coach's view": its prompt data block + storing the answer
 │   │       ├── ride-metrics.ts        ← parseZones, hrGapMinutes, fitness/fatigue/form (mirrors trainingLoad.ts)
+│   │       ├── goal-event.ts          ← goal event: sanitize, phase from the calendar, prompt block (mirrors utils/goalEvent.ts)
+│   │       ├── plan-rules.ts          ← FREQUENCY / SPACING checked in code after the model answered
 │   │       ├── activity.service.ts    ← Garmin activity fetch + mapping
 │   │       ├── garmin.service.ts / sso.service.ts ← OAuth2/session, SSO login + MFA
 │   │       ├── profile.service.ts     ← HR profile calc + config.json fallback
@@ -51,6 +55,7 @@ velomate/
 │   │       ├── komoot.service.ts      ← Komoot Highlights, Komoot routing with surface, Photon place search
 │   │       ├── garmin-routes.service.ts ← Garmin popularity routing, unpaved sections, round trips, courses
 │   │       └── ridden.service.ts      ← adventure mode: past ride tracks and the "ridden before" grid
+│   ├── src/test/unit/                 ← unit tests (own tsconfig.test.json: "@/" points at frontend/src for mirror tests)
 │   ├── scripts/copy-prompts.js        ← build step: src/prompts/**/*.md → dist/prompts
 │   └── config.json                    ← HR profile fallback (legacy, still read/written)
 └── frontend/src/
@@ -105,7 +110,8 @@ planned_route -- route planner: one generated or saved route per row
   surfaceLine TEXT (one letter per geometry point: p paved, c cobbles, g gravel, t unpaved, s singletrack, u unknown;
                ignored unless its length matches the geometry),
   surfaceChecked INTEGER (1 = surfaceLine is Komoot's for the whole line, way types included;
-                 2 = that plus Komoot's MTB trails laid over it: `trailsChecked`)
+                 2 = that plus Komoot's MTB trails laid over it: `trailsChecked`),
+  issues TEXT (JSON RouteIssue[]: komoot-down | garmin-altitude | no-elevation | no-highlights | type-guessed; NULL = none)
 
 highlight_dates -- Komoot highlight id PK, createdAt, lastActivityAt (newest tip/photo seen), fetchedAt (refetched after 30 days)
 
@@ -116,7 +122,8 @@ activity_track -- activityId PK, geometry (JSON [[lat,lng],...] thinned to 40 m;
 
 recommendation -- id=1 singleton: current AI training plan
   workoutType, reason, priority, weeklyPlan (JSON PlanEntry[]), nextWeekOverview (legacy),
-  nextWeekFocus, changeNote, changedEntries (JSON PlanChange[]), loadAssessment (JSON), generatedAt
+  nextWeekFocus, changeNote, changedEntries (JSON PlanChange[]), loadAssessment (JSON), generatedAt,
+  aiFallback (JSON), garminStale (JSON { lastSync } when made while the last Garmin sync had failed; also on free_suggestion)
 ```
 
 - **`nextWeekOverview` is legacy**: `upsertRecommendation()` always writes NULL. Don't resurrect it; `nextWeekFocus` (1-2 sentences on the theme of `weeklyPlan[7..13]`) replaced it.
@@ -186,7 +193,8 @@ Runs at startup, then hourly:
 - `temperature: 0.2` (low on purpose: plan stability). `thinkingConfigFor(model)`: `{ thinkingLevel: 'low' }` for non-lite Gemini 3+ (incl. Gemini 4 Hydrogen, which refuses `minimal`), nothing otherwise (2.x/Gemma reject it). `logUsage()` logs duration and tokens; check it before changing the level.
 - **Single-flight**: `planGenerationInFlight` / `freeGenerationInFlight`; a concurrent caller joins the running generation. Callers that just changed something (check-in, rating, skip, move, resume, dismiss, explicit free refresh) pass `{ afterChange: true }` and get **one** follow-up run afterwards (`planFollowUp` / `freeFollowUp`), since the running prompt predates their change. `isGenerationInFlight()` counts a queued follow-up.
 - Only `weeklyPlan[0..6]` get a `structure` (`STRUCTURED_WINDOW_DAYS`); days 7-13 are typed outlines. Only week one is synced and the plan regenerates daily. Don't restore structures for week two (it doubled output tokens and caused truncation).
-- Validation: exactly 14 entries (`PLAN_WINDOW_DAYS`), every type valid (`normalizeWorkoutType()` fixes spelling, anything else fails and keeps the previous plan). `weeklyPlan[0]` is authoritative over `today.type`. Dates are set from the calendar, never trusted from the model. A pinned today is enforced in code (structure dropped). Bad priority → medium.
+- Validation: exactly 14 entries (`PLAN_WINDOW_DAYS`), every type valid (`normalizeWorkoutType()` fixes spelling, anything else fails and keeps the previous plan). `weeklyPlan[0]` is authoritative over `today.type`. Dates are set from the calendar, never trusted from the model. A pinned today is enforced in code (structure dropped). The goal event's day is enforced as a Rest entry naming the event (not over a pin). Bad priority → medium.
+- **FREQUENCY and SPACING are checked in code** (`planRuleViolations()`, `plan-rules.ts`) on the merged plan, before anything is stored: a first answer that breaks them is asked for **once** more, with `plan/rule-correction.md` (the broken rules + the previous types) appended after the pinned reminder; that second answer is stored whatever it says (logged), and when it fails or comes back cut off the first answer is stored after all (`accept()`: the answer handling in `_attemptGeneration` is a re-runnable `apply()` that reads the live plan again), so a 429 on the second chance never costs the update. Only days the model chose count (`locked`: done, skipped, moved mid-call, pinned, event day), and a skipped day is no ride (no SPACING against it, not "below" for it). FREQUENCY uses the same `rideFrequency()` as TRAINING LOAD; "below RIDES PER WEEK" is only called wrong when nothing could make the athlete NOT READY (`readinessInDoubt()`: pause context, check-in ≤ 2 or hard rating in 3 days, a score < 60) and the model's own fatigue is `low`. Exists because the high-volume test athletes got quality days back to back (12 Dec 2026).
 - Merges statuses/scores/types from the plan **as stored at write time** (re-read in `_attemptGeneration`), not from `previousPlan`, so a skip/move/completion during the call is not clobbered. A non-`planned` day keeps its stored type, and so does a day moved during the call (no model structure for it). Never re-scores a scored entry (the prompt tells the model to leave SCORED entries out of `executionScores[]`; repeating them only cost output tokens), and only takes a score on a `completed` day (a model score on a planned day used to block the real one). Plan dates are the prompt's TODAY + i (`promptDay`), not the clock at parse time (an answer past midnight shifted the plan). Keeps a rolling 14 days of ALL past entries (any status; do NOT filter to `completed`, that drops every past Rest day).
 - Every structure goes through `sanitizeStructure()` (`workout.service.ts`), which fixes null/zero durations, drops <20s work steps, enforces minimum warm-up/cool-down/recovery lengths, merges a trailing Recovery into the Cooldown, merges adjacent easy steps, adds missing warm-up/cool-down, recomputes `totalMinutes`, returns null when no work is left. Sync runs it too.
 - Always returns `getStoredRecommendation()`.
@@ -200,6 +208,7 @@ Runs at startup, then hourly:
 ### Prompt structure: static `systemInstruction` + dynamic athlete turn
 - `PLAN_SYSTEM_INSTRUCTION` / `FREE_SYSTEM_INSTRUCTION`: byte-identical on every call (role, `ACTIVITY_DATA_NOTES`, `WORKOUT_TYPE_GUIDELINES`, `CALIBRATION_GUIDELINES`, `SCORING_RUBRIC`, schema, STRICT RULES). Better adherence and a cacheable prefix.
 - `buildPrompt()` / `buildFreePrompt()`: only this athlete, today.
+- **Goal event** (`goal_event` setting, `goal-event.ts`): the phase is computed from the calendar (base > 84 days, build 22-84, peak 11-21, taper 1-10, event, recovery up to 7 days after; then ignored) and goes in the athlete turn as `{{GOAL_EVENT}}` (plan mode adds the event's `weeklyPlan` index inside the window). What the phases mean is static: `shared/goal-phases.md` as `{{GOAL_PHASES}}` in both system instructions. It defers to READINESS and the STRICT RULES; TAPER is the one exception to the LONG RIDE figure and SESSION LENGTH (both name it). The frontend's `utils/goalEvent.ts` mirrors the bands (unit-tested); the card shows `GoalEventLine.vue` and the week cell an Event flag. Setting it re-plans (`triggerAdaptiveRegen`). In the training profile it comes **before** "Other Goals & Constraints" (`user_goals`), whose hint sends dated events to it; `*/athlete-goals.md` say the GOAL EVENT block's date and PHASE win over anything in the free text (a typed "currently in build phase" contradicted a computed taper).
 - Text lives in `backend/src/prompts/` (`plan/system.md`, `free/system.md`, `*/athlete.md`, shared blocks in `shared/` pulled in as `{{NAME}}`). Data rows are formatted in code; anything that *instructs* the model is a file.
 - **Never move a static block into the per-call turn to interpolate a value.** Cross-references in the static half name the block ("in the PREVIOUS PLAN COMPLIANCE block"), never "above".
 - **Output key order is load-bearing**: `executionScores` → `loadAssessment` → `today` → `weeklyPlan` → `nextWeekFocus` (evidence → judgement → plan).
@@ -215,7 +224,7 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 - Helpers in `gemini.service.ts`: `normalizeModelId()` (trim, strip `models/`, lowercase), `isValidModelId()` (format check `/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/`, not an allowlist), `getGeminiModel()` (the only read path). Never read `getSetting('gemini_model')` directly.
 - `POST /api/settings/gemini-model` validates server-side too: the model lands in the request URL path.
 - **Fallback** (`gemini_model_fallback`, opt-out): `getModelChain()` is custom → Accurate → Super fast and **never goes back up**. A model with a successor gets `FALLBACK_AFTER_MS` (90s) including retries; the last model keeps the full 7 minutes. A failed model is dropped from the chain for the rest of that generation. Switch off = old behaviour exactly. Logged as `… failed (…) — falling back to <model>`.
-- **Fallback shown per result**: `aiFallbackOf(model, failed)` gives `{ used, wanted, failed }` when the answering model is not `getGeminiModel()`, else null. `failed` lists every attempt that gave nothing usable, as `{ model, reason }` (`aiFailReason()`: quota, busy, timeout, refused, unreachable; `generateJson()` adds cut-off, empty, unreadable; the planner adds unusable). One list whether the fallback is on or off: the text just names what is in it ("Accurate was out of quota", "Accurate did not answer in time, then Super fast gave an answer that could not be read"). A plan generation keeps its chain's failures beside the chain array (`failuresOf(models)`), so a model dropped in an earlier window retry still counts; `generateJson()` reports them through `onModel(model, failed)` and on a thrown error as `err.aiFailures`. Stored as `aiFallback` (JSON column) on `recommendation`, `free_suggestion` and `planned_route`. The Coach's view gets no warning (the athlete's choice: the plan's warning covers it). A route records the select call's model (`onModel` of `generateJson()`), or `used: 'none'` when `fallbackPicks()` chose in code; a rework keeps the original's unless a custom wish was read by a fallback. Route naming is not recorded (`quickMs` goes to the fastest model by design). UI: one line, `components/ui/AiFallbackNote.vue`, on the plan / free card and inside the opened route card only (no mark on the closed card: one warning is enough), texts in `utils/aiModel.ts`.
+- **Fallback shown per result**: `aiFallbackOf(model, failed)` gives `{ used, wanted, failed }` when the answering model is not `getGeminiModel()`, else null. `failed` lists every attempt that gave nothing usable, as `{ model, reason }` (`aiFailReason()`: quota, busy, timeout, refused, unreachable; `generateJson()` adds cut-off, empty, unreadable; the planner adds unusable). One list whether the fallback is on or off: the text just names what is in it ("Accurate was out of quota", "Accurate did not answer in time, then Super fast gave an answer that could not be read"). A plan generation keeps its chain's failures beside the chain array (`failuresOf(models)`), so a model dropped in an earlier window retry still counts; `generateJson()` reports them through `onModel(model, failed)` and on a thrown error as `err.aiFailures`. Stored as `aiFallback` (JSON column) on `recommendation`, `free_suggestion` and `planned_route`. The Coach's view gets no warning (the athlete's choice: the plan's warning covers it). A route records the select call's model (`onModel` of `generateJson()`), or `used: 'none'` when `fallbackPicks()` chose in code; a rework keeps the original's unless a custom wish was read by a fallback. Route naming is not recorded (`quickMs` goes to the fastest model by design). UI: one line, `components/ui/AiFallbackNote.vue` (on `WarnNote.vue`, the app's one "not as planned" note), on the plan / free card and inside the opened route card only (no mark on the closed card: one warning is enough), texts in `utils/aiModel.ts`.
 
 ### Settings stored in DB
 | Key | Description |
@@ -229,6 +238,8 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `preferred_long_ride_days` | Comma-separated day names. Legacy `preferred_long_ride_day` read as fallback, never written |
 | `inactivity_pause_days` | Default 14 |
 | `user_goals` | Free text, max 500 chars |
+| `goal_event` | JSON `{ name, date }` (name ≤ 80, quotes/line breaks removed: it lands in the prompt). `POST /api/settings/goal-event` |
+| `garmin_sync_failed_at` | ISO time, set while the last Garmin activity sync failed (or no session), deleted by one that works. A generation then stores `garminStale`, read when its prompt is built (a sync ending mid-call must not decide it) |
 | `training_paused`, `paused_since`, `pause_reason` | Pause state |
 | `pause_windows` | JSON `[{ from, to }]`, last 5 finished pauses (`to` exclusive), read by auto-skip |
 | `last_plan_activity_date` | Auto-pause inactivity detection |
@@ -258,7 +269,8 @@ POST   /api/profile                         ← { maxHr, lthr, zones, ftp?, age?
 GET    /api/activities                      ← same as dashboard
 POST   /api/activities/refresh              ← Garmin sync + analysis + classify entries; instant regen on new
                                                completions (gated by instant_score_on_new_activity, never while
-                                               paused; stamps gemini_last_generated like every regeneration)
+                                               paused; stamps gemini_last_generated like every regeneration);
+                                               `garminFailed: true` when the rides could not be fetched
 POST   /api/activities/:activityId/feedback ← { rpe?: 1-10, feeling?: 1-5 } → Garmin FIRST, then local;
                                                triggerAdaptiveRegen (not gated)
 
@@ -279,6 +291,7 @@ POST   /api/settings/trend-collapsed | trend-view | trend-hidden
 POST   /api/settings/preferred-long-ride-days | inactivity-pause-days | instant-score-on-new-activity
 POST   /api/settings/free-training-mode     ← { enabled } (also resets gemini_last_generated)
 GET|POST /api/settings/training-goals
+POST   /api/settings/goal-event             ← { goalEvent: { name, date } | null } → 400 on a bad or past date; re-plans on change
 POST   /api/settings/setup-complete
 
 POST   /api/training/pause | /api/training/resume
@@ -298,13 +311,14 @@ POST   /api/free-training/cancel            ← stop the running update; after a
 GET    /api/debug/raw-activity | garmin-power-data | garmin-hr-data | garmin-routing   ← diagnostic only
 
 GET    /api/routes                          ← { suggestions[], saved[], prefs, progress, limits, effort scale }
-GET    /api/routes/progress
+GET    /api/routes/progress                 ← { progress, partial, notice }: notice of the last finished generation
 POST   /api/routes/generate                 ← { start, distanceKm (10-250), type, count (1-10), wishes?, adventure?, matchTraining? }
                                                409 while running, 422 when too few highlights
 POST   /api/routes/form | /api/routes/home | /api/routes/map
 GET    /api/routes/places?q=&lat=&lng= | place-name?lat=&lng=
 POST   /api/routes/:id/save
 POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highlights|shorter|longer|custom, adventure?, wish? }
+                                               → { route, summary, unchanged, notice }
 POST   /api/routes/:id/reshape              ← saved only: { from, to }, { moveIndex, to }, { removeIndex } or { insertAt }
 POST   /api/routes/:id/reverse | undo-edit | redo-edit
 GET    /api/routes/:id/nearby               ← highlights within 2.5 km it does not pass (or ?lat&lng&radiusKm)
@@ -643,7 +657,12 @@ Highlights / Km / Popularity. The map opens with the layers it was left with (`r
 
 **Riding time**: athlete's own pace on that bike type (3+ rides), else 25/24/20 km/h, slowed by `SURFACE_PACE`, plus a minute per 15 m climbing. Computed on read (`withEstimates()`); never Komoot's estimate.
 
-**Failures are said**: generation notices (`addNotice()`) for Garmin/Komoot failing or adventure mode with nothing to go by; map warnings for failing popularity tiles or highlights.
+**Failures are said** (the athlete's rule: whatever did not go as planned is told, like the AI fallback):
+- **Per route**, stored (`issues` column, `RouteIssue`, `withIssue()` on the `RoutedTour`): `komoot-down` (one Komoot failure, Garmin's line as it is; the Line row says so too), `garmin-altitude` (a mixed line without Garmin altitude became Komoot's own), `no-elevation` (`finishGarminTour()` without altitude, or an import without it), `no-highlights` / `type-guessed` (import). Shown in the opened card under the AI fallback note (`WarnNote.vue`, texts `ROUTE_ISSUE_TEXT`).
+- **Per generation**, `addNotice()`: Garmin or Komoot stopped answering, adventure mode with nothing to go by, part of the highlight sports failed (`fetchHighlights(…, onMissing)`), routes that could not be drawn (fewer than asked), too few highlights (only Garmin's loops). Kept as `getGenerationNotice()` for a planner reloaded mid-run (`/progress`). A rework returns its own `notice` (warn toast).
+- **Send with workout** returns `workoutWarnings` (built-in structure, schedule failed).
+- Map warnings for failing popularity tiles or highlights.
+- Not reported (deliberately or not yet): route naming falling back, reshape/reverse drawn by the other router, highlight dates that failed.
 
 **Every test generation spends the athlete's AI quota** (two calls, shared with the training plan).
 
@@ -713,6 +732,7 @@ Bump `version` in root `package.json` before every publish (release tag + update
 15. **The prompt must not contradict itself**: set ranges in `WORKOUT_TYPE_GUIDELINES` sit inside the STRICT RULES caps; no Recovery after the last interval; Tempo is the permitted step up from an aerobic base. Check the other blocks for the same numbers when editing one.
 16. **FREQUENCY and SPACING are plan-only STRICT RULES.** FREQUENCY matches the stated rides/week and must stay **two-sided** (below only when NOT READY, above by at most one). SPACING: no quality sessions (Tempo included) on consecutive days. Both key on numbers in TRAINING LOAD: `RIDES PER WEEK to plan` (plan mode only) and `LONG RIDE when READY` (1.25 × the average ride, the evaluator's own yardstick). **LongRide is also the easy ride between quality days** (`workout-types.md`): with no easy-ride type, high-volume athletes got Rest days instead (4 rides for a 6-a-week pro) or two quality days back to back. Tests on 29 Nov 2026: beginner/recreational 100, intermediate 76-84, advanced 68-72, pro 60-72 before this change.
 16b. **SESSION LENGTH** (`calibration.md`, both modes): at ≤ 2 rides a week and READY, an interval session grows to 80-100% of the average ride with Z2 `Run` steps labelled "Endurance" after the WarmUp (and before the Cooldown if needed); `workout-types.md` STRUCTURE SHAPE names them as the one exception to "last interval straight into the Cooldown", and they are not sets. Threshold is 2-3 × 6-12 min normally, up to 4 sets or 20 min blocks (≤ 60 min Z4 in total) for a READY athlete who rides 30+ min of Z4 by choice at rpe ≤ 6; the STRICT RULES cap is 4 sets in both modes. Exists because a weekly 2-hour rider with 60 min of Z4 got a 58 min 3 × 10 Threshold as their only ride (12 Dec 2026).
+16c. **Garmin sync failures are said**: `/api/activities/refresh` answers `garminFailed` (warn toast, never "No new rides"), and a plan or suggestion made while `garmin_sync_failed_at` is set stores `garminStale` (`WarnNote` on the card: "rides after … are not in it yet").
 17. **Test harness** (`npm test`, `backend/src/test/`, `evaluator.ts` → `report.html`): a LongRide counts as long at ≥ max(60 min, 1.25 × average ride). `--report-only` rebuilds without Gemini calls; `--only=sarah,thomas` reruns some athletes and keeps the others' results. Each athlete may take `TEST_ATHLETE_TIMEOUT_MS` (default 7 min, the app's own Gemini timeout; 120 s timed out on gemini-3.6-flash). Every athlete also gets route planner checks (`route-checks.ts`: Match my training, Find a route per session day, the effort scale; no live routing). A failed athlete's previous JSON is deleted.
 18. **`CALIBRATION_GUIDELINES` must stay two-sided.** READINESS lists NOT READY explicitly (check-in 1-2 or rpe ≥ 8 / feeling ≤ 2 in the last 3 days, scores < 60 from doing *less*); everything else is READY and gets a real stimulus. A hard effort yesterday is spacing, not readiness (listing it made the model rest after every session). NOT READY lowers intensity, then duration, Rest only on strong signals, and the window runs forward through the plan. Also load-bearing: the RIDE FREQUENCY bullet, "maintain ≠ easy riding", scores < 60 split by direction, free mode's WHAT-vs-WHEN split. Don't add a back-off rule without checking the READY side still exists. PLAN STABILITY (a) and the Threshold note in `workout-types.md` follow the same split by direction, and the opening lines of both system prompts defer to READINESS (they once listed "HR drift upward over successive rides", a back-off trigger no figure supports and `activity-data-notes.md` contradicts).
 19. **`buildHrCalibrationLines()`** flags zones set too low (peak HR > Max HR + 2, or a 60+ min ride averaging above LTHR); the model then trusts rpe/feeling over zone minutes.
@@ -722,4 +742,5 @@ Bump `version` in root `package.json` before every publish (release tag + update
 23. **`trySessionAuth()` is single-flight** (`authInFlight`), or two refreshes race with a rotating refresh token. Logout and login bump `authEpoch`, so a check that started before them writes nothing. The token is refreshed only with the client id that issued it (`client_id` in the stored token; older tokens try the Android ids).
 26. **The garmin-connect library's 401 interceptor is replaced** (`replaceResponseInterceptor()` in `garmin.service.ts`). Its own refresh used our placeholder OAuth1 token, always failed, and left a module-global `isRefreshing` set: every later 401 hung forever (also after a new login), and a 401 without a token resolved to `undefined`, so a feedback PUT "succeeded". Errors keep the library's `ERROR: (status), ...` message (the 404 check relies on it); a 401 clears `authCache`.
 24. **Route planner Garmin/Komoot APIs are undocumented**: every call stays behind a fallback or a clear error.
+17b. **Unit tests** (`npm run test:unit`, `backend/src/test/unit/*.test.ts`, node:test through tsx): plan rules, goal phases, prompt loader, utils, and the **mirrors** (`ride-metrics.ts` vs `trainingLoad.ts`, `goal-event.ts` vs `utils/goalEvent.ts`) run side by side. They use `tsconfig.test.json` (`@/` → `frontend/src`); the main `tsconfig.json` excludes `src/test/unit`, so the build never sees frontend files. Only pure modules: nothing that opens the database.
 25. **`better-sqlite3` is built for one runtime at a time**: `npm rebuild better-sqlite3` in `backend/` for dev/test/tsx, `npm run electron:rebuild` for Electron.

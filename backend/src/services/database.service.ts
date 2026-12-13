@@ -274,6 +274,14 @@ if (!hasColumn('recommendation', 'changedEntries')) {
 for (const table of ['recommendation', 'free_suggestion', 'planned_route']) {
   if (!hasColumn(table, 'aiFallback')) db.exec(`ALTER TABLE ${table} ADD COLUMN aiFallback TEXT`);
 }
+// What did not go as planned while a route was made (JSON RouteIssue[], NULL = nothing): shown
+// in the opened route card next to the AI fallback note.
+if (!hasColumn('planned_route', 'issues')) db.exec('ALTER TABLE planned_route ADD COLUMN issues TEXT');
+// Made while the last Garmin sync had failed: JSON { lastSync } (the last sync that worked, or
+// null), NULL when the rides were current. Shown on the plan / free card.
+for (const table of ['recommendation', 'free_suggestion']) {
+  if (!hasColumn(table, 'garminStale')) db.exec(`ALTER TABLE ${table} ADD COLUMN garminStale TEXT`);
+}
 
 // Power-meter figures beyond average/max. Additive: stored rides keep their RPE/feeling, and
 // the next sync (365 days) fills these in. NULL = Garmin sent nothing, i.e. no power meter on
@@ -583,12 +591,13 @@ export const upsertRecommendation = (rec: {
   changedEntries: PlanChange[];
   loadAssessment: object;
   aiFallback?: AiFallback | null;
+  garminStale?: GarminStale | null;
 }): void => {
   db.prepare(`
     INSERT OR REPLACE INTO recommendation
       (id, workoutType, reason, priority, weeklyPlan, nextWeekOverview, nextWeekFocus,
-       changeNote, changedEntries, loadAssessment, generatedAt, aiFallback)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       changeNote, changedEntries, loadAssessment, generatedAt, aiFallback, garminStale)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rec.workoutType,
     rec.reason,
@@ -600,8 +609,16 @@ export const upsertRecommendation = (rec: {
     JSON.stringify(rec.changedEntries),
     JSON.stringify(rec.loadAssessment),
     new Date().toISOString(),
-    rec.aiFallback ? JSON.stringify(rec.aiFallback) : null
+    rec.aiFallback ? JSON.stringify(rec.aiFallback) : null,
+    rec.garminStale ? JSON.stringify(rec.garminStale) : null
   );
+};
+
+/** A result made while Garmin could not be synced: when the rides were last fetched (null: never). */
+export interface GarminStale { lastSync: string | null }
+const parseGarminStale = (raw: unknown): GarminStale | null => {
+  const v = parseJson<any>(raw, null);
+  return v && typeof v === 'object' ? { lastSync: typeof v.lastSync === 'string' ? v.lastSync : null } : null;
 };
 
 export const getStoredRecommendation = (): any | null => {
@@ -618,7 +635,8 @@ export const getStoredRecommendation = (): any | null => {
       changedEntries: JSON.parse(row.changedEntries || '[]'),
       loadAssessment: JSON.parse(row.loadAssessment || 'null'),
       generatedAt:    row.generatedAt,
-      aiFallback:     parseAiFallback(row.aiFallback)
+      aiFallback:     parseAiFallback(row.aiFallback),
+      garminStale:    parseGarminStale(row.garminStale)
     };
   } catch (e) {
     logger.warn('[DB] getStoredRecommendation: JSON parse failed — returning null ' + JSON.stringify(e));
@@ -770,6 +788,8 @@ export interface FreeSuggestion {
   executionNote: string | null;
   /** Set when a fallback model wrote this suggestion instead of the chosen one. */
   aiFallback: AiFallback | null;
+  /** Made while the last Garmin sync had failed (see GarminStale), else null. */
+  garminStale: GarminStale | null;
 }
 
 const freeRowToSuggestion = (row: any): FreeSuggestion | null => {
@@ -791,7 +811,8 @@ const freeRowToSuggestion = (row: any): FreeSuggestion | null => {
       completedActivityId: row.completedActivityId ?? null,
       executionScore:      row.executionScore ?? null,
       executionNote:       row.executionNote ?? null,
-      aiFallback:          parseAiFallback(row.aiFallback)
+      aiFallback:          parseAiFallback(row.aiFallback),
+      garminStale:         parseGarminStale(row.garminStale)
     };
   } catch (e) {
     logger.warn('[DB] freeRowToSuggestion: JSON parse failed — skipping row ' + JSON.stringify(e));
@@ -845,6 +866,7 @@ export const insertFreeSuggestion = (s: {
   structure: WorkoutStructure | null;
   loadAssessment: any;
   aiFallback?: AiFallback | null;
+  garminStale?: GarminStale | null;
 }, rejectedIds: number[] = []): number => {
   // The outgoing suggestion: 'dismissed' when it was synced and never ridden, 'superseded'
   // when the athlete asked for another one instead of it, else 'expired'.
@@ -860,8 +882,8 @@ export const insertFreeSuggestion = (s: {
     ).run(rejected);
     const info = db.prepare(`
       INSERT INTO free_suggestion
-        (workoutType, reason, priority, coachNote, structure, loadAssessment, status, generatedAt, aiFallback)
-      VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+        (workoutType, reason, priority, coachNote, structure, loadAssessment, status, generatedAt, aiFallback, garminStale)
+      VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
     `).run(
       s.workoutType,
       s.reason,
@@ -870,7 +892,8 @@ export const insertFreeSuggestion = (s: {
       s.structure ? JSON.stringify(s.structure) : null,
       JSON.stringify(s.loadAssessment ?? null),
       new Date().toISOString(),
-      s.aiFallback ? JSON.stringify(s.aiFallback) : null
+      s.aiFallback ? JSON.stringify(s.aiFallback) : null,
+      s.garminStale ? JSON.stringify(s.garminStale) : null
     );
     return Number(info.lastInsertRowid);
   });
@@ -1027,9 +1050,26 @@ export interface PlannedRoute {
   forDate?: string | null;
   /** Set when the AI's part (picking the highlights, reading a rework wish) was answered by a fallback model. */
   aiFallback?: AiFallback | null;
+  /** What did not go as planned while it was made (a service that did not answer). Empty or absent: nothing. */
+  issues?: RouteIssue[];
   /** Rides that followed it (on read, from route_ride), newest first. */
   rides?: RouteRide[];
 }
+
+/**
+ * Something that did not go as planned while a route was made, shown on the route (texts in the
+ * frontend's utils/routes.ts, ROUTE_ISSUE_TEXT):
+ *   komoot-down     Komoot did not answer: Garmin's line throughout, no comparison for highlights and surface
+ *   garmin-altitude Garmin's altitude did not answer for a mixed line: Komoot's own line throughout instead
+ *   no-elevation    no altitude at all: climbing, riding time and the profile are missing
+ *   no-highlights   Komoot's highlights could not be loaded (an import): none are listed
+ *   type-guessed    Garmin did not say the course's bike type (an import): road assumed
+ */
+export type RouteIssue = 'komoot-down' | 'garmin-altitude' | 'no-elevation' | 'no-highlights' | 'type-guessed';
+export const ROUTE_ISSUES: readonly RouteIssue[] = ['komoot-down', 'garmin-altitude', 'no-elevation', 'no-highlights', 'type-guessed'];
+
+const parseIssues = (raw: unknown): RouteIssue[] =>
+  [...new Set(parseJson<unknown[]>(raw, []).filter((x): x is RouteIssue => ROUTE_ISSUES.includes(x as RouteIssue)))];
 
 /** A ride that followed a saved route, as the route card shows it. */
 export interface RouteRide {
@@ -1082,6 +1122,7 @@ const rowToRoute = (row: any): PlannedRoute | null => {
     forSession: row.forSession ?? null,
     forDate: row.forDate ?? null,
     aiFallback: parseAiFallback(row.aiFallback),
+    issues: parseIssues(row.issues),
     start: { lat: row.startLat, lng: row.startLng, label: row.startLabel ?? null },
     geometry,
     highlights: parseJson<RouteHighlight[]>(row.highlights, []),
@@ -1153,7 +1194,7 @@ export const getPlannedRoute = (id: number): PlannedRoute | null =>
 const ROUTE_COLUMNS = [
   'name', 'description', 'type', 'targetKm', 'distanceKm', 'elevationUp', 'elevationDown', 'durationMin',
   'durationSource', 'startLat', 'startLng', 'startLabel', 'geometry', 'highlights', 'surfaces', 'highlightCount',
-  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'surfaceChecked', 'forSession', 'forDate', 'aiFallback'
+  'highlightsPer10Km', 'generatedAt', 'source', 'router', 'garminShare', 'newShare', 'waypoints', 'surfaceLine', 'surfaceChecked', 'forSession', 'forDate', 'aiFallback', 'issues'
 ];
 
 /** A new route as the row's named parameters. */
@@ -1171,7 +1212,8 @@ const routeParams = (r: NewPlannedRoute, generatedAt: string) => ({
   surfaceChecked: surfaceLevel(r.surfaceLine, r.surfaceChecked, r.trailsChecked),
   forSession: r.forSession ?? null,
   forDate: r.forDate ?? null,
-  aiFallback: r.aiFallback ? JSON.stringify(r.aiFallback) : null
+  aiFallback: r.aiFallback ? JSON.stringify(r.aiFallback) : null,
+  issues: r.issues?.length ? JSON.stringify([...new Set(r.issues)]) : null
 });
 
 const insertSuggested = () => db.prepare(`

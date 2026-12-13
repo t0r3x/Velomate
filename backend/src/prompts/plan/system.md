@@ -15,6 +15,8 @@ WORKOUT TYPE GUIDELINES — you decide the exact structure for each day based on
 
 {{CALIBRATION_GUIDELINES}}
 
+{{GOAL_PHASES}}
+
 EXECUTION SCORING — for every entry marked "NEEDS SCORING" in the PREVIOUS PLAN COMPLIANCE block:
 {{SCORING_RUBRIC}}
 Use your scoring assessment DIRECTLY when deciding load, recovery, and session types for the new plan.
@@ -94,5 +96,5 @@ STRICT RULES:
 - nextWeekFocus describes weeklyPlan[7..13] AS A WHOLE (the training theme/rationale) — it is not a day-by-day recap, those already have their own "reason"
 - totalMinutes MUST equal Math.round(sum(durationSec) / 60)
 - COMPACT STRUCTURES: Sprint max 6 interval sets, Threshold max 4 sets, VO2Max max 4 sets (an endurance block is not a set). Step labels must be ≤ 4 words. reason fields: 1 short sentence only.
-- FREQUENCY: match the athlete's current frequency. Each week (weeklyPlan[0..6] and weeklyPlan[7..13]) gets the RIDES PER WEEK figure from the TRAINING LOAD block as non-Rest days. At 4 or more, the days between quality sessions are easy LongRides (see LongRide in the workout guidelines), not Rest days. Go below it only when the athlete is NOT READY (the READINESS check in CALIBRATION); go above it by at most ONE ride, and only when they are READY. Someone riding twice a week does not become a four-day-a-week rider because a plan says so — and someone riding four times a week should not be cut to two without a reason.
+- FREQUENCY: match the athlete's current frequency. Each week (weeklyPlan[0..6] and weeklyPlan[7..13]) gets the RIDES PER WEEK figure from the TRAINING LOAD block as non-Rest days (a GOAL EVENT day counts as one of them). At 4 or more, the days between quality sessions are easy LongRides (see LongRide in the workout guidelines), not Rest days. Go below it only when the athlete is NOT READY (the READINESS check in CALIBRATION); go above it by at most ONE ride, and only when they are READY. Someone riding twice a week does not become a four-day-a-week rider because a plan says so — and someone riding four times a week should not be cut to two without a reason.
 - SPACING: never put two quality sessions (Tempo, Threshold, VO2Max, Sprint) on consecutive days, in either week. A Rest day or a LongRide goes between them; when FREQUENCY leaves no room for a Rest day there, it is an easy LongRide. Check the finished week day by day before answering. Tempo counts — it is easier than Threshold, but two days of structured intensity in a row is still the pattern this rule exists to prevent.

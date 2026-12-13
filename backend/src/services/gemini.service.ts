@@ -10,6 +10,7 @@ import {
   getCurrentFreeSuggestion,
   getFreeSuggestionHistory, rememberPlanScores, getPlanScoresByActivity,
   getRecentCheckins,
+  getCheckinsSince,
   getUnscoredFreeSuggestions,
   insertFreeSuggestion,
   setFreeSuggestionScore,
@@ -20,6 +21,7 @@ import {
   AiFallback,
   AiFailure,
   AiFailReason,
+  GarminStale,
 } from './database.service';
 import { localDate, localDateTime, normalizeStartTime, toRpe, toFeeling, USER_TZ, APP_NAME } from '../utils';
 import { sanitizeStructure, normalizeWorkoutType } from './workout.service';
@@ -28,6 +30,8 @@ import { getAge } from './age.service';
 import logger from '../logger';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
 import { parseZones, hrGapMinutes } from './ride-metrics';
+import { parseGoalEvent, goalStatus, goalEventBlock, GoalStatus } from './goal-event';
+import { planRuleViolations, RuleDay } from './plan-rules';
 import { buildCoachViewContext, storeCoachView, coachViewOffBlock, NO_COACH_VIEW_BLOCK, CoachViewContext } from './review.service';
 
 // ── Key helpers ───────────────────────────────────────────────────────────────
@@ -500,19 +504,18 @@ export const formatActivityLines = (acts: any[]): string => {
  *  Roughly where a Threshold session lands with its warm-up and recoveries included. */
 const HARD_RIDE_IF = 0.85;
 
-/** `freeMode`: no weekly plan there, so no RIDES PER WEEK line (the FREQUENCY rule is plan-only). */
-const buildTrainingLoadBlock = (freeMode = false): string => {
-  const today = localDate();
+/**
+ * Weekly ride figures over the last four 7-day blocks: what TRAINING LOAD states and what the
+ * FREQUENCY check in code (plan-rules.ts) holds the plan to. One function, so both always use
+ * the same number. `acts` newest first, with a startTime.
+ */
+const rideFrequency = (acts: any[], today: string) => {
   const dayOffset = (n: number): string => {
     const d = new Date(today + 'T12:00:00');
     d.setDate(d.getDate() + n);
     return localDate(d);
   };
-
-  const acts   = getStoredActivities().filter(a => a.startTime);   // newest first
   const dateOf = (a: any): string => a.startTime.slice(0, 10);
-  const fmt    = (min: number): string => `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}`;
-
   const windowStats = (fromOffset: number, toOffset: number) => {
     const from = dayOffset(fromOffset);
     const to   = dayOffset(toOffset);
@@ -542,6 +545,31 @@ const buildTrainingLoadBlock = (freeMode = false): string => {
   // week) as 2.25, which the plan then followed as "2 rides a week". At least one week, so two
   // days of history do not read as a week's worth times three.
   const weeksCovered = Math.max(1, Math.min(weeks.length * 7, historyDays + 1) / 7);
+
+  // Rides per week over the same covered blocks — the FREQUENCY rule in the plan prompt is
+  // keyed on this number, so it has to be stated rather than left for the model to count.
+  const avgRidesPerWeek = Math.round(
+    (weeks.slice(0, blocksCovered).reduce((s, w) => s + w.rides, 0) / weeksCovered) * 10
+  ) / 10;
+  const ridesToPlan = Math.max(1, Math.round(avgRidesPerWeek));
+
+  return { weeks, historyDays, blocksCovered, weeksCovered, avgRidesPerWeek, ridesToPlan };
+};
+
+/** `freeMode`: no weekly plan there, so no RIDES PER WEEK line (the FREQUENCY rule is plan-only). */
+const buildTrainingLoadBlock = (freeMode = false): string => {
+  const today = localDate();
+  const dayOffset = (n: number): string => {
+    const d = new Date(today + 'T12:00:00');
+    d.setDate(d.getDate() + n);
+    return localDate(d);
+  };
+
+  const acts   = getStoredActivities().filter(a => a.startTime);   // newest first
+  const dateOf = (a: any): string => a.startTime.slice(0, 10);
+  const fmt    = (min: number): string => `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}`;
+
+  const { weeks, historyDays, blocksCovered, weeksCovered, avgRidesPerWeek, ridesToPlan } = rideFrequency(acts, today);
   const avgPerWeek = Math.round(
     weeks.slice(0, blocksCovered).reduce((s, w) => s + w.minutes, 0) / weeksCovered
   );
@@ -587,18 +615,12 @@ const buildTrainingLoadBlock = (freeMode = false): string => {
     if (!rideDates.has(d)) { lastRestDay = d; break; }
   }
 
-  // Rides per week over the same covered blocks — the FREQUENCY rule in the plan prompt is
-  // keyed on this number, so it has to be stated rather than left for the model to count.
-  const avgRidesPerWeek = Math.round(
-    (weeks.slice(0, blocksCovered).reduce((s, w) => s + w.rides, 0) / weeksCovered) * 10
-  ) / 10;
 
   const withZones = acts.filter(a => parseZones(a.timeInZones)).length;
 
   // The two numbers the volume rules key on, stated rather than left to the model (rule 20):
   // how many rides a week to plan (FREQUENCY), and how long the week's long ride is when READY
   // (1.25 × the average ride of TRAINING ANALYSIS, the same yardstick the test evaluator uses).
-  const ridesToPlan = Math.max(1, Math.round(avgRidesPerWeek));
   const avgRideMin = Number(getStoredAnalysis()?.averageRideDurationMinutes) || 0;
   const longRideMin = avgRideMin > 0 ? Math.max(45, Math.round((avgRideMin * 1.25) / 5) * 5) : null;
 
@@ -1045,6 +1067,22 @@ const buildPauseBlock = (pauseContext: PauseContext | undefined, today: string):
  * Shared by both modes; its data block (review.service.ts) goes in the athlete turn.
  */
 const COACH_VIEW = loadPrompt('shared/coach-view');
+const GOAL_PHASES = loadPrompt('shared/goal-phases');
+
+/** Set (ISO time) by the server while the last Garmin activity sync failed, deleted when one works. */
+export const GARMIN_SYNC_FAILED_KEY = 'garmin_sync_failed_at';
+
+/**
+ * Whether this generation works without the latest rides: the last Garmin sync failed. Stored
+ * with the result and shown on its card, like the AI fallback note. `lastSync` is when the rides
+ * were last fetched (the analysis is written by every sync that works).
+ */
+const garminStaleness = (): GarminStale | null =>
+  getSetting(GARMIN_SYNC_FAILED_KEY) ? { lastSync: getStoredAnalysis()?.updatedAt ?? null } : null;
+
+/** The athlete's goal event with today's phase, or null (none set, or more than a week past). */
+export const getGoalStatus = (today = localDate()): GoalStatus | null =>
+  goalStatus(parseGoalEvent(getSetting('goal_event')), today);
 
 /**
  * Everything in the plan prompt that never changes: the coaching role, how to read the data,
@@ -1059,6 +1097,7 @@ const COACH_VIEW = loadPrompt('shared/coach-view');
 const PLAN_SYSTEM_INSTRUCTION = renderPrompt('plan/system', {
   ACTIVITY_DATA_NOTES,
   COACH_VIEW,
+  GOAL_PHASES,
   CHECKIN_NOTES:       buildCheckinNotes(false),
   WORKOUT_TYPE_GUIDELINES,
   CALIBRATION_GUIDELINES,
@@ -1170,6 +1209,7 @@ const buildPrompt = (previousPlan?: PlanEntry[], pauseContext?: PauseContext, ac
     DAY_OF_WEEK:         dayOfWeek,
     PREFERRED_DAYS:      prefLine,
     GOALS_BLOCK:         goalsBlock,
+    GOAL_EVENT:          goalEventBlock(getGoalStatus(today), PLAN_WINDOW_DAYS),
     PAUSE_BLOCK:         pauseBlock,
     PREVIOUS_ASSESSMENT: buildPreviousAssessmentBlock(),
     COMPLIANCE:          prevBlock,
@@ -1323,6 +1363,34 @@ export const generateRecommendation = (previousPlan?: PlanEntry[], pauseContext?
   return planGenerationInFlight;
 };
 
+/**
+ * Could anything in the data make the athlete NOT READY (the READINESS check in calibration.md)?
+ * The FREQUENCY check in code only calls "fewer rides than RIDES PER WEEK" wrong when the answer
+ * is no: deciding NOT READY is the model's judgement, so every signal it may have used counts.
+ */
+const readinessInDoubt = (today: string, pauseContext: PauseContext | undefined, parsed: any, plan: PlanEntry[]): boolean => {
+  if (pauseContext) return true;
+  const dayOffset = (n: number): string => {
+    const d = new Date(today + 'T12:00:00');
+    d.setDate(d.getDate() + n);
+    return localDate(d);
+  };
+  if (getCheckinsSince(dayOffset(-2)).some(c => c.feeling <= 2)) return true;
+  const since = dayOffset(-3);
+  const hardRated = getStoredActivities().some(a => a.startTime && a.startTime.slice(0, 10) >= since && (
+    (a.perceivedExertion != null && toRpe(a.perceivedExertion) >= 8) ||
+    (a.feelingAfterExercise != null && toFeeling(a.feelingAfterExercise) <= 2)
+  ));
+  if (hardRated) return true;
+  const weekAgo = dayOffset(-7);
+  const lowStored = plan.some(e => e.date >= weekAgo && e.executionScore != null && e.executionScore < 60);
+  const newScores = [
+    ...(Array.isArray(parsed?.executionScores) ? parsed.executionScores.map((s: any) => s?.score) : []),
+    parsed?.weeklyPlan?.[0]?.executionScore,
+  ];
+  return lowStored || newScores.some(n => typeof n === 'number' && n < 60);
+};
+
 const _generatePlan = async (previousPlan?: PlanEntry[], pauseContext?: PauseContext, pinnedTodayType?: string): Promise<any> => {
   const key = getGeminiKey();
   if (!key) throw new Error('GEMINI_KEY_NOT_CONFIGURED');
@@ -1333,8 +1401,34 @@ const _generatePlan = async (previousPlan?: PlanEntry[], pauseContext?: PauseCon
     const ACTIVITY_WINDOWS = [21, 14, 10];
     const models = getModelChain();
 
+    // Set once the model broke a STRICT RULE that is checked in code (plan-rules.ts). Only one
+    // second chance: the answer that comes with it is stored whatever it says, so a stubborn
+    // model costs one extra call, never a loop. It stays set through a truncation retry.
+    let correction: string | undefined;
+
     for (const activityDays of ACTIVITY_WINDOWS) {
-      const result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0], abort.signal);
+      let result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0], abort.signal, correction);
+      if (!result.truncated && result.violations && !correction) {
+        logger.warn(`[Gemini] Plan broke ${result.violations.length} strict rule(s), asking once more:\n  ${result.violations.join('\n  ')}`);
+        correction = renderPrompt('plan/rule-correction', {
+          VIOLATIONS:     result.violations.map(v => `- ${v}`).join('\n'),
+          PREVIOUS_TYPES: result.previousTypes ?? '',
+        });
+        // The first answer was a complete plan: it is stored after all when the second chance
+        // fails or comes back cut off, rather than losing the update (and, on a 429, a day).
+        const first = result;
+        try {
+          result = await _attemptGeneration(previousPlan, pauseContext, activityDays, models, pinnedTodayType, activityDays === ACTIVITY_WINDOWS[0], abort.signal, correction);
+        } catch (err: any) {
+          if (isGenerationCancelled(err) || abort.signal.aborted) throw err;
+          logger.warn(`[Gemini] Rule correction failed (${err.message}), storing the first answer`);
+          return first.accept();
+        }
+        if (result.truncated) {
+          logger.warn('[Gemini] Rule correction was cut off, storing the first answer');
+          return first.accept();
+        }
+      }
       if (result.truncated) {
         logger.warn(`[Gemini] Response truncated (MAX_TOKENS) with ${activityDays}-day window — retrying with fewer activities`);
         continue;
@@ -1354,14 +1448,24 @@ const _attemptGeneration = async (
   models: string[],
   pinnedTodayType?: string,
   withCoachView = true,
-  signal?: AbortSignal
-): Promise<{ truncated: true } | { truncated: false; value: any }> => {
+  signal?: AbortSignal,
+  correction?: string
+): Promise<
+  | { truncated: true }
+  | { truncated: false; value: any; violations?: undefined; previousTypes?: undefined; accept?: undefined }
+  | { truncated: false; value?: undefined; violations: string[]; previousTypes: string; accept: () => any }
+> => {
   const key = getGeminiKey()!;
   const coachView = coachViewContext(withCoachView);
   // The day the prompt calls TODAY. The answer can arrive minutes later, past midnight; dating
   // it by the clock then moved every workout one day on.
   const promptDay = localDate();
-  const prompt = buildPrompt(previousPlan, pauseContext, activityDays, pinnedTodayType, coachView.block);
+  // Whether this prompt lacks the latest rides, as it stood when the prompt was built: a sync that
+  // ends during the call must not decide the note on a plan written from the older data.
+  const stale = garminStaleness();
+  // A rule correction (see _generatePlan) is the last thing the model reads, after the pinned reminder.
+  const prompt = buildPrompt(previousPlan, pauseContext, activityDays, pinnedTodayType, coachView.block)
+    + (correction ? `\n${correction}\n` : '');
 
   // ── Log outgoing prompt ───────────────────────────────────────────────────────
   logger.info('\n' + '═'.repeat(72));
@@ -1413,203 +1517,253 @@ const _attemptGeneration = async (
     throw new Error(`Gemini returned invalid JSON (${rawText.length} chars, finishReason: ${finishReason}):\n${rawText}`);
   }
 
-  // Validate required fields
-  if (!Array.isArray(parsed?.weeklyPlan) || parsed.weeklyPlan.length !== PLAN_WINDOW_DAYS) {
-    throw new Error(`weeklyPlan must be an array of ${PLAN_WINDOW_DAYS} entries, got ${parsed?.weeklyPlan?.length}`);
-  }
-  // Every day's type, not only today's: an unknown type ("Recovery", "Endurance") used to be
-  // stored as-is, could never be synced and rendered as a raw string. Spelling variants
-  // ("VO2 Max", "Long Ride") are normalised; anything else fails the generation, which leaves
-  // the previous plan in place rather than storing a broken one.
-  const dayTypes = parsed.weeklyPlan.map((e: any, i: number) => {
-    const t = normalizeWorkoutType(e?.type);
-    if (!t) throw new Error(`Invalid weeklyPlan[${i}].type: ${e?.type}`);
-    return t;
-  });
-  // today.type is only a cross-check — weeklyPlan[0] is authoritative (see upsert below).
-  if (!normalizeWorkoutType(parsed?.today?.type)) {
-    logger.warn(`[Gemini] today.type "${parsed?.today?.type}" is not a valid type — using weeklyPlan[0] (${dayTypes[0]})`);
-  }
-
-  // A reschedule to today is a direct athlete instruction; the prompt states it twice, and
-  // this makes it true even when the model ignores it. The model's structure was written for
-  // the type it chose, so it is dropped — sync then uses the built-in structure for the
-  // pinned type rather than, say, a LongRide's steps under a Threshold name.
-  const pinned = pinnedTodayType ? normalizeWorkoutType(pinnedTodayType) : null;
-  if (pinned && dayTypes[0] !== pinned) {
-    logger.warn(`[Gemini] Model ignored the pinned type for today (${dayTypes[0]} instead of ${pinned}) — enforcing ${pinned}`);
-    dayTypes[0] = pinned;
-    parsed.weeklyPlan[0].structure = null;
-  }
-
-  // Dates come from the calendar, not the model: weeklyPlan[i] is today + i by definition.
-  // A model that started a day late or skipped a date would otherwise shift every workout
-  // onto the wrong day, and the status merge below would attach to the wrong entries.
-  const planDates = parsed.weeklyPlan.map((_: any, i: number) => {
-    const d = new Date(promptDay + 'T12:00:00');
-    d.setDate(d.getDate() + i);
-    return localDate(d);
-  });
-  const shifted = parsed.weeklyPlan.filter((e: any, i: number) => e?.date !== planDates[i]).length;
-  if (shifted > 0) {
-    logger.warn(`[Gemini] ${shifted} weeklyPlan date(s) did not match today + index — corrected`);
-  }
-
-  // Status + score preservation reads the plan as it stands RIGHT NOW, not the snapshot this
-  // call opened with. The Gemini round trip takes many seconds, and a skip, a reschedule or a
-  // completed-ride classification committed in the meantime would otherwise be silently
-  // overwritten by the stale snapshot. `previousPlan` remains the prompt's view of the world;
-  // the database is the authority on what actually happened.
-  const livePlan     = getStoredRecommendation()?.weeklyPlan as PlanEntry[] | undefined;
-  const statusSource = livePlan ?? previousPlan ?? [];
-  const prevEntryMap = new Map<string, PlanEntry>();
-  statusSource.forEach(e => prevEntryMap.set(e.date, e));
-  // What the prompt showed. A day whose type differs between this and the live plan was moved
-  // by the athlete while the model was answering; the model never saw that move.
-  const promptEntryMap = new Map<string, PlanEntry>();
-  (previousPlan ?? []).forEach(e => promptEntryMap.set(e.date, e));
-
-  // Merge into the new plan window:
-  //  - Preserve non-planned statuses (completed/skipped/auto-skipped)
-  //  - Preserve existing executionScores (never re-score an already-scored entry)
-  //  - Apply new AI-generated scores for entries that just became completed (today's dates in new plan)
-  const weeklyPlan: PlanEntry[] = parsed.weeklyPlan.map((e: any, i: number) => {
-    const date          = planDates[i];
-    const prev          = prevEntryMap.get(date);
-    const status        = (prev && prev.status !== 'planned') ? prev.status : 'planned';
-    const alreadyScored = prev?.executionScore != null;
-    // A score only belongs on a day a ride completed. One the model wrote on a planned day was
-    // kept as "already scored" and blocked the real score after the ride.
-    const scorable      = status === 'completed';
-    // The type stays what it was when the day is already done or skipped (the history must keep
-    // what was planned, not whatever the model wrote over it), and when the athlete moved it
-    // during this call (otherwise a reschedule committed mid-flight is silently undone).
-    const seen          = promptEntryMap.get(date);
-    const movedMidCall  = !!(prev && seen && prev.status === 'planned' && prev.type !== seen.type);
-    const keepPrevType  = !!prev && (status !== 'planned' || movedMidCall);
-    const type          = keepPrevType ? prev!.type : dayTypes[i];
-
-    // A structure only where something will actually be ridden from it: a planned, non-Rest
-    // day inside the structured window. sanitizeStructure removes dead blocks, fixes bad
-    // zones/types/durations and recomputes totalMinutes (the model rounds inconsistently).
-    // The model's structure only fits the model's type; a kept type gets the built-in one at sync.
-    const structure = (type !== 'Rest' && i < STRUCTURED_WINDOW_DAYS && status === 'planned' && type === dayTypes[i])
-      ? sanitizeStructure(e.structure, type)
-      : null;
-
-    return {
-      date,
-      type,
-      reason:         keepPrevType ? (prev!.reason ?? '') : (typeof e.reason === 'string' ? e.reason : ''),
-      status,
-      executionScore: alreadyScored
-                        ? prev!.executionScore!
-                        : (scorable && typeof e.executionScore === 'number' ? e.executionScore : null),
-      executionNote:  alreadyScored
-                        ? (prev!.executionNote ?? null)
-                        : (scorable && typeof e.executionNote === 'string' ? e.executionNote : null),
-      structure
-    };
-  });
-
-  // ── Merge AI execution scores with past entries (scored history) ───────────
-  // The AI returns executionScores[] for entries marked "NEEDS SCORING" in the compliance block.
-  // Those dates are BEFORE today and NOT in the new weeklyPlan window — we keep them as
-  // scored history prepended to the plan so that future AI calls have full execution context.
-  const newPlanDates = new Set(weeklyPlan.map(e => e.date));
-  const scoredMap    = new Map<string, { score: number; note: string }>();
-  if (Array.isArray(parsed.executionScores)) {
-    for (const s of parsed.executionScores) {
-      if (s.date && typeof s.score === 'number') {
-        scoredMap.set(s.date, { score: s.score, note: typeof s.note === 'string' ? s.note : '' });
-      }
+  // Everything from here on works on the answer and the plan as stored NOW. A function, so the
+  // first answer can be stored later after all (see _generatePlan(): a rule correction that fails
+  // falls back on it), reading the live plan again at that moment rather than a stale copy.
+  // `checkRules` false stores the answer whatever the code-checked STRICT RULES say.
+  const apply = (checkRules: boolean): { value: any; violations?: undefined; previousTypes?: undefined } | { value?: undefined; violations: string[]; previousTypes: string } => {
+    // Validate required fields
+    if (!Array.isArray(parsed?.weeklyPlan) || parsed.weeklyPlan.length !== PLAN_WINDOW_DAYS) {
+      throw new Error(`weeklyPlan must be an array of ${PLAN_WINDOW_DAYS} entries, got ${parsed?.weeklyPlan?.length}`);
     }
-  }
-  if (scoredMap.size > 0) {
-    logger.info(`[Gemini] executionScores received for: ${[...scoredMap.keys()].join(', ')}`);
-  }
+    // Every day's type, not only today's: an unknown type ("Recovery", "Endurance") used to be
+    // stored as-is, could never be synced and rendered as a raw string. Spelling variants
+    // ("VO2 Max", "Long Ride") are normalised; anything else fails the generation, which leaves
+    // the previous plan in place rather than storing a broken one.
+    const dayTypes = parsed.weeklyPlan.map((e: any, i: number) => {
+      const t = normalizeWorkoutType(e?.type);
+      if (!t) throw new Error(`Invalid weeklyPlan[${i}].type: ${e?.type}`);
+      return t;
+    });
+    // today.type is only a cross-check — weeklyPlan[0] is authoritative (see upsert below).
+    if (!normalizeWorkoutType(parsed?.today?.type)) {
+      logger.warn(`[Gemini] today.type "${parsed?.today?.type}" is not a valid type — using weeklyPlan[0] (${dayTypes[0]})`);
+    }
 
-  // Keep ALL past entries from the last 14 days (any status), with AI scores applied where
-  // scored. Rest days never reach 'completed' (no Garmin activity to match against a rest
-  // day), so filtering to status === 'completed' here would silently drop every past Rest
-  // day once it scrolls out of the forward window — invisible with a rolling "today onwards"
-  // display, but a permanent, refresh-proof gap once the frontend renders a fixed calendar
-  // week that includes days before today.
-  const histCutoff = new Date();
-  histCutoff.setDate(histCutoff.getDate() - 14);
-  const histCutoffStr = localDate(histCutoff);
+    // A reschedule to today is a direct athlete instruction; the prompt states it twice, and
+    // this makes it true even when the model ignores it. The model's structure was written for
+    // the type it chose, so it is dropped — sync then uses the built-in structure for the
+    // pinned type rather than, say, a LongRide's steps under a Threshold name.
+    const pinned = pinnedTodayType ? normalizeWorkoutType(pinnedTodayType) : null;
+    if (pinned && dayTypes[0] !== pinned) {
+      logger.warn(`[Gemini] Model ignored the pinned type for today (${dayTypes[0]} instead of ${pinned}) — enforcing ${pinned}`);
+      dayTypes[0] = pinned;
+      parsed.weeklyPlan[0].structure = null;
+    }
 
-  const pastEntries: PlanEntry[] = statusSource
-    .filter(e => !newPlanDates.has(e.date) && e.date >= histCutoffStr)
-    .map(e => {
-      const s = e.status === 'completed' ? scoredMap.get(e.date) : undefined;
+    // The goal event's day is a Rest entry that names it: the event is the ride, and nothing is
+    // synced for it. Enforced like the pinned type (the prompt says it too), except over a pin:
+    // a workout the athlete moved onto that day is their own call.
+    const goal = getGoalStatus(promptDay);
+    const eventIndex = goal && goal.daysToGo >= 0 && goal.daysToGo < PLAN_WINDOW_DAYS && !(pinned && goal.daysToGo === 0)
+      ? goal.daysToGo : -1;
+    if (eventIndex >= 0 && dayTypes[eventIndex] !== 'Rest') {
+      logger.warn(`[Gemini] Model planned ${dayTypes[eventIndex]} on the goal event's day (${goal!.date}) — making it the event`);
+      dayTypes[eventIndex] = 'Rest';
+      parsed.weeklyPlan[eventIndex].structure = null;
+      parsed.weeklyPlan[eventIndex].reason = `Event day: ${goal!.name}.`;
+    }
+
+    // Dates come from the calendar, not the model: weeklyPlan[i] is today + i by definition.
+    // A model that started a day late or skipped a date would otherwise shift every workout
+    // onto the wrong day, and the status merge below would attach to the wrong entries.
+    const planDates = parsed.weeklyPlan.map((_: any, i: number) => {
+      const d = new Date(promptDay + 'T12:00:00');
+      d.setDate(d.getDate() + i);
+      return localDate(d);
+    });
+    const shifted = parsed.weeklyPlan.filter((e: any, i: number) => e?.date !== planDates[i]).length;
+    if (shifted > 0) {
+      logger.warn(`[Gemini] ${shifted} weeklyPlan date(s) did not match today + index — corrected`);
+    }
+
+    // Status + score preservation reads the plan as it stands RIGHT NOW, not the snapshot this
+    // call opened with. The Gemini round trip takes many seconds, and a skip, a reschedule or a
+    // completed-ride classification committed in the meantime would otherwise be silently
+    // overwritten by the stale snapshot. `previousPlan` remains the prompt's view of the world;
+    // the database is the authority on what actually happened.
+    const livePlan     = getStoredRecommendation()?.weeklyPlan as PlanEntry[] | undefined;
+    const statusSource = livePlan ?? previousPlan ?? [];
+    const prevEntryMap = new Map<string, PlanEntry>();
+    statusSource.forEach(e => prevEntryMap.set(e.date, e));
+    // What the prompt showed. A day whose type differs between this and the live plan was moved
+    // by the athlete while the model was answering; the model never saw that move.
+    const promptEntryMap = new Map<string, PlanEntry>();
+    (previousPlan ?? []).forEach(e => promptEntryMap.set(e.date, e));
+
+    // Merge into the new plan window:
+    //  - Preserve non-planned statuses (completed/skipped/auto-skipped)
+    //  - Preserve existing executionScores (never re-score an already-scored entry)
+    //  - Apply new AI-generated scores for entries that just became completed (today's dates in new plan)
+    // Days the model did not decide (for the rule check below).
+    const locked: boolean[] = [];
+    const weeklyPlan: PlanEntry[] = parsed.weeklyPlan.map((e: any, i: number) => {
+      const date          = planDates[i];
+      const prev          = prevEntryMap.get(date);
+      const status        = (prev && prev.status !== 'planned') ? prev.status : 'planned';
+      const alreadyScored = prev?.executionScore != null;
+      // A score only belongs on a day a ride completed. One the model wrote on a planned day was
+      // kept as "already scored" and blocked the real score after the ride.
+      const scorable      = status === 'completed';
+      // The type stays what it was when the day is already done or skipped (the history must keep
+      // what was planned, not whatever the model wrote over it), and when the athlete moved it
+      // during this call (otherwise a reschedule committed mid-flight is silently undone).
+      const seen          = promptEntryMap.get(date);
+      const movedMidCall  = !!(prev && seen && prev.status === 'planned' && prev.type !== seen.type);
+      const keepPrevType  = !!prev && (status !== 'planned' || movedMidCall);
+      const type          = keepPrevType ? prev!.type : dayTypes[i];
+      locked[i] = keepPrevType || (i === 0 && !!pinned) || i === eventIndex;
+
+      // A structure only where something will actually be ridden from it: a planned, non-Rest
+      // day inside the structured window. sanitizeStructure removes dead blocks, fixes bad
+      // zones/types/durations and recomputes totalMinutes (the model rounds inconsistently).
+      // The model's structure only fits the model's type; a kept type gets the built-in one at sync.
+      const structure = (type !== 'Rest' && i < STRUCTURED_WINDOW_DAYS && status === 'planned' && type === dayTypes[i])
+        ? sanitizeStructure(e.structure, type)
+        : null;
+
       return {
-        ...e,
-        executionScore: e.executionScore != null ? e.executionScore : (s ? s.score : null),
-        executionNote:  e.executionNote  != null ? e.executionNote  : (s ? s.note  : null),
-        structure:      null   // past entries: no workout structure needed
+        date,
+        type,
+        reason:         keepPrevType ? (prev!.reason ?? '') : (typeof e.reason === 'string' ? e.reason : ''),
+        status,
+        executionScore: alreadyScored
+                          ? prev!.executionScore!
+                          : (scorable && typeof e.executionScore === 'number' ? e.executionScore : null),
+        executionNote:  alreadyScored
+                          ? (prev!.executionNote ?? null)
+                          : (scorable && typeof e.executionNote === 'string' ? e.executionNote : null),
+        structure
       };
     });
 
-  // Fallback: if the AI put today's score in executionScores[] instead of weeklyPlan[0],
-  // apply it here. This handles AI non-compliance with the schema instruction.
-  if (weeklyPlan.length > 0 && weeklyPlan[0].status === 'completed' && weeklyPlan[0].executionScore == null) {
-    const todayScore = scoredMap.get(weeklyPlan[0].date);
-    if (todayScore) {
-      weeklyPlan[0].executionScore = todayScore.score;
-      weeklyPlan[0].executionNote  = todayScore.note || null;
-      logger.info(`[Gemini] executionScores[] fallback applied for today (${weeklyPlan[0].date}): score=${todayScore.score}`);
-    }
-  }
-
-  // Full plan = past entries (any status, last 14 days) + new forward window (today onwards)
-  const fullPlan = [...pastEntries, ...weeklyPlan];
-
-  // weeklyPlan[0] is the authoritative source for today — always sync root fields to it
-  // so the "Today's Recommendation" chip never diverges from the week grid.
-  const todayEntry = weeklyPlan[0];
-  // Diffed against the plan as the athlete last saw it, which is what statusSource holds.
-  const changedEntries = diffPlans(statusSource, weeklyPlan);
-  if (changedEntries.length > 0) {
-    logger.info(`[Gemini] Plan changes: ${changedEntries.map(c => `${c.date} ${c.from}->${c.to}`).join(', ')}`);
-  } else {
-    logger.info('[Gemini] Plan changes: none — every scheduled day kept its type');
-  }
-
-  upsertRecommendation({
-    workoutType:   todayEntry.type,
-    reason:        todayEntry?.reason  || parsed?.today?.reason || '',
-    // The UI colours priority by class name, so only the three known values get through.
-    priority:      ['high', 'medium', 'low'].includes(parsed?.today?.priority) ? parsed.today.priority : 'medium',
-    weeklyPlan:    fullPlan,
-    nextWeekFocus: typeof parsed.nextWeekFocus === 'string' ? parsed.nextWeekFocus : null,
-    changeNote:    typeof parsed.changeNote === 'string' ? parsed.changeNote : null,
-    changedEntries,
-    loadAssessment: parsed.loadAssessment,
-    aiFallback: aiFallbackOf(answeredBy, failuresOf(models))
-  });
-  storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
-
-  // ── Log parsed result summary ─────────────────────────────────────────────────
-  logger.info('[Gemini] ── PARSED RESULT ───────────────────────────────────────────');
-  logger.info(`  Today:    ${todayEntry.type} (priority: ${parsed?.today?.priority ?? "?"})`);
-  logger.info(`  Reason:   ${todayEntry.reason}`);
-  logger.info(`  Fatigue:  ${parsed.loadAssessment?.fatigue}  |  Trend: ${parsed.loadAssessment?.weeklyLoadTrend}`);
-  logger.info(`  Insight:  ${parsed.loadAssessment?.insight}`);
-  if (pastEntries.length > 0) {
-    logger.info(`  Past entries (${pastEntries.length}):`);
-    pastEntries.forEach(e =>
-      logger.info(`    ${e.date}  ${e.type.padEnd(10)}  [${e.status}]  score=${e.executionScore ?? 'null'}  ${e.executionNote ?? ''}`)
+    // ── STRICT RULES checked in code (plan-rules.ts) ──────────────────────────
+    // Before anything is stored: a first answer that breaks them is asked for again.
+    const violations = planRuleViolations(
+      weeklyPlan.map((e, i): RuleDay => ({
+        date: e.date, type: e.type, locked: locked[i], event: i === eventIndex,
+        skipped: e.status === 'skipped' || e.status === 'auto-skipped',
+      })),
+      {
+        ridesToPlan:  rideFrequency(getStoredActivities().filter(a => a.startTime), promptDay).ridesToPlan,
+        belowAllowed: parsed.loadAssessment?.fatigue !== 'low' || readinessInDoubt(promptDay, pauseContext, parsed, statusSource),
+      }
     );
-  }
-  logger.info(`  New plan (${weeklyPlan.length} entries):`);
-  weeklyPlan.forEach(e =>
-    logger.info(`    ${e.date}  ${e.type.padEnd(10)}  [${e.status}]  ${e.reason}`)
-  );
-  logger.info(`  Next week focus: ${parsed.nextWeekFocus ?? '(none)'}`);
-  logger.info('═'.repeat(72) + '\n');
+    if (violations.length > 0) {
+      if (checkRules) {
+        return {
+          violations,
+          previousTypes: weeklyPlan.map(e => `${e.date} ${e.type}`).join(', '),
+        };
+      }
+      logger.warn(`[Gemini] Storing a plan that breaks ${violations.length} strict rule(s):\n  ${violations.join('\n  ')}`);
+    }
 
-  return { truncated: false, value: getStoredRecommendation() };
+    // ── Merge AI execution scores with past entries (scored history) ───────────
+    // The AI returns executionScores[] for entries marked "NEEDS SCORING" in the compliance block.
+    // Those dates are BEFORE today and NOT in the new weeklyPlan window — we keep them as
+    // scored history prepended to the plan so that future AI calls have full execution context.
+    const newPlanDates = new Set(weeklyPlan.map(e => e.date));
+    const scoredMap    = new Map<string, { score: number; note: string }>();
+    if (Array.isArray(parsed.executionScores)) {
+      for (const s of parsed.executionScores) {
+        if (s.date && typeof s.score === 'number') {
+          scoredMap.set(s.date, { score: s.score, note: typeof s.note === 'string' ? s.note : '' });
+        }
+      }
+    }
+    if (scoredMap.size > 0) {
+      logger.info(`[Gemini] executionScores received for: ${[...scoredMap.keys()].join(', ')}`);
+    }
+
+    // Keep ALL past entries from the last 14 days (any status), with AI scores applied where
+    // scored. Rest days never reach 'completed' (no Garmin activity to match against a rest
+    // day), so filtering to status === 'completed' here would silently drop every past Rest
+    // day once it scrolls out of the forward window — invisible with a rolling "today onwards"
+    // display, but a permanent, refresh-proof gap once the frontend renders a fixed calendar
+    // week that includes days before today.
+    const histCutoff = new Date();
+    histCutoff.setDate(histCutoff.getDate() - 14);
+    const histCutoffStr = localDate(histCutoff);
+
+    const pastEntries: PlanEntry[] = statusSource
+      .filter(e => !newPlanDates.has(e.date) && e.date >= histCutoffStr)
+      .map(e => {
+        const s = e.status === 'completed' ? scoredMap.get(e.date) : undefined;
+        return {
+          ...e,
+          executionScore: e.executionScore != null ? e.executionScore : (s ? s.score : null),
+          executionNote:  e.executionNote  != null ? e.executionNote  : (s ? s.note  : null),
+          structure:      null   // past entries: no workout structure needed
+        };
+      });
+
+    // Fallback: if the AI put today's score in executionScores[] instead of weeklyPlan[0],
+    // apply it here. This handles AI non-compliance with the schema instruction.
+    if (weeklyPlan.length > 0 && weeklyPlan[0].status === 'completed' && weeklyPlan[0].executionScore == null) {
+      const todayScore = scoredMap.get(weeklyPlan[0].date);
+      if (todayScore) {
+        weeklyPlan[0].executionScore = todayScore.score;
+        weeklyPlan[0].executionNote  = todayScore.note || null;
+        logger.info(`[Gemini] executionScores[] fallback applied for today (${weeklyPlan[0].date}): score=${todayScore.score}`);
+      }
+    }
+
+    // Full plan = past entries (any status, last 14 days) + new forward window (today onwards)
+    const fullPlan = [...pastEntries, ...weeklyPlan];
+
+    // weeklyPlan[0] is the authoritative source for today — always sync root fields to it
+    // so the "Today's Recommendation" chip never diverges from the week grid.
+    const todayEntry = weeklyPlan[0];
+    // Diffed against the plan as the athlete last saw it, which is what statusSource holds.
+    const changedEntries = diffPlans(statusSource, weeklyPlan);
+    if (changedEntries.length > 0) {
+      logger.info(`[Gemini] Plan changes: ${changedEntries.map(c => `${c.date} ${c.from}->${c.to}`).join(', ')}`);
+    } else {
+      logger.info('[Gemini] Plan changes: none — every scheduled day kept its type');
+    }
+
+    upsertRecommendation({
+      workoutType:   todayEntry.type,
+      reason:        todayEntry?.reason  || parsed?.today?.reason || '',
+      // The UI colours priority by class name, so only the three known values get through.
+      priority:      ['high', 'medium', 'low'].includes(parsed?.today?.priority) ? parsed.today.priority : 'medium',
+      weeklyPlan:    fullPlan,
+      nextWeekFocus: typeof parsed.nextWeekFocus === 'string' ? parsed.nextWeekFocus : null,
+      changeNote:    typeof parsed.changeNote === 'string' ? parsed.changeNote : null,
+      changedEntries,
+      loadAssessment: parsed.loadAssessment,
+      aiFallback: aiFallbackOf(answeredBy, failuresOf(models)),
+      garminStale: stale
+    });
+    storeCoachView(parsed.coachView, coachView.ctx, answeredBy);
+
+    // ── Log parsed result summary ─────────────────────────────────────────────────
+    logger.info('[Gemini] ── PARSED RESULT ───────────────────────────────────────────');
+    logger.info(`  Today:    ${todayEntry.type} (priority: ${parsed?.today?.priority ?? "?"})`);
+    logger.info(`  Reason:   ${todayEntry.reason}`);
+    logger.info(`  Fatigue:  ${parsed.loadAssessment?.fatigue}  |  Trend: ${parsed.loadAssessment?.weeklyLoadTrend}`);
+    logger.info(`  Insight:  ${parsed.loadAssessment?.insight}`);
+    if (pastEntries.length > 0) {
+      logger.info(`  Past entries (${pastEntries.length}):`);
+      pastEntries.forEach(e =>
+        logger.info(`    ${e.date}  ${e.type.padEnd(10)}  [${e.status}]  score=${e.executionScore ?? 'null'}  ${e.executionNote ?? ''}`)
+      );
+    }
+    logger.info(`  New plan (${weeklyPlan.length} entries):`);
+    weeklyPlan.forEach(e =>
+      logger.info(`    ${e.date}  ${e.type.padEnd(10)}  [${e.status}]  ${e.reason}`)
+    );
+    logger.info(`  Next week focus: ${parsed.nextWeekFocus ?? '(none)'}`);
+    logger.info('═'.repeat(72) + '\n');
+
+    return { value: getStoredRecommendation() };
+  };
+
+  const first = apply(!correction);
+  return first.violations
+    ? { truncated: false, violations: first.violations, previousTypes: first.previousTypes, accept: () => apply(false).value }
+    : { truncated: false, value: first.value };
 };
 
 // ── Free training mode ────────────────────────────────────────────────────────
@@ -1711,6 +1865,7 @@ const buildFreeHistoryBlock = (
 const FREE_SYSTEM_INSTRUCTION = renderPrompt('free/system', {
   ACTIVITY_DATA_NOTES,
   COACH_VIEW,
+  GOAL_PHASES,
   CHECKIN_NOTES: buildCheckinNotes(true),
   WORKOUT_TYPE_GUIDELINES,
   CALIBRATION_GUIDELINES,
@@ -1740,6 +1895,7 @@ const buildFreePrompt = (
     DAY_OF_WEEK:        dayOfWeek,
     PREFERRED_DAYS:     prefLine,
     GOALS_BLOCK:        goalsBlock,
+    GOAL_EVENT:         goalEventBlock(getGoalStatus(today)),
     PAUSE_BLOCK:        pauseBlock,
     SUGGESTION_HISTORY: historyBlock,
     ...buildAthleteDataVars(profile, analysis, recentActivities, activityDays, true),
@@ -1846,6 +2002,8 @@ const _attemptFreeGeneration = async (
   const history = getFreeSuggestionHistory(FREE_HISTORY_DEPTH, true);
   const coachView = coachViewContext(withCoachView);
   const prompt  = buildFreePrompt(history, current, pauseContext, activityDays, coachView.block);
+  // As in the plan: whether this prompt lacks the latest rides, as it stood when it was built.
+  const stale = garminStaleness();
 
   logger.info('\n' + '═'.repeat(72));
   logger.info('[Gemini] ── FREE SUGGESTION PROMPT SENT ────────────────────────────');
@@ -1927,7 +2085,8 @@ const _attemptFreeGeneration = async (
     coachNote:      typeof s.coachNote === 'string' ? s.coachNote : null,
     structure,
     loadAssessment: parsed.loadAssessment ?? null,
-    aiFallback: aiFallbackOf(answeredBy, failuresOf(models))
+    aiFallback: aiFallbackOf(answeredBy, failuresOf(models)),
+    garminStale: stale
   }, [...rejectedSuggestionIds]);
   rejectedSuggestionIds.clear();
   storeCoachView(parsed.coachView, coachView.ctx, answeredBy);

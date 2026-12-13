@@ -19,6 +19,13 @@
             days. Otherwise you get a real training stimulus, and it takes one small step forward when the
             last comparable session went well. What you tell it outranks anything it infers from heart rate.
           </dd>
+          <dt><i class="fa-solid fa-flag-checkered"></i>Goal event</dt>
+          <dd>
+            Set a race, tour or big ride with a date in your training profile and the plan works towards it:
+            base more than 12 weeks out, build from 12 weeks, peak in the last three weeks, and a taper in the
+            final 10 days (shorter rides, a little intensity). The event day itself gets no workout. How you
+            feel still comes first: the phase never pushes you when you are tired.
+          </dd>
           <dt><i class="fa-solid fa-arrows-rotate"></i>When it changes</dt>
           <dd>
             Every day, and right away after a check-in or a ride rating. A newly synced ride also triggers it,
@@ -149,6 +156,8 @@
         <template v-if="rec">
           <!-- Not the chosen model: the athlete should know who wrote this plan and its scores. -->
           <AiFallbackNote :fallback="rec.aiFallback" what="This plan" class="ai-rec-fallback" />
+          <WarnNote :text="garminStaleText(rec.garminStale, 'This plan')" class="ai-rec-fallback" />
+          <GoalEventLine class="ai-rec-goal" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <!-- This week: rolling "today onwards" window — always shows the next 7 days in
@@ -202,6 +211,9 @@
 
 <script setup lang="ts">
 import HelpPopover from '@/components/ui/HelpPopover.vue'
+import WarnNote from '@/components/ui/WarnNote.vue'
+import GoalEventLine from './GoalEventLine.vue'
+import { garminStaleText } from '@/utils/garminStale'
 import AiFallbackNote from '@/components/ui/AiFallbackNote.vue'
 import { computed, ref } from 'vue'
 import { useRecommendationStore } from '@/stores/recommendation.store'

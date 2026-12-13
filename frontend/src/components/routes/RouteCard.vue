@@ -49,6 +49,7 @@
       ><i class="fa-solid fa-pen"></i> Rename</button>
       <p v-if="route.description" class="rp-card-desc">{{ route.description }}</p>
       <AiFallbackNote :fallback="route.aiFallback" what="The choice of highlights for this route" class="rp-card-fallback-note" />
+      <WarnNote :text="routeIssuesText(route)" class="rp-card-fallback-note" />
 
       <dl class="rp-facts">
         <!-- The session it was made for ("Match my training"). -->
@@ -213,10 +214,11 @@ import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import type { HighlightDates, PlannedRoute, RouteAdjustment } from '@/types'
 import ReworkDialog from './ReworkDialog.vue'
 import AiFallbackNote from '@/components/ui/AiFallbackNote.vue'
+import WarnNote from '@/components/ui/WarnNote.vue'
 import SurfaceLegend from './SurfaceLegend.vue'
 import { routeGpxUrl } from '@/api/client'
 import { useDataTip } from '@/composables/useDataTip'
-import { EFFORT_LABELS, FIT_LABELS, effortText, formatDuration, formatKm, highlightAge, highlightTipRows, routeTypeLabel, routerText, sourceLabel, surfaceText } from '@/utils/routes'
+import { EFFORT_LABELS, FIT_LABELS, effortText, formatDuration, formatKm, highlightAge, highlightTipRows, routeTypeLabel, routerText, routeIssuesText, sourceLabel, surfaceText } from '@/utils/routes'
 
 const props = defineProps<{
   route: PlannedRoute

@@ -516,6 +516,25 @@ body {
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
 }
+/* Goal event: name and date side by side, styled like the auto-pause field. */
+.ps-goal-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.ps-goal-name, .ps-goal-date {
+  padding: 0.5rem 0.6rem;
+  font-size: 0.9rem;
+  color: var(--text-primary);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  color-scheme: inherit;
+}
+.ps-goal-name { flex: 1 1 14rem; min-width: 0; }
+.ps-goal-date { flex: 0 0 auto; font-family: var(--font-numeric); }
+.ps-goal-name:focus, .ps-goal-date:focus { outline: none; border-color: var(--primary-color); }
 .ps-autopause-input:focus {
   outline: none;
   border-color: var(--primary-color);

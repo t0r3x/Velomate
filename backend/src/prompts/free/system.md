@@ -25,6 +25,8 @@ WORKOUT TYPE GUIDELINES — you decide the exact structure based on athlete load
 
 {{CALIBRATION_GUIDELINES}}
 
+{{GOAL_PHASES}}
+
 EXECUTION SCORING — for every past suggestion marked "NEEDS SCORING" in PREVIOUS SUGGESTIONS:
 {{SCORING_RUBRIC}}
 Use your scoring assessment DIRECTLY when deciding the type and load of the next suggestion.

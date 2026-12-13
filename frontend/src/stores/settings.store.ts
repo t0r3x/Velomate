@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import type { UiTheme, TrendHidden, TrendView } from '@/types'
+import type { UiTheme, TrendHidden, TrendView, GoalEvent } from '@/types'
 import {
   getGeminiKeyStatus,
   postGeminiKey,
@@ -15,7 +15,8 @@ import {
   postInstantScoreOnNewActivity,
   postFreeTrainingMode,
   postSetupComplete,
-  postTheme
+  postTheme,
+  postGoalEvent
 } from '@/api/client'
 
 const THEME_CACHE_KEY = 'velomate.theme'
@@ -62,6 +63,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const freeTrainingMode          = ref(false)
   const theme                     = ref<UiTheme>(readCachedTheme())
   const mintberryUnlocked         = ref(false)
+  const goalEvent                 = ref<GoalEvent | null>(null)
 
   async function init() {
     if (loaded.value) return
@@ -82,6 +84,7 @@ export const useSettingsStore = defineStore('settings', () => {
       freeTrainingMode.value      = data.freeTrainingMode ?? false
       theme.value                 = data.uiTheme ?? 'slate'
       mintberryUnlocked.value     = data.mintberryUnlocked ?? false
+      goalEvent.value             = data.goalEvent ?? null
       applyTheme(theme.value)
     } catch (err) {
       console.warn('[Settings] init failed (backend offline?):', err)
@@ -120,6 +123,7 @@ export const useSettingsStore = defineStore('settings', () => {
         applyTheme(theme.value)
       }
       mintberryUnlocked.value     = data.mintberryUnlocked || mintberryUnlocked.value
+      goalEvent.value             = data.goalEvent ?? null
     } catch (err) {
       console.warn('[Settings] reload failed:', err)
     }
@@ -244,6 +248,16 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  /**
+   * Sets or clears the goal event. The server re-plans when it changed; the result carries the
+   * free-mode warning (a synced suggestion replaced). Throws with the server's message on a 400.
+   */
+  async function saveGoalEvent(next: GoalEvent | null) {
+    const res = await postGoalEvent(next)
+    goalEvent.value = res.goalEvent
+    return res
+  }
+
   async function disconnectGemini(): Promise<boolean> {
     try {
       await deleteGeminiKey()
@@ -294,6 +308,8 @@ export const useSettingsStore = defineStore('settings', () => {
     freeTrainingMode,
     theme,
     mintberryUnlocked,
+    goalEvent,
+    saveGoalEvent,
     init,
     reload,
     saveAll,

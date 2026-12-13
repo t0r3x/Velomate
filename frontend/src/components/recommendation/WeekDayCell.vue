@@ -34,6 +34,13 @@
       </div>
     </template>
 
+    <!-- The goal event: a Rest entry in the plan (nothing is synced), the ride itself -->
+    <template v-else-if="isEvent">
+      <div class="wdc-rest wdc-event">
+        <i class="fa-solid fa-flag-checkered"></i> Event
+      </div>
+    </template>
+
     <!-- Rest day -->
     <template v-else-if="isRest">
       <div class="wdc-rest">
@@ -67,6 +74,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount } from 'vue'
 import { useDataTip } from '@/composables/useDataTip'
+import { useSettingsStore } from '@/stores/settings.store'
 import type { PlanEntry } from '@/types'
 import { workoutTypeIcon, workoutTypeLabel, DAY_NAMES } from '@/utils'
 
@@ -80,6 +88,9 @@ const dayOfMonth = computed(() => d.value.getDate())
 const isPlaceholder     = computed(() => !!props.entry.isPlaceholder)
 const isPastPlaceholder = computed(() => !!props.entry.isPastPlaceholder)
 const isRest      = computed(() => props.entry.type === 'Rest')
+const settings    = useSettingsStore()
+/** The goal event's day: the plan holds it as Rest, the cell names it. */
+const isEvent     = computed(() => isRest.value && settings.goalEvent?.date === props.entry.date)
 const isCompleted = computed(() => props.entry.status === 'completed' || props.entry.status === 'completed-partial' || props.entry.status === 'completed-mismatch')
 const isSkipped   = computed(() => props.entry.status === 'skipped' || props.entry.status === 'auto-skipped')
 
@@ -112,6 +123,11 @@ const scoreBadgeClass = computed(() => {
 .week-day-cell.is-clickable {
   cursor: pointer;
 }
+
+/* The event is the one thing on that day worth the accent (it is what the plan works towards).
+   It sits in a Rest entry, so the rest day's dimming (.wdc-rest i at 0.4) is undone here. */
+.wdc-event { color: var(--text-primary); }
+.wdc-event > i { color: var(--primary-color); opacity: 1; }
 
 /* A frame, not a fill: a fill would wipe out the workout-type tint sport.css paints on
    the cell. */

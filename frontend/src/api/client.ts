@@ -26,7 +26,7 @@ import type {
   RouteProgress,
   RouteRequest,
   RoutesResponse, RouteAdjustment, RouteForm, RouteHighlight, RouteMapLayers, RouteType,
-  RideReviewState } from '@/types'
+  RideReviewState, GoalEvent } from '@/types'
 
 class ApiError extends Error {
   constructor(
@@ -224,6 +224,10 @@ export const postTrainingGoals = (goals: string) =>
     body: JSON.stringify({ goals })
   })
 
+export const postGoalEvent = (goalEvent: GoalEvent | null) =>
+  request<{ goalEvent: GoalEvent | null; regenerating: boolean; replacedSyncedWorkout: ReplacedSyncedWorkout | null }>(
+    '/api/settings/goal-event', { method: 'POST', body: JSON.stringify({ goalEvent }) })
+
 // ── Recommendation ────────────────────────────────────────────────────────────
 
 export const getRecommendation = () =>
@@ -288,7 +292,7 @@ export const postSyncWorkouts = () =>
 
 export const getRoutes = () => request<RoutesResponse>('/api/routes')
 
-export const getRouteProgress = () => request<{ progress: RouteProgress | null; partial?: PlannedRoute[] }>('/api/routes/progress')
+export const getRouteProgress = () => request<{ progress: RouteProgress | null; partial?: PlannedRoute[]; notice?: string | null }>('/api/routes/progress')
 
 export const postGenerateRoutes = (body: RouteRequest) =>
   request<{ suggestions: PlannedRoute[]; prefs: RoutePrefs; notice?: string | null }>('/api/routes/generate', {
@@ -318,7 +322,7 @@ export const postSaveRoute = (id: number) =>
   request<{ route: PlannedRoute }>(`/api/routes/${id}/save`, { method: 'POST' })
 
 export const postReworkRoute = (id: number, adjust: RouteAdjustment, adventure: boolean, wish?: string) =>
-  request<{ route: PlannedRoute; summary: string | null; unchanged?: boolean }>(`/api/routes/${id}/rework`, {
+  request<{ route: PlannedRoute; summary: string | null; unchanged?: boolean; notice?: string | null }>(`/api/routes/${id}/rework`, {
     method: 'POST',
     body: JSON.stringify({ adjust, adventure, wish })
   })
@@ -374,7 +378,7 @@ export const getRouteTraining = (date?: string | null) =>
 
 /** A route made for a session, sent to Garmin with that session's workout. */
 export const postSendRouteWithWorkout = (id: number) =>
-  request<{ route: PlannedRoute; day: string; workoutError: string | null }>(`/api/routes/${id}/send-with-workout`, { method: 'POST' })
+  request<{ route: PlannedRoute; day: string; workoutError: string | null; workoutWarnings?: string[] }>(`/api/routes/${id}/send-with-workout`, { method: 'POST' })
 
 /** The athlete's Garmin courses, each marked when already saved here. */
 export const getGarminCoursesForImport = () =>

@@ -4,7 +4,7 @@ import {
   markPlannedRouteSynced
 } from './services/database.service';
 import {
-  generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getRouteNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
+  generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getGenerationNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm, sanitizeMapLayers, setRouteMap,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
   trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
@@ -75,7 +75,9 @@ routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
 
 /** The running generation's step, and the routes of it that are already drawn (provisional). */
 routePlannerRouter.get('/api/routes/progress', (_req: Request, res: Response) => {
-  res.json({ progress: getRouteProgress(), partial: getRoutePartials() });
+  const progress = getRouteProgress();
+  // Once it is done: what the athlete should know about it (shown under the form, as after Generate).
+  res.json({ progress, partial: getRoutePartials(), notice: progress ? null : getGenerationNotice() });
 });
 
 /**
@@ -86,7 +88,7 @@ routePlannerRouter.post('/api/routes/generate', async (req: Request, res: Respon
   try {
     if (!getGeminiKey()) throw new RouteError(400, 'Add an AI API key first.');
     const suggestions = await generateRoutes(parseRouteRequest(req.body));
-    res.json({ suggestions, prefs: getRoutePrefs(), notice: getRouteNotice() });
+    res.json({ suggestions, prefs: getRoutePrefs(), notice: getGenerationNotice() });
   } catch (err: any) {
     fail(res, err, 'Routes could not be generated.');
   }
@@ -100,8 +102,8 @@ routePlannerRouter.post('/api/routes/:id/rework', async (req: Request, res: Resp
   if (!ROUTE_ADJUSTMENTS.includes(adjust)) return res.status(400).json({ error: 'Unknown adjustment.' });
   const wish = typeof req.body?.wish === 'string' && req.body.wish.trim() ? req.body.wish.trim().slice(0, MAX_REWORK_NOTE_CHARS) : null;
   try {
-    const { route, summary, unchanged } = await reworkRoute(id, adjust as RouteAdjustment, req.body?.adventure === true, wish);
-    res.json({ route, summary, unchanged: unchanged === true });
+    const { route, summary, unchanged, notice } = await reworkRoute(id, adjust as RouteAdjustment, req.body?.adventure === true, wish);
+    res.json({ route, summary, unchanged: unchanged === true, notice });
   } catch (err: any) {
     fail(res, err, 'The route could not be reworked.');
   }
@@ -398,6 +400,12 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
       forgetRouteEdit(route.id);
     }
     let workoutError: string | null = null;
+    // What the sync did not do as planned (it went through): a built-in structure, no calendar slot.
+    const workoutWarnings: string[] = [];
+    const noteSync = (result: { usingFallback?: string[]; scheduleErrors?: string[] }) => {
+      for (const type of result.usingFallback ?? []) workoutWarnings.push(`The ${type} workout uses Velomate's standard structure, because the coach gave none for it.`);
+      workoutWarnings.push(...(result.scheduleErrors ?? []));
+    };
     try {
       // Checked again after the upload: a generation that started meanwhile writes a new plan or
       // suggestion, and syncing then would send what is about to be replaced.
@@ -405,12 +413,12 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
       if (free && suggestion) {
         const now = getCurrentFreeSuggestion();
         if (!now || now.id !== suggestion.id) throw new Error('your suggestion changed while the route was sent');
-        await syncFreeWorkout(suggestion.workoutType, suggestion.structure, day);
+        noteSync(await syncFreeWorkout(suggestion.workoutType, suggestion.structure, day));
         markFreeSuggestionSynced(suggestion.id, day);
       } else {
         const entry = (getStoredRecommendation()?.weeklyPlan ?? []).find((e: any) => e?.date === day);
         if (!entry || entry.type !== route.forSession || entry.status !== 'planned') throw new Error('that day changed in your plan while the route was sent');
-        await syncAndScheduleWorkouts(getStoredRecommendation()?.weeklyPlan, day);
+        noteSync(await syncAndScheduleWorkouts(getStoredRecommendation()?.weeklyPlan, day));
       }
     } catch (err: any) {
       workoutError = err.message;
@@ -418,7 +426,7 @@ routePlannerRouter.post('/api/routes/:id/send-with-workout', async (req: Request
     }
     const sent = getPlannedRoute(route.id);
     logger.info(`[Routes] "${route.name}" sent with ${route.forSession} for ${day}${workoutError ? ' (workout failed)' : ''}`);
-    res.json({ route: sent && withEstimates(sent), day, workoutError });
+    res.json({ route: sent && withEstimates(sent), day, workoutError, workoutWarnings });
   } catch (err: any) {
     logger.error(`[Routes] Send with workout failed for route ${route.id}: ${err.response?.status ?? ''} ${JSON.stringify(err.response?.data ?? err.message).slice(0, 400)}`);
     res.status(502).json({

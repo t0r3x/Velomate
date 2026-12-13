@@ -199,6 +199,8 @@ export const useRoutesStore = defineStore('routes', () => {
     try {
       const data = await getRouteProgress()
       progress.value = data.progress
+      // A batch that just finished: its notice, also for a planner reloaded while it ran.
+      if (batchRunning.value && !data.progress && data.notice !== undefined) notice.value = data.notice
       if (batchRunning.value && data.partial) {
         partial.value = data.partial
         // The first route drawn is selected, so the map shows something to look at.
@@ -465,6 +467,8 @@ export const useRoutesStore = defineStore('routes', () => {
   const reworkSummary = ref<string | null>(null)
   /** The last custom wish was one the planner could not act on: the route was left as it was. */
   const reworkUnchanged = ref(false)
+  /** What did not go as planned in the last rework (a service that did not answer), or null. */
+  const reworkNotice = ref<string | null>(null)
   /**
    * The route again with one thing changed. A suggestion is replaced where it stands; a saved
    * route stays saved and the new version arrives among the suggestions, selected.
@@ -472,13 +476,15 @@ export const useRoutesStore = defineStore('routes', () => {
   const rework = (id: number, adjust: RouteAdjustment, wish?: string) => withBusy(id, 'rework', async () => {
     reworkSummary.value = null
     reworkUnchanged.value = false
+    reworkNotice.value = null
     stopEdit()
     generating.value = true
     progress.value = { step: 'routing', done: 0, total: 1 }
     const timer = setInterval(() => { void pollProgress() }, PROGRESS_POLL_MS)
     try {
-      const { route, summary, unchanged } = await postReworkRoute(id, adjust, adventure.value, wish)
+      const { route, summary, unchanged, notice } = await postReworkRoute(id, adjust, adventure.value, wish)
       reworkSummary.value = summary
+      reworkNotice.value = notice ?? null
       reworkUnchanged.value = unchanged === true
       if (route.id === id) {
         suggestions.value = suggestions.value.map(r => (r.id === id ? route : r))
@@ -545,19 +551,21 @@ export const useRoutesStore = defineStore('routes', () => {
   })
 
   /** A route made for a session, sent to Garmin with that session's workout. */
-  const sendWithWorkout = async (id: number): Promise<ActionResult & { day?: string; workoutError?: string | null }> => {
+  const sendWithWorkout = async (id: number): Promise<ActionResult & { day?: string; workoutError?: string | null; workoutWarnings?: string[] }> => {
     let day: string | undefined
     let workoutError: string | null = null
+    let workoutWarnings: string[] = []
     const result = await withBusy(id, 'send', async () => {
       const data = await postSendRouteWithWorkout(id)
       day = data.day
       workoutError = data.workoutError
+      workoutWarnings = data.workoutWarnings ?? []
       forgetUndo(id)
       replace(data.route)
       tab.value = 'saved'
       selectedId.value = data.route.id
     }, 'Garmin did not accept the route.')
-    return { ...result, day, workoutError }
+    return { ...result, day, workoutError, workoutWarnings }
   }
 
   /** A route from elsewhere arrives among the saved routes, selected. */
@@ -692,7 +700,7 @@ export const useRoutesStore = defineStore('routes', () => {
     suggestions, saved, prefs, limits, loaded, effortScale,
     start, type, distanceKm, count, wishes, spread, routing, mapLayers, setMapLayers, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
-    tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged,
+    tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged, reworkNotice,
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,
     load, generate, save, rework, remove, sendToGarmin, setHome, setTab,
     rename, ensureSurface, surfaceLoading, highlightDates, importGarmin, importGpx,

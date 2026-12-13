@@ -113,6 +113,8 @@ export interface Recommendation {
   loadAssessment: LoadAssessment
   generatedAt: string
   aiFallback?: AiFallback | null
+  /** Made while the last Garmin sync had failed: when the rides were last fetched (null: never). */
+  garminStale?: GarminStale | null
   stale?: boolean
   /** True when this response is the pre-regen data — a fresh AI read is running in the
    *  background and the frontend should poll for it (see pollForUpdate). */
@@ -242,6 +244,20 @@ export interface GeminiKeyStatus {
   uiTheme: UiTheme
   mintberryUnlocked: boolean
   freeTrainingMode: boolean
+  /** The athlete's goal event; the phase is computed from it (utils/goalEvent.ts). */
+  goalEvent?: GoalEvent | null
+}
+
+/** A plan or suggestion made without the latest rides (Garmin could not be synced). */
+export interface GarminStale { lastSync: string | null }
+
+/** Mirrors RouteIssue in backend/src/services/database.service.ts. */
+export type RouteIssue = 'komoot-down' | 'garmin-altitude' | 'no-elevation' | 'no-highlights' | 'type-guessed'
+
+export interface GoalEvent {
+  name: string
+  /** YYYY-MM-DD, local. */
+  date: string
 }
 
 // ── Free training mode ────────────────────────────────────────────────────────
@@ -271,6 +287,7 @@ export interface FreeSuggestion {
   executionScore: number | null
   executionNote: string | null
   aiFallback?: AiFallback | null
+  garminStale?: GarminStale | null
 }
 
 export interface FreeTraining {
@@ -297,6 +314,8 @@ export interface ActivitiesRefreshResponse {
   currentProfile: UserHRProfile | null
   newCount: number
   planRegenTriggered?: boolean
+  /** The rides could not be fetched from Garmin: what is shown is what was stored. */
+  garminFailed?: boolean
 }
 
 // ── Route planner ────────────────────────────────────────────────────────────
@@ -391,6 +410,8 @@ export interface PlannedRoute {
   forDate?: string | null
   /** Set when the highlights (or a rework wish) were not handled by the chosen AI model. */
   aiFallback?: AiFallback | null
+  /** What did not go as planned while it was made (texts: ROUTE_ISSUE_TEXT in utils/routes.ts). */
+  issues?: RouteIssue[]
   /** Rides that followed it, recognised by their GPS track, newest first. */
   rides?: RouteRide[]
 }

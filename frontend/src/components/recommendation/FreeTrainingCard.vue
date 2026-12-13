@@ -18,6 +18,11 @@
             days. Otherwise you get a real training stimulus, and it takes one small step forward when the
             last comparable session went well. What you tell it outranks anything it infers from heart rate.
           </dd>
+          <dt><i class="fa-solid fa-flag-checkered"></i>Goal event</dt>
+          <dd>
+            With a race, tour or big ride set in your training profile, each suggestion fits where you are on the
+            way to it: base, build, peak, and a taper in the final 10 days. How you feel still comes first.
+          </dd>
           <dt><i class="fa-solid fa-cloud-arrow-up"></i>Syncing and matching</dt>
           <dd>
             Sync puts it on your Garmin calendar for the day you press the button. The first ride on or after
@@ -139,6 +144,8 @@
       <div v-show="freeStore.state === 'loaded'" class="ai-rec-state">
         <template v-if="suggestion">
           <AiFallbackNote :fallback="suggestion.aiFallback" what="This suggestion" class="ai-rec-fallback" />
+          <WarnNote :text="garminStaleText(suggestion.garminStale, 'This suggestion')" class="ai-rec-fallback" />
+          <GoalEventLine class="ai-rec-goal" />
 
           <div class="ai-rec-content" :class="{ 'is-updating': isUpdating }">
             <div class="week-preview-header">
@@ -210,6 +217,9 @@
 
 <script setup lang="ts">
 import HelpPopover from '@/components/ui/HelpPopover.vue'
+import WarnNote from '@/components/ui/WarnNote.vue'
+import GoalEventLine from './GoalEventLine.vue'
+import { garminStaleText } from '@/utils/garminStale'
 import AiFallbackNote from '@/components/ui/AiFallbackNote.vue'
 import { computed, ref } from 'vue'
 import { useFreeTrainingStore } from '@/stores/freeTraining.store'

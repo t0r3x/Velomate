@@ -1,13 +1,13 @@
 import {
   getStoredActivities, getPlannedRoutes, getPlannedRoute, replaceSuggestedRoutes, addSuggestedRoute, rewriteSuggestedRoute, savePlannedRoute,
-  updateRouteLine, RouteLineUpdate, setRouteSurfaceLine, markRouteSurfaceChecked, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
+  updateRouteLine, RouteLineUpdate, RouteIssue, setRouteSurfaceLine, markRouteSurfaceChecked, renamePlannedRoute, addImportedRoute, getImportedCourseIds,
   saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
   getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure
 } from './database.service';
 import { localDate, toRpe, toFeeling } from '../utils';
-import { fetchHighlights, fetchHighlightDates, fetchHighlightLine, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface } from './komoot.service';
+import { fetchHighlights, fetchHighlightDates, fetchHighlightLine, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface, withIssue } from './komoot.service';
 import {
   garminRoutingAvailable, garminRouteThrough, garminRoundTrips, finishGarminTour, withGarminSurface, ROUND_TRIP_DIRECTIONS,
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
@@ -2324,6 +2324,12 @@ let inFlight: Promise<PlannedRoute[]> | null = null;
  */
 let notices: string[] = [];
 export const getRouteNotice = (): string | null => (notices.length ? notices.join(' ') : null);
+/**
+ * The notice of the last finished generation (a rework does not touch it), for a planner that
+ * was reloaded while the batch was made and so never saw the generate answer. Gone on restart.
+ */
+let lastGenerationNotice: string | null = null;
+export const getGenerationNotice = (): string | null => lastGenerationNotice;
 const addNotice = (text: string) => { if (!notices.includes(text)) notices.push(text); };
 
 /** What a running generation is doing right now, or null when none is running. */
@@ -2702,8 +2708,9 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
   progress = { step: 'highlights' };
   const reachM = Math.round(req.distanceKm * REACH_SHARE * 1000);
   let pool: Highlight[];
+  let missingSports: string[] = [];
   try {
-    pool = await fetchHighlights(req.start, reachM, config.highlightSports, HIGHLIGHTS_PER_SPORT);
+    pool = await fetchHighlights(req.start, reachM, config.highlightSports, HIGHLIGHTS_PER_SPORT, m => { missingSports = m; });
   } catch {
     throw new RouteError(502, 'Komoot could not be reached for highlights. Try again in a moment.');
   }
@@ -2717,6 +2724,9 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
   // mode, where it steers. Tracks are fetched after every Garmin sync (linkRiddenRoutes(), a few
   // per sync); adventure mode fetches the rest here, more at a time, since it steers by them.
   notices = [];
+  if (missingSports.length > 0) {
+    addNotice('Komoot sent only part of the highlights around here, so these routes were chosen from fewer highlights than usual.');
+  }
   if (req.adventure) {
     progress = { step: 'history' };
     await syncActivityTracks().catch((err: any) => logger.warn(`[Routes] Ride tracks could not be synced: ${err.message}`));
@@ -2793,7 +2803,7 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
     const garminLine = popular.status === 'fulfilled' ? cutStubs(popular.value) : null;
     if (garminLine && komootLines.length === 0) {
       logger.warn(`[Routes] Komoot routing failed (${(komoot as PromiseRejectedResult).reason?.message}), using Garmin's line as it is`);
-      return { ...garminLine, garminShare: 1 };
+      return withIssue({ ...garminLine, garminShare: 1 }, 'komoot-down');
     }
     if (komootLines.length === 0) throw (komoot as PromiseRejectedResult).reason;
     if (!garminLine && komootLines.length === 1) return { ...komootLines[0], garminShare: 0 };
@@ -2809,7 +2819,10 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
     if (tour.router === 'komoot') return tour.surfaceAt && tour.surfaces.unknown >= 1 ? { ...tour, surfaces: surfaceShares(tour) } : tour;
     const finished = await finishGarminTour(tour);
     if (tour.router !== 'mixed') return finished;
-    if (finished === tour && tour.komootVariant) return { ...cutStubs(tour.komootVariant), garminShare: 0 };
+    const noAltitude = finished.issues?.includes('no-elevation') && !tour.issues?.includes('no-elevation');
+    if (noAltitude && tour.komootVariant) {
+      return withIssue({ ...cutStubs(tour.komootVariant), garminShare: 0, issues: tour.issues }, 'garmin-altitude');
+    }
     return { ...finished, surfaces: surfaceShares(finished) };
   };
 
@@ -2847,7 +2860,8 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   highlightsPer10Km: d.per10Km,
   forSession: req.training?.session.type ?? null,
   forDate: req.training?.session.date ?? null,
-  aiFallback: d.aiFallback ?? null
+  aiFallback: d.aiFallback ?? null,
+  issues: d.tour.issues ?? []
   };
 };
 
@@ -2860,6 +2874,8 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
 
   const aiDrafts: Draft[] = [];
+  /** Highlight routes that could not be routed at all (said when fewer come back than asked). */
+  let unroutable = 0;
   // The highlights the AI read the rider's wishes as (empty without wishes or an AI answer).
   let wishIds = new Set<number>();
   if (candidates.length >= 3) {
@@ -2978,6 +2994,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
           };
           partials = [...partials, withEstimates(provisional)];
         } catch (err: any) {
+          unroutable++;
           logger.warn(`[Routes] Route ${i + 1} could not be routed: ${err.message}`);
         }
         progress = { step: 'routing', done: Math.min(++done, shown), total: shown };
@@ -3027,6 +3044,10 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   const followsWish = (d: Draft) => d.highlights.some(h => wishIds.has(h.id));
   aiDrafts.sort((a, b) => (wishIds.size > 0 && !req.spread ? Number(followsWish(b)) - Number(followsWish(a)) : 0) || rank(b) - rank(a));
   const spare = aiDrafts.splice(req.count);
+  if (unroutable > 0 && aiDrafts.length < req.count) {
+    const missing = req.count - aiDrafts.length;
+    addNotice(`${missing === 1 ? 'One route' : `${missing} routes`} could not be drawn by the routing services, so fewer came back than you asked for.`);
+  }
   if (wishIds.size > 0 && req.spread && aiDrafts.length > 0 && !aiDrafts.some(followsWish)) {
     const kept = spare.find(followsWish);
     if (kept) aiDrafts[aiDrafts.length - 1] = kept;
@@ -3065,6 +3086,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     shown++;
   }
   logger.info(`[Routes] ${aiDrafts.length} highlight route(s), ${shown} of ${loops.length} Garmin loop(s) kept`);
+  if (candidates.length < 3 && drafts.length > 0) {
+    addNotice('There are too few Komoot highlights around this start for routes built around them, so only Garmin\'s own loops are shown.');
+  }
 
   if (drafts.length === 0) {
     throw new RouteError(candidates.length < 3 ? 422 : 502, candidates.length < 3
@@ -4627,7 +4651,7 @@ export const parseGpx = (xml: string): { name: string | null; points: RoutePoint
  * asked. Effort and training fit follow on read, like every route.
  */
 const importLine = async (
-  points: RoutePoint[], meta: { name: string; type: RouteType; description: string; garminCourseId: string | null }
+  points: RoutePoint[], meta: { name: string; type: RouteType; description: string; garminCourseId: string | null; typeGuessed?: boolean }
 ): Promise<PlannedRoute> => {
   // Duplicates (a recorder standing still) carry no shape and would break the line index.
   const coords = points.filter((p, i) => i === 0 || p.lat !== points[i - 1].lat || p.lng !== points[i - 1].lng);
@@ -4650,10 +4674,21 @@ const importLine = async (
   const line = indexLine(stored);
   const reachKm = Math.max(...stored.map(p => distanceKm(start, p))) + 1.5;
   const config = ROUTE_TYPES[meta.type];
+  let highlightsFailed = false;
   const pool = await fetchHighlights(start, Math.round(reachKm * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
-    .catch(() => [] as Highlight[]);
+    .catch((err: any) => {
+      highlightsFailed = true;
+      logger.warn(`[Routes] Import: Komoot highlights failed (${err.message}), stored without highlights`);
+      return [] as Highlight[];
+    });
   markDensity(pool);
   const highlights = pool.length > 0 ? highlightsAlong(line, pool, new Set(), config.highlightSports[0]) : [];
+  const issues: RouteIssue[] = [
+    ...(highlightsFailed ? ['no-highlights' as const] : []),
+    ...(meta.typeGuessed ? ['type-guessed' as const] : []),
+    // A file or course without altitude: its climbing and riding time would read as flat.
+    ...(stored.every(p => !p.alt) ? ['no-elevation' as const] : []),
+  ];
 
   const others = getPlannedRoutes('saved').map(r => r.geometry.map(([lat, lng]): [number, number] => [lat, lng]));
   const known = getTrackedActivityIds().size > 0 ? buildRiddenIndex(start, reachKm + 5, others) : null;
@@ -4682,7 +4717,8 @@ const importLine = async (
     surfaces: tour.surfaces.unknown > 0.5 ? null : tour.surfaces,
     highlightCount: highlights.length,
     highlightsPer10Km: Math.round((highlights.length / Math.max(distance, 1)) * 100) / 10,
-    waypoints: viaPointsOn(stored, [])
+    waypoints: viaPointsOn(stored, []),
+    issues
   }, meta.garminCourseId);
   logger.info(`[Routes] Imported "${meta.name}" (${distance} km, ${highlights.length} highlights${meta.garminCourseId ? `, Garmin course ${meta.garminCourseId}` : ', GPX'})`);
   const route = getPlannedRoute(id);
@@ -4715,7 +4751,8 @@ export const importGarminCourse = async (courseId: string, type?: RouteType): Pr
       name: course.name.slice(0, MAX_ROUTE_NAME_CHARS),
       type: type ?? typeFromGarmin(typeKey),
       description: 'Imported from Garmin Connect.',
-      garminCourseId: courseId
+      garminCourseId: courseId,
+      typeGuessed: !type && !typeKey
     });
   } finally {
     importingCourses.delete(courseId);
@@ -4935,9 +4972,10 @@ export const stepRouteEdit = (id: number, direction: 'undo' | 'redo'): PlannedRo
 /** Rework one route. Shares the single-flight lock with a full generation. */
 export const reworkRoute = (
   id: number, adjust: RouteAdjustment, adventure: boolean, wish: string | null = null
-): Promise<{ route: PlannedRoute; summary: string | null; unchanged?: boolean }> => {
+): Promise<{ route: PlannedRoute; summary: string | null; unchanged?: boolean; notice: string | null }> => {
   if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
-  const run = runRework(id, adjust, adventure, wish);
+  // The notices are the rework's own: it runs prepare(), which starts them afresh, under the lock.
+  const run = runRework(id, adjust, adventure, wish).then(r => ({ ...r, notice: getRouteNotice() }));
   // The lock only waits for the run; its failure is the caller's (and handled there). Without
   // the rejection handler this copy of a failed run would be an unhandled rejection.
   inFlight = run.then(() => [] as PlannedRoute[], () => [] as PlannedRoute[]).finally(() => { inFlight = null; progress = null; });
@@ -4951,7 +4989,10 @@ export const reworkRoute = (
 export const generateRoutes = (req: RouteRequest): Promise<PlannedRoute[]> => {
   if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
   partials = [];
-  inFlight = runGeneration(req).finally(() => { inFlight = null; progress = null; partials = []; });
+  lastGenerationNotice = null;
+  inFlight = runGeneration(req)
+    .then(routes => { lastGenerationNotice = getRouteNotice(); return routes; })
+    .finally(() => { inFlight = null; progress = null; partials = []; });
   return inFlight;
 };
 

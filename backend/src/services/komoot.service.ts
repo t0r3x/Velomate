@@ -1,5 +1,6 @@
 import axios from 'axios';
 import logger from '../logger';
+import type { RouteIssue } from './database.service';
 
 /**
  * Komoot, read without an account: Highlights near a point, the routing engine behind
@@ -80,7 +81,13 @@ export interface RoutedTour {
   garminShare?: number;
   /** For a mixed line: Komoot's own complete route through the same points, kept for when Garmin cannot supply altitude. */
   komootVariant?: RoutedTour;
+  /** What did not go as planned while this line was drawn (stored on the route, see RouteIssue). */
+  issues?: RouteIssue[];
 }
+
+/** The tour with one more issue noted. */
+export const withIssue = <T extends { issues?: RouteIssue[] }>(tour: T, issue: RouteIssue): T =>
+  tour.issues?.includes(issue) ? tour : { ...tour, issues: [...(tour.issues ?? []), issue] };
 
 const http = axios.create({
   timeout: 25_000,
@@ -189,12 +196,20 @@ const fetchSportHighlights = async (center: LatLng, radiusM: number, sport: stri
 
 /**
  * Highlights for several sports, merged. A sport that fails is skipped (the others still make
- * a usable pool); only when every sport fails does the error surface.
+ * a usable pool); only when every sport fails does the error surface. `onMissing` hears which
+ * sports were skipped, so a generation can say its pool is smaller than usual.
  */
-export const fetchHighlights = async (center: LatLng, radiusM: number, sports: string[], maxPerSport: number): Promise<Highlight[]> => {
+export const fetchHighlights = async (
+  center: LatLng, radiusM: number, sports: string[], maxPerSport: number, onMissing?: (sports: string[]) => void
+): Promise<Highlight[]> => {
   const results = await Promise.allSettled(sports.map(s => fetchSportHighlights(center, radiusM, s, maxPerSport)));
   const ok = results.filter((r): r is PromiseFulfilledResult<Highlight[]> => r.status === 'fulfilled');
   if (ok.length === 0) throw new Error('Komoot highlights could not be loaded.');
+  const missing = sports.filter((_, i) => results[i].status === 'rejected');
+  if (missing.length > 0) {
+    logger.warn(`[Komoot] Highlights for ${missing.join(', ')} failed; using the other sports`);
+    onMissing?.(missing);
+  }
   const byId = new Map<number, Highlight>();
   for (const r of ok) for (const h of r.value) if (!byId.has(h.id)) byId.set(h.id, h);
   return [...byId.values()];

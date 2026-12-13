@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { getGarminClient, trySessionAuth } from './garmin.service';
 import { PlannedRoute, RouteType } from './database.service';
-import { LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares } from './komoot.service';
+import { LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, withIssue } from './komoot.service';
 import logger from '../logger';
 
 /**
@@ -172,12 +172,17 @@ export const finishGarminTour = async (tour: RoutedTour): Promise<RoutedTour> =>
       coords.map(c => [c.lat, c.lng, null]),
       { params: { smoothingEnabled: true }, headers: headers(), timeout: 40_000, maxBodyLength: Infinity }
     );
-    if (Array.isArray(data) && data.length === coords.length) {
-      coords = coords.map((c, i) => ({ ...c, alt: Number.isFinite(data[i]?.[2]) ? data[i][2] : 0 }));
+    if (!Array.isArray(data) || data.length !== coords.length) {
+      throw new Error(`answer has ${Array.isArray(data) ? data.length : 'no'} points for ${coords.length}`);
     }
+    coords = coords.map((c, i) => ({ ...c, alt: Number.isFinite(data[i]?.[2]) ? data[i][2] : 0 }));
   } catch (err: any) {
     logger.warn(`[Garmin routes] Elevation lookup failed: ${err.message}`);
-    return tour.surfaceAt ? tour : withGarminSurface(tour);
+    // Noted on the line when it is flat: its climbing and riding time would be wrong without a
+    // word. A line that came with altitude of its own (Garmin's round trips) keeps it, unflagged.
+    const hasAltitude = tour.elevationUp > 0 || tour.coords.some(c => !!c.alt);
+    const flat = hasAltitude ? tour : withIssue(tour, 'no-elevation');
+    return tour.surfaceAt ? flat : withGarminSurface(flat);
   }
 
   const { up, down } = climb(coords);

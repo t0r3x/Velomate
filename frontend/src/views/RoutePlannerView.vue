@@ -505,6 +505,8 @@ async function sendWithWorkout(route: PlannedRoute) {
   const day = result.day ? new Date(`${result.day}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }) : 'the day'
   if (result.workoutError) {
     toast('info', 'Route sent, workout not', `The course is in Garmin Connect, but the workout could not be synced: ${result.workoutError}. Sync it from the training card.`, 10000)
+  } else if (result.workoutWarnings?.length) {
+    toast('warn', 'Sent to Garmin, not quite as planned', `The course and the workout for ${day} are in Garmin Connect. ${result.workoutWarnings.join(' ')}`, 12000)
   } else {
     toast('success', 'Sent to Garmin', `The course and the workout for ${day} are in Garmin Connect. They reach your device on its next sync.`, 7000)
   }
@@ -533,6 +535,7 @@ async function rework(route: PlannedRoute, adjust: RouteAdjustment, wish?: strin
   const result = await store.rework(route.id, adjust, wish)
   // For a custom wish the AI's own sentence says what was done, and what could not be.
   if (result.ok && store.reworkUnchanged) toast('info', 'Route unchanged', store.reworkSummary ?? 'The planner could not act on that wish.', 8000)
+  else if (result.ok && store.reworkNotice) toast('warn', 'Route reworked, not quite as planned', [store.reworkSummary, store.reworkNotice].filter(Boolean).join(' '), 12000)
   else if (result.ok) toast('success', 'Route reworked', store.reworkSummary ?? REWORK_DONE[adjust], store.reworkSummary ? 8000 : undefined)
   else if (result.error) toast('error', 'Not reworked', result.error)
 }

@@ -25,6 +25,7 @@ import {
   getStoredProfile,
   getSetting,
   setSetting,
+  deleteSetting,
   getStoredRecommendation,
   updatePlanEntryStatus,
   swapPlanEntryDates,
@@ -59,6 +60,8 @@ import {
 } from './services/power.service';
 import { getAgeProfile, getAge, setAgeFromAthlete, applyGarminBirthDate, isSaneAge, AGE_MIN, AGE_MAX } from './services/age.service';
 import { getStoredReview } from './services/review.service';
+import { GARMIN_SYNC_FAILED_KEY } from './services/gemini.service';
+import { parseGoalEvent, sanitizeGoalEvent, goalStatus, daysBetween, GOAL_MAX_DAYS_AHEAD } from './services/goal-event';
 import { UserHRProfile } from './types';
 import { localDate, localDateTime, normalizeStartTime, APP_NAME, fromRpe, fromFeeling } from './utils';
 import logger from './logger';
@@ -373,6 +376,7 @@ const syncActivitiesFromGarmin = async (): Promise<boolean> => {
     const isAuthenticated = await trySessionAuth();
     if (!isAuthenticated) {
       logger.info('[Sync] Not authenticated with Garmin — skipping activity sync');
+      setSetting(GARMIN_SYNC_FAILED_KEY, new Date().toISOString());
       return false;
     }
 
@@ -433,9 +437,11 @@ const syncActivitiesFromGarmin = async (): Promise<boolean> => {
       }
     }
 
+    deleteSetting(GARMIN_SYNC_FAILED_KEY);
     return true;
   } catch (err: any) {
     logger.warn(`[Sync] Garmin activity sync failed: ${err.message}`);
+    setSetting(GARMIN_SYNC_FAILED_KEY, new Date().toISOString());
     return false;
   }
 };
@@ -464,7 +470,7 @@ app.post('/api/activities/refresh', async (req: Request, res: Response) => {
     const preSyncActivityCount = getStoredActivities().length;
 
     // syncActivitiesFromGarmin handles fetch → upsert → analysis → classify
-    await syncActivitiesFromGarmin();
+    const synced = await syncActivitiesFromGarmin();
     const newCount = Math.max(0, getStoredActivities().length - preSyncActivityCount);
 
     // Non-blocking: trigger AI regen if any previously-planned dates are now 'completed'
@@ -519,6 +525,8 @@ app.post('/api/activities/refresh', async (req: Request, res: Response) => {
       currentProfile:    profile,
       newCount,
       planRegenTriggered,
+      // The rides could not be fetched: "no new rides" would be a guess, not a fact.
+      garminFailed: !synced,
     });
   } catch (error: any) {
     logger.error(`[Refresh] Error: ${JSON.stringify(error)}`);
@@ -785,7 +793,8 @@ app.get('/api/settings/gemini-key', (_req: Request, res: Response) => {
     instantScoreOnNewActivity,
     uiTheme,
     mintberryUnlocked,
-    freeTrainingMode:     isFreeTrainingMode()
+    freeTrainingMode:     isFreeTrainingMode(),
+    goalEvent:            parseGoalEvent(getSetting('goal_event'))
   });
 });
 
@@ -997,6 +1006,30 @@ app.post('/api/settings/training-goals', (req: Request, res: Response) => {
   setSetting('user_goals', goals.slice(0, 500));
   logger.info('[Settings] Training goals updated');
   res.json({ saved: true });
+});
+
+// The goal event: { name, date } sets it, { goalEvent: null } clears it. A change re-plans
+// (a human set it), so the plan does not wait up to a day to learn about a race next week.
+app.post('/api/settings/goal-event', (req: Request, res: Response) => {
+  const raw = req.body?.goalEvent;
+  const before = getSetting('goal_event') || null;
+  let next: string | null = null;
+  if (raw !== null && raw !== undefined) {
+    const goal = sanitizeGoalEvent(raw);
+    if (!goal) return res.status(400).json({ error: 'A goal event needs a name and a valid date.' });
+    const today = localDate();
+    if (!goalStatus(goal, today) || daysBetween(today, goal.date) < 0) {
+      return res.status(400).json({ error: 'The event date has already passed.' });
+    }
+    if (daysBetween(today, goal.date) > GOAL_MAX_DAYS_AHEAD) {
+      return res.status(400).json({ error: 'The event date is more than two years away.' });
+    }
+    next = JSON.stringify(goal);
+  }
+  if (next === before) return res.json({ goalEvent: parseGoalEvent(next), regenerating: false, replacedSyncedWorkout: null });
+  if (next) setSetting('goal_event', next); else deleteSetting('goal_event');
+  logger.info(`[Settings] Goal event ${next ? `set: ${next}` : 'cleared'}`);
+  res.json({ goalEvent: parseGoalEvent(next), ...triggerAdaptiveRegen('Goal event') });
 });
 
 // ── Training pause ────────────────────────────────────────────────────────────

@@ -1,0 +1,13 @@
+{
+  // Unit tests only (npm run test:unit): the backend's settings plus the frontend's "@/" alias,
+  // so a test can run a frontend module next to the backend one it mirrors.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "rootDir": "..",
+    "noEmit": true,
+    "paths": { "@/*": ["../frontend/src/*"] }
+  },
+  "include": ["src/**/*"],
+  "exclude": []
+}

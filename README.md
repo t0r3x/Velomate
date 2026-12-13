@@ -59,6 +59,7 @@ That is why Velomate comes as a desktop app, or as a web app you host yourself, 
 - **Execution scoring**: after a ride the AI scores how well it matched the plan, 0-100, with a one-line explanation, based on zone data, RPE and feeling
 - **See what changed and why**: when the plan rearranges itself, it lists exactly which days moved and gives the coach's reason
 - **Trend card**: your own fitness, fatigue and form over 3, 6 or 12 months, with weekly load per heart rate zone and how you felt each day. Computed without the AI, so you can check the coach against plain numbers
+- **Goal event**: give a race, tour or big ride a date and the plan works towards it, through base, build and peak to a taper in the final 10 days. The card shows where you are on the way
 - **Free training mode**: swap the two-week schedule for a single "what should I ride next" suggestion with no fixed day, for when you don't want a calendar at all
 - **Pick your AI model**: **Accurate** (reasons most carefully) or **Super fast** (a plan in seconds), or any model ID Google supports, including paid Pro tiers and models released after this app. If the chosen model is slow or out of free quota, it falls back automatically to the next one
 - **HR zone analysis**: calculates your personal zones from LTHR and max HR, with Garmin data as a starting point, and warns when your zones look set too low
@@ -66,7 +67,7 @@ That is why Velomate comes as a desktop app, or as a web app you host yourself, 
 - **Garmin workout sync**: uploads structured workouts straight to your Garmin calendar
 - **Route planner**: loops to discover from any start, for road, gravel or MTB, built around Komoot Highlights and cross-checked against Garmin's popularity routing. Edit them by dragging, see how each fits your next planned session, and send them to Garmin as a course (see [Route planner](#route-planner))
 - **Training pause/resume**: pause the plan (illness, travel, ...), with automatic pausing after a long stretch without rides
-- **Status at a glance**: the header shows your last Garmin sync, which AI model is coaching you, your heart rate settings and, if you have a power meter, your FTP, and flags anything that needs attention
+- **Status at a glance**: the header shows your last Garmin sync, which AI model is coaching you, your heart rate settings and, if you have a power meter, your FTP, and flags anything that needs attention. A plan, suggestion or route also says so when it did not come about as planned: a fallback AI model, Garmin or Komoot not answering
 - **Built-in explanations**: a "?" on every card explains what you are looking at, from the score bands to how form is calculated
 - **Themes**: dark (default), light and true black, plus one hidden extra
 - **Works on a phone screen too** when you self-host it and open it in a mobile browser
@@ -83,10 +84,11 @@ That is why Velomate comes as a desktop app, or as a web app you host yourself, 
 Velomate isn't a fixed training program you follow, it's built so the AI acts as an actual coach that adapts to *you*, not the other way around.
 
 - **Tell it your goals**: goals and preferences are fed straight into every plan it generates
+- **Tell it what you are training for**: set a goal event with a date and it plans the weeks towards it. The phase (base, build, peak, taper) is worked out from the calendar, not guessed by the AI, and it never pushes you on a day you are tired
 - **Tell it your schedule**: set your preferred long-ride days and it shapes the week around them, instead of forcing a generic template on you
 - **Tell it how you feel**: a daily check-in or a ride rating outranks anything it infers from heart rate. A bad day makes it hold back for the next few days; feeling good gets you a real training stimulus, not endless easy rides
 - **It reads your actual training, not a script**: every regeneration looks at your recent rides (HR zones, power when you have it, duration, RPE, how you felt afterwards), your weekly volume and what you did or skipped from the previous plan, and adjusts the coming days from that, not from a static periodization chart
-- **It keeps your rhythm**: the number of rides per week follows how often you actually ride, and hard sessions are never stacked on consecutive days
+- **It keeps your rhythm**: the number of rides per week follows how often you actually ride, and hard sessions are never stacked on consecutive days. Both are checked in code after the AI answers: a plan that breaks them is sent back once with the broken rule named
 - **It explains its reasoning**: each plan comes with its assessment of your fatigue and load, the focus for next week, and for every change a list of the days that moved and why
 - **It scores how you actually rode**: after a workout, the AI compares what you did to what was intended and gives a 0-100 execution score with a one-line explanation, so you get feedback instead of a checkbox. With a power meter it sees past heart rate lag, so short sprints are judged on what you actually put out; forgot your heart rate strap? The ride is judged on its power instead of counting as an easy one. Riding less than planned makes it ease off; riding harder at a comfortable RPE tells it the session was too easy
 - **You can push back on it**: skip today, move a session to another day, or pause training entirely (illness, travel, burnout) and the AI rebuilds the plan around that rather than rigidly marching on
@@ -102,7 +104,7 @@ In short: you set the direction and the boundaries, the AI works out the day-to-
 Popular is not the same as worth riding. Garmin's popularity routing finds the efficient road everyone takes; Komoot's Highlights show where people actually enjoyed riding. The route planner combines the two, so you get loops that pass the places worth seeing, on the surface your bike is made for.
 
 - **Built around clusters of highlights**: a single highlight in the middle of nowhere counts for little, several within 500 m of each other (a heath, a forest, a river bank) count for a lot. The AI picks which highlights each loop visits; code orders them, routes them and fits the distance
-- **Every stretch routed twice**: Garmin's popularity routing and Komoot's routing are compared stretch by stretch, and the one that passes more highlights (and, for gravel, more unpaved road) wins. Popularity only breaks a tie
+- **Highlights decide where, Garmin decides how to get there**: every stretch is routed by Garmin's popularity routing and by Komoot, and compared. By default Garmin's line is kept unless Komoot's passes clearly more highlights (or, for gravel, more unpaved road). Prefer Komoot, or an even balance, in the planner settings
 - **Gravel means unpaved**: gravel and MTB routes are judged on their unpaved share everywhere, and drawn again on rougher roads when they come out too paved
 - **No riding back the way you came**: in-and-back stubs to a highlight beside the road are cut, and the same road is never ridden twice, except leaving and returning home. A parallel path 100 m away is fine
 - **Adventure mode**: steers away from roads you have already ridden (from your Garmin tracks) and shows how much of each route is new to you
@@ -217,6 +219,8 @@ Requires **Node.js 20+**.
 npm run install-all      # install frontend + backend deps
 npm run dev               # backend on :2012, frontend on :5173 (browser mode, no Electron)
 npm run electron:dev      # same, but launches inside the Electron shell instead of a browser
+npm run test:unit         # unit tests (no network, no AI calls): rules, phases, frontend/backend mirrors
+npm run test:plans        # AI plan tests for six synthetic athletes (spends Gemini quota), report in backend/data/test/report.html
 ```
 
 ### Building & publishing the desktop app

@@ -173,7 +173,7 @@ function bestRideIdPerDate(activities: Activity[]): Map<string, string> {
 async function handleSync() {
   syncing.value = true
   try {
-    const { newCount, planRegenTriggered } = await activitiesStore.syncFromGarmin()
+    const { newCount, planRegenTriggered, garminFailed } = await activitiesStore.syncFromGarmin()
     // Reload the active mode's output to reflect newly matched rides (e.g. Done badge)
     if (settingsStore.freeTrainingMode) {
       await freeTrainingStore.fetchCached()
@@ -188,6 +188,10 @@ async function handleSync() {
       }
     }
     const total = activitiesStore.activities.length
+    if (garminFailed) {
+      show('warn', 'Garmin did not answer', `Your rides could not be updated, so these are the ${total} stored before. Try again in a moment.`)
+      return
+    }
     // "0 new rides added" is the common case and reads like a failure — name it plainly.
     const added = newCount === 0
       ? 'No new rides'

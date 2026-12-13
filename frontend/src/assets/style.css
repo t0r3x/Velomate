@@ -3324,3 +3324,6 @@ html.app-booting #app { visibility: hidden; }
 
 /* "This plan came from the fallback model": under the status line's spot, above the plan. */
 .ai-rec-fallback { margin: 0.25rem 0 1.1rem; }
+
+/* The goal event and its phase (GoalEventLine.vue): above the plan, under any warning note. */
+.ai-rec-goal { margin: 0.1rem 0 1rem; }

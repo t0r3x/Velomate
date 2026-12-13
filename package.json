@@ -10,6 +10,7 @@
     "dev:backend": "npm run dev --prefix backend",
     "dev:frontend": "npm run dev --prefix frontend",
     "test:plans": "npm run test --prefix backend",
+    "test:unit": "npm run test:unit --prefix backend",
     "build": "npm run build --prefix frontend && npm run build --prefix backend",
     "start": "npm run start --prefix backend",
     "electron:dev": "npm run build --prefix backend && concurrently --names \"frontend,electron\" --prefix-colors \"magenta,green\" --kill-others \"npm run dev --prefix frontend\" \"npm run electron:launch-dev\"",

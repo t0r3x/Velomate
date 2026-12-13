@@ -1,4 +1,4 @@
-import type { HighlightDates, PlannedRoute, RouteHighlight, RouteProgress, RouteType } from '@/types'
+import type { HighlightDates, PlannedRoute, RouteHighlight, RouteIssue, RouteProgress, RouteType } from '@/types'
 
 /** The three bike types, in the order the form shows them. */
 export const ROUTE_TYPES: Array<{ id: RouteType; label: string; icon: string; hint: string }> = [
@@ -79,9 +79,26 @@ export const routerText = (route: PlannedRoute): string => {
     return `${garmin}% Garmin's popular roads, ${100 - garmin}% Komoot's routing`
   }
   if (route.source === 'garmin') return "Drawn by Garmin's popularity routing"
-  if (route.router === 'garmin') return "Garmin's popular roads throughout: Komoot's line passed no more highlights"
+  if (route.router === 'garmin') {
+    return route.issues?.includes('komoot-down')
+      ? "Garmin's popular roads throughout: Komoot did not answer"
+      : "Garmin's popular roads throughout: Komoot's line passed no more highlights"
+  }
   return "Komoot's routing throughout"
 }
+
+/** What did not go as planned while a route was made, in the athlete's words (RouteIssue). */
+export const ROUTE_ISSUE_TEXT: Record<RouteIssue, string> = {
+  'komoot-down':     "Komoot's routing did not answer, so this route follows Garmin's line throughout, without the comparison for highlights and surface.",
+  'garmin-altitude': "Garmin's altitude did not answer, so this route follows Komoot's line throughout instead of Garmin's popular roads.",
+  'no-elevation':    'No altitude was available, so the climbing, the riding time and the profile leave the hills out.',
+  'no-highlights':   "Komoot's highlights could not be loaded, so none are listed for this route.",
+  'type-guessed':    'Garmin did not say which bike this course is for, so it was imported as a road route. Import it again with the right type if it is not.',
+}
+
+/** All of a route's issues as one remark, or null. */
+export const routeIssuesText = (route: PlannedRoute): string | null =>
+  route.issues?.length ? route.issues.map(i => ROUTE_ISSUE_TEXT[i]).filter(Boolean).join(' ') : null
 
 /** Cumulative distance (km) at every point of a route's line. */
 export const cumulativeKm = (geometry: PlannedRoute['geometry']): number[] => {
