@@ -293,7 +293,7 @@
             <button
               type="button" role="tab" :aria-selected="store.tab === 'suggestions'"
               class="rp-tab" :class="{ 'is-active': store.tab === 'suggestions' }" @click="store.setTab('suggestions')"
-            >Suggestions <span class="rp-tab-count">{{ store.suggestions.length }}</span></button>
+            >Suggestions <span class="rp-tab-count">{{ store.batchRunning ? store.partial.length : store.suggestions.length }}</span></button>
             <button
               type="button" role="tab" :aria-selected="store.tab === 'saved'"
               class="rp-tab" :class="{ 'is-active': store.tab === 'saved' }" @click="store.setTab('saved')"
@@ -337,6 +337,10 @@
             <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
               <template v-if="store.tab === 'saved'">
                 Nothing saved yet. Save a suggestion, or send one to Garmin, and it stays here.
+              </template>
+              <!-- New routes on their way: the list fills as each one is drawn. -->
+              <template v-else-if="store.batchRunning">
+                <i class="fa-solid fa-spinner fa-spin"></i> Your new routes appear here one by one as they are drawn.
               </template>
               <template v-else>
                 Choose a start, a bike type and a distance. The AI builds loops around what other

@@ -779,6 +779,6 @@ export const useRoutesStore = defineStore('routes', () => {
     editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, cancelEdit, reshape, reverse, stepEdit, loadNearbyInView,
     load, generate, save, rework, remove, sendToGarmin, setHome, setTab,
     rename, ensureSurface, surfaceLoading, highlightDates, importGarmin, importGpx,
-    sessionDate, useSession, sendWithWorkout, batchRunning
+    sessionDate, useSession, sendWithWorkout, batchRunning, partial
   }
 })
