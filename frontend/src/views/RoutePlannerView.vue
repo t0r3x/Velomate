@@ -134,7 +134,21 @@
 
         <div class="rp-panel-scroll">
           <form class="rp-form" @submit.prevent="generate">
-            <div class="rp-field">
+            <!-- What is asked, in one line, in a box like the fields: the one toggle for the form.
+                 Generate folds it, so the routes coming in get the height; a click opens or folds it. -->
+            <button
+              type="button" class="rp-summary" :class="{ 'is-open': formOpen }"
+              :aria-expanded="formOpen" aria-controls="rp-form-body" :aria-label="formOpen ? 'Hide the form' : 'Show the form'"
+              @click="formOpen = !formOpen"
+            >
+              <span class="rp-summary-text">
+                <span class="rp-summary-main"><i class="fa-solid" :class="typeIcon"></i>{{ summaryMain }}</span>
+                <span class="rp-summary-sub">{{ summarySub }}</span>
+              </span>
+              <i class="fa-solid rp-summary-open" :class="formOpen ? 'fa-chevron-up' : 'fa-chevron-down'" aria-hidden="true"></i>
+            </button>
+            <template v-if="formOpen">
+            <div id="rp-form-body" class="rp-field">
               <label class="rp-label" for="rp-start">Start</label>
               <div class="rp-start">
                 <input
@@ -260,7 +274,12 @@
               <i v-if="store.generating" class="fa-solid fa-spinner fa-spin"></i>
               {{ store.generating ? 'Generating' : (store.suggestions.length ? 'Generate new routes' : 'Generate routes') }}
             </button>
-            <p v-if="store.generating" class="rp-status" role="status">{{ progressText(store.progress) }}…</p>
+            </template>
+            <p v-if="store.generating" class="rp-status rp-status-run" role="status">
+              <span>{{ store.cancelling ? 'Stopping' : progressText(store.progress) }}…</span>
+              <!-- New routes only: a rework of one route cannot be stopped. -->
+              <button v-if="store.batchRunning" type="button" class="rp-link" :disabled="store.cancelling" @click="stopGenerating">Stop</button>
+            </p>
             <p v-else-if="store.error" class="rp-error" role="alert">
               <i class="fa-solid fa-triangle-exclamation"></i> {{ store.error }}
             </p>
@@ -286,17 +305,35 @@
           </div>
           <ImportDialog :open="importOpen" @close="importOpen = false" @imported="onImported" />
 
+          <!-- A long Saved list: find a route by its name, a highlight on it or its start, and order it. -->
+          <div v-if="store.tab === 'saved' && store.saved.length >= SAVED_TOOLS_FROM" class="rp-saved-tools">
+            <span class="rp-search">
+              <i class="fa-solid fa-magnifying-glass"></i>
+              <input
+                v-model="store.savedQuery" type="search" class="rp-input" placeholder="Name, highlight or start"
+                aria-label="Search saved routes" @keydown.esc="store.savedQuery = ''"
+              />
+            </span>
+            <select v-model="store.savedSort" class="rp-input rp-sort" aria-label="Sort saved routes">
+              <option v-for="s in SAVED_SORTS" :key="s.id" :value="s.id">{{ s.label }}</option>
+            </select>
+          </div>
+
           <div class="rp-list" :class="{ 'is-updating': store.generating && !store.batchRunning && store.tab === 'suggestions' }">
             <RouteCard
-              v-for="route in store.visible" :key="route.id"
+              v-for="route in listedRoutes" :key="route.id"
               :route="route" :selected="route.id === store.selectedId" :busy="store.busy[route.id]"
               :generating="store.generating"
-              :editing="store.editingId === route.id" :dates="store.highlightDates" :stale-months="store.staleMonths"
+              :editing="store.editingId === route.id" :dates="store.highlightDates" :stale-months="store.staleMonths" :hide-stale="store.hideStale"
               @rename="name => rename(route, name)"
-              @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()"
+              @edit="store.startEdit(route.id)" @stop-edit="store.stopEdit()" @cancel-edit="cancelEditing"
               @select="selectCard(route.id)"
               @save="save(route)" @send="send(route)" @send-with-workout="sendWithWorkout(route)" @remove="remove(route)" @rework="(adjust, wish) => rework(route, adjust, wish)"
             />
+            <p v-if="store.loaded && store.visible.length > 0 && listedRoutes.length === 0" class="rp-empty">
+              No saved route matches "{{ store.savedQuery.trim() }}".
+              <button type="button" class="rp-link" @click="store.savedQuery = ''">Show all</button>
+            </p>
             <p v-if="store.loaded && store.visible.length === 0" class="rp-empty">
               <template v-if="store.tab === 'saved'">
                 Nothing saved yet. Save a suggestion, or send one to Garmin, and it stays here.
@@ -318,11 +355,11 @@
           :nearby="store.nearby" :busy="store.editingId !== null && !!store.busy[store.editingId]"
           :rerouting="store.editingId !== null && store.busy[store.editingId] === 'edit'"
           :nearby-failed="store.nearbyFailed"
-          :dates="store.highlightDates" :stale-months="store.staleMonths"
+          :dates="store.highlightDates" :stale-months="store.staleMonths" :hide-stale="store.hideStale"
           :can-undo="store.editingId !== null && !store.generating && store.canUndo(store.editingId)"
           :can-redo="store.editingId !== null && !store.generating && store.canRedo(store.editingId)"
           :locked="store.generating"
-          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape" @step-edit="stepEditing" @stop-edit="store.stopEdit()" @reverse="reverseEditing" @view="store.loadNearbyInView"
+          @select="selectOnMap" @pick="pickOnMap" @reshape="reshape" @step-edit="stepEditing" @stop-edit="store.stopEdit()" @cancel-edit="cancelEditing" @reverse="reverseEditing" @view="store.loadNearbyInView"
         />
         <div v-if="store.selected" class="rp-profile-bar">
           <div class="rp-profile-head">
@@ -333,7 +370,7 @@
           </div>
           <ElevationProfile
             :route="store.selected" :editing="store.editingId === store.selected.id"
-            :dates="store.highlightDates" :stale-months="store.staleMonths" :surface-loading="store.surfaceLoading"
+            :dates="store.highlightDates" :stale-months="store.staleMonths" :hide-stale="store.hideStale" :surface-loading="store.surfaceLoading"
             @hover="hoverPoint = $event"
           />
         </div>
@@ -360,7 +397,7 @@ import { useToast }       from '@/composables/useToast'
 import { useConfirm }     from '@/composables/useConfirm'
 import { useDataTip }     from '@/composables/useDataTip'
 import { getRoutePlaces, getRoutePlaceName } from '@/api/client'
-import { EFFORT_LABELS, ROUTE_TYPES, formatDuration, formatKm, progressText } from '@/utils/routes'
+import { EFFORT_LABELS, ROUTE_TYPES, formatDuration, formatKm, progressText, routeTypeLabel, sortSavedRoutes, searchRoutes, SAVED_SORTS } from '@/utils/routes'
 import type { EffortChoice, PlannedRoute, RoutePlace, RouteAdjustment } from '@/types'
 import type { RouteEditChange } from '@/api/client'
 import '@/assets/routes.css'
@@ -480,7 +517,10 @@ const canGenerate = computed(() => !store.generating && !formProblem.value)
 
 async function generate() {
   if (!canGenerate.value) return
+  // The routes fill the list as they are drawn: the form folds to give them the height.
+  formOpen.value = false
   const result = await store.generate()
+  if (result.cancelled) toast('info', 'Generation stopped', 'The routes from before are still listed.')
   if (result.ok) {
     const n = store.suggestions.length
     toast('success', `${n} route${n === 1 ? '' : 's'} ready`, 'Listed with the most highlights per kilometre first.')
@@ -601,6 +641,15 @@ async function stepEdit(route: PlannedRoute, direction: 'undo' | 'redo') {
   if (!result.ok && result.error) toast('error', direction === 'undo' ? 'Not undone' : 'Not redone', result.error)
 }
 
+/** Cancel the edit of the route being edited: back as it was before Edit. */
+async function cancelEditing() {
+  const id = store.editingId
+  if (id === null) return
+  const result = await store.cancelEdit(id)
+  if (!result.ok && result.error) toast('error', 'Not cancelled', result.error)
+  else if (result.notPutBack) toast('info', 'Nothing to put back', 'These changes were already confirmed (sending to Garmin does that), so the route stays as it is.', 6000)
+}
+
 /** Undo or redo on the route being edited (the map's buttons, and the keys). */
 function stepEditing(direction: 'undo' | 'redo') {
   const route = store.saved.find(r => r.id === store.editingId)
@@ -660,6 +709,41 @@ function onImported(name: string) {
  * Suggestions are all drawn, so they can be compared. Saved routes are from different days
  * and places: drawn together they are a tangle, so only the selected one is shown.
  */
+// ── The request form, folded ──
+/**
+ * Open to fill in; folded to one line (what was asked, and Generate) by Generate, so the routes
+ * coming in get the height. The chevron above it opens and closes it by hand.
+ */
+const formOpen = computed({
+  get: () => !store.formFolded,
+  set: (open: boolean) => { store.formFolded = !open }
+})
+
+async function stopGenerating() {
+  if (!(await store.cancelGenerate())) toast('info', 'Nothing to stop', 'The routes were already finished.')
+}
+const typeIcon = computed(() => ROUTE_TYPES.find(t => t.id === store.type)?.icon ?? 'fa-route')
+const summaryMain = computed(() => {
+  const parts = [routeTypeLabel(store.type), `${store.distanceKm} km`]
+  // The effort as the form shows it: the chosen level (the training's while it sets the distance), else Any.
+  parts.push(shownEffort.value ? EFFORT_LABELS[shownEffort.value] : 'Any effort')
+  if (store.matchTraining && store.training) parts.push(`for ${store.training.label}`)
+  return parts.join(' · ')
+})
+const summarySub = computed(() => {
+  const from = store.start?.label ? `From ${store.start.label}` : 'No start chosen yet'
+  return store.wishes.trim() ? `${from} · "${store.wishes.trim()}"` : from
+})
+
+// ── The Saved list: search and order ──
+/** Search and sort show from this many saved routes. */
+const SAVED_TOOLS_FROM = 4
+const listedRoutes = computed(() => {
+  if (store.tab !== 'saved') return store.visible
+  const list = store.saved.length >= SAVED_TOOLS_FROM ? searchRoutes(store.saved, store.savedQuery) : store.saved
+  return sortSavedRoutes(list, store.savedSort)
+})
+
 const mapRoutes = computed(() =>
   store.tab === 'saved' ? (store.selected ? [store.selected] : []) : store.visible
 )
@@ -701,6 +785,8 @@ onMounted(() => {
     // Opened from a session on the training card ("Find a route"): match that session.
     if (!session) return
     void router.replace({ path: '/routes' })
+    // Matching a session: the form shows what it was set to.
+    formOpen.value = true
     if (!(await store.useSession(session))) toast('info', 'No session to match', 'That session is no longer in your plan to ride. Set the distance yourself.', 6000)
   })
   authStore.startPolling()

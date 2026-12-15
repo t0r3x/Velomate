@@ -55,7 +55,8 @@
         type="button" class="rp-map-btn rp-map-reverse" :disabled="busy || locked"
         title="Ride it the other way round" @click="emit('reverse')"
       >Reverse</button>
-      <!-- Done here too: on a phone the card's Done is below the whole form. -->
+      <!-- Done and Cancel here too: on a phone the card's are below the whole form. -->
+      <button type="button" class="rp-map-btn rp-map-cancel" :disabled="busy" @click="emit('cancel-edit')">Cancel</button>
       <button type="button" class="rp-map-btn rp-map-done" @click="emit('stop-edit')">Done</button>
     </div>
 
@@ -75,7 +76,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import type { HighlightDates, PlannedRoute, RouteHighlight, RouteMapLayers, RoutePlace, RouteType } from '@/types'
-import { GARMIN_HEATMAP_TYPE, highlightAge, highlightTipRows } from '@/utils/routes'
+import { GARMIN_HEATMAP_TYPE, highlightAge, highlightTipRows, visibleHighlights } from '@/utils/routes'
 import { useRoutesStore } from '@/stores/routes.store'
 
 const props = defineProps<{
@@ -107,6 +108,8 @@ const props = defineProps<{
   /** When each highlight was created and last had a tip or photo, by id (loaded on demand). */
   dates?: Record<number, HighlightDates>
   staleMonths?: number
+  /** Outdated highlights are left out (the planner's settings): no pin, no ring. */
+  hideStale?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -120,6 +123,7 @@ const emit = defineEmits<{
   reverse: []
   /** Stop editing (the map's Done). */
   'stop-edit': []
+  'cancel-edit': []
   /** While editing: the part of the map in view (centre, radius to a corner in km), to load its highlights. */
   view: [view: { lat: number; lng: number; radiusKm: number }]
 }>()
@@ -542,7 +546,7 @@ function drawRoutes() {
     // a star and are larger; the ones it merely passes are plain dots.
     // Possibly outdated ones are inverted (dark, amber rim, an exclamation mark), as the profile's
     // badges trade the star for a warning: in plain amber they looked like every other highlight.
-    for (const h of showHighlights.value ? selected.highlights : []) {
+    for (const h of showHighlights.value ? visibleHighlights(selected.highlights, props.dates, props.staleMonths, props.hideStale) : []) {
       const size = h.chosen ? 24 : 15
       const stale = highlightAge(props.dates?.[h.id], props.staleMonths)?.stale ?? false
       const pinClass = `rp-hl-pin${h.chosen ? ' is-chosen' : ''}${stale ? ' is-stale' : ''}`
@@ -912,7 +916,7 @@ watch(base, applyBase)
 watch([heatmap, () => props.type], applyHeatmap)
 watch(() => props.start, applyStart, { deep: true })
 // Dates arrive after the route is drawn (and the outdated months can change): the pins follow.
-watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.dates, () => props.staleMonths], drawRoutes)
+watch([() => props.routes, () => props.selectedId, kmMarks, showHighlights, () => props.editing, () => props.dates, () => props.staleMonths, () => props.hideStale], drawRoutes)
 watch([() => props.nearby, () => props.editing, showHighlights, () => props.selectedId], drawNearby)
 watch(() => props.hover, applyHover)
 // Entering edit mode: the view as it is counts too, not only the next pan.

@@ -300,6 +300,10 @@ export const postGenerateRoutes = (body: RouteRequest) =>
     body: JSON.stringify(body)
   })
 
+/** Stop the running route generation; the suggestions stay as they were. */
+export const postCancelRoutes = () =>
+  request<{ cancelled: boolean }>('/api/routes/cancel', { method: 'POST' })
+
 export const postRouteForm = (form: RouteForm) =>
   request<{ prefs: RoutePrefs }>('/api/routes/form', { method: 'POST', body: JSON.stringify(form) })
 
@@ -351,6 +355,14 @@ export const postReverseRoute = (id: number) =>
   request<{ route: PlannedRoute; changedKm: number; canUndo: boolean; canRedo: boolean; wasInGarmin: boolean }>(
     `/api/routes/${id}/reverse`, { method: 'POST' }
   )
+
+/** Done: the hand edit is the route now. */
+export const postRouteEditDone = (id: number) =>
+  request<{ route: PlannedRoute; canUndo: boolean; canRedo: boolean }>(`/api/routes/${id}/edit-done`, { method: 'POST' })
+
+/** Cancel: the route as it was before the edit began. */
+export const postRouteEditCancel = (id: number) =>
+  request<{ route: PlannedRoute; putBack: boolean; canUndo: boolean; canRedo: boolean }>(`/api/routes/${id}/edit-cancel`, { method: 'POST' })
 
 /** Undo or redo a hand edit. */
 export const postStepRouteEdit = (id: number, direction: 'undo' | 'redo') =>

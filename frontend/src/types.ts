@@ -458,7 +458,7 @@ export interface HighlightDates {
 export type RoutingPreference = 'garmin' | 'both' | 'komoot'
 
 /** `effort`: the level asked for, or null (Any) when the distance alone decides. */
-export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; matchTraining?: boolean; spread?: boolean; routing?: RoutingPreference }
+export interface RouteForm { type: RouteType; distanceKm: number; count: number; adventure: boolean; effort?: RouteEffort['level'] | null; staleMonths?: number; hideStale?: boolean; matchTraining?: boolean; spread?: boolean; routing?: RoutingPreference; folded?: boolean }
 
 export interface RoutePrefs {
   home: RoutePlace | null
@@ -472,7 +472,7 @@ export interface RoutePrefs {
 export interface RouteMapLayers { base: 'standard' | 'cycling'; heatmap: boolean; kmMarks: boolean; highlights: boolean }
 
 export interface RouteProgress {
-  step: 'highlights' | 'history' | 'ai' | 'routing' | 'naming'
+  step: 'highlights' | 'history' | 'age' | 'ai' | 'routing' | 'naming'
   done?: number
   total?: number
 }
@@ -502,6 +502,8 @@ export interface RoutesResponse {
   effortScale?: EffortScale
   /** Per saved route: whether a hand edit can be undone / redone (this backend session). */
   editHistory?: Record<number, { canUndo: boolean; canRedo: boolean }>
+  /** Saved routes left mid-edit (neither Done nor Cancel): opened in edit mode again. */
+  editing?: number[]
   /** "Match my training": the coach's next session and its distance per bike type, or null. */
   training?: RouteTraining | null
 }
@@ -532,6 +534,9 @@ export interface RouteRequest {
   spread?: boolean
   /** Which router's line is preferred where Garmin's and Komoot's differ. */
   routing?: RoutingPreference
+  /** Outdated highlights: after how many quiet months, and whether to leave them out. */
+  staleMonths?: number
+  hideStale?: boolean
   /** Adventure mode: steer away from roads already ridden and from the saved routes. */
   adventure: boolean
   /** Build for the coach's next session: the backend sets the distance from it. */

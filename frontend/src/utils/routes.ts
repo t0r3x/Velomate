@@ -30,11 +30,49 @@ export const formatKm = (km: number): string => (km >= 100 ? km.toFixed(0) : km.
 export const progressText = (p: RouteProgress | null): string => {
   switch (p?.step) {
     case 'history': return 'Reading where you have ridden before'
+    case 'age':     return 'Checking how recently the highlights had a tip or photo'
     case 'ai':      return 'The AI is choosing highlights to build routes around'
     case 'routing': return p.total ? `Comparing Garmin's and Komoot's lines: ${p.done ?? 0} of ${p.total} routes ready` : 'Routing'
     case 'naming':  return 'Naming the routes'
     default:        return 'Collecting Komoot highlights around the start'
   }
+}
+
+/** How the Saved list can be ordered. */
+export type SavedSort = 'newest' | 'name' | 'distance' | 'ridden'
+export const SAVED_SORTS: Array<{ id: SavedSort; label: string }> = [
+  { id: 'newest', label: 'Newest first' },
+  { id: 'ridden', label: 'Ridden lately' },
+  { id: 'name', label: 'Name' },
+  { id: 'distance', label: 'Shortest first' }
+]
+
+/** Lower case without accents, for searching ("Rovertsche" finds "Rövertsche"). */
+const searchable = (s: string): string => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+
+/** Routes whose name, description, start or a highlight on them holds every word of the query. */
+export const searchRoutes = (routes: PlannedRoute[], query: string): PlannedRoute[] => {
+  const words = searchable(query).split(/\s+/).filter(Boolean)
+  if (words.length === 0) return routes
+  return routes.filter(r => {
+    const text = searchable([r.name, r.description ?? '', r.start?.label ?? '', ...r.highlights.map(h => h.name)].join(' '))
+    return words.every(w => text.includes(w))
+  })
+}
+
+const newestOf = (r: PlannedRoute): string => r.savedAt ?? r.generatedAt ?? ''
+const lastRideOf = (r: PlannedRoute): string => (r.rides ?? []).reduce((a, x) => (x.date > a ? x.date : a), '')
+
+/** The Saved list in the chosen order; ties (and never ridden, for "ridden lately") newest first. */
+export const sortSavedRoutes = (routes: PlannedRoute[], sort: SavedSort): PlannedRoute[] => {
+  const newest = (a: PlannedRoute, b: PlannedRoute) => newestOf(b).localeCompare(newestOf(a))
+  const by: Record<SavedSort, (a: PlannedRoute, b: PlannedRoute) => number> = {
+    newest,
+    name: (a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base', numeric: true }) || newest(a, b),
+    distance: (a, b) => a.distanceKm - b.distanceKm || newest(a, b),
+    ridden: (a, b) => lastRideOf(b).localeCompare(lastRideOf(a)) || newest(a, b)
+  }
+  return [...routes].sort(by[sort])
 }
 
 /** "92% paved, 8% cobbles", or null when the surface is not known: the same shares as the legend. */
@@ -142,19 +180,44 @@ const dayMonthYear = (date: string): string =>
   new Date(`${date.slice(0, 10)}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 
 /**
+ * Months since a highlight's newest sign of life: a tip or photo, its creation, or a ride of the
+ * athlete's own past it. Null when nothing is known. Mirrored by the backend's
+ * `services/highlight-age.ts` (it decides what the route planner leaves out): change both together.
+ */
+export const quietMonths = (d: HighlightDates | undefined | null, now = Date.now()): number | null => {
+  if (!d) return null
+  const last = d.lastActivityAt ?? d.createdAt
+  if (!last) return null
+  const rode = d.riddenAt ? `${d.riddenAt.slice(0, 10)}T12:00:00` : null
+  const newest = rode && Date.parse(rode) > Date.parse(last) ? rode : last
+  return (now - Date.parse(newest)) / (30.44 * 24 * 3600 * 1000)
+}
+
+/** Outdated: quiet for `staleMonths` or longer. Unknown is never outdated. */
+export const isStaleHighlight = (d: HighlightDates | undefined | null, staleMonths = HIGHLIGHT_STALE_MONTHS, now = Date.now()): boolean => {
+  const months = quietMonths(d, now)
+  return months !== null && months >= staleMonths
+}
+
+/**
+ * The highlights to show: all of them, or without the outdated ones when the athlete chose to
+ * leave those out (the planner's settings). A highlight whose dates are not loaded is shown.
+ */
+export const visibleHighlights = <T extends { id: number }>(
+  list: T[], dates: Record<number, HighlightDates> | undefined, staleMonths?: number, hide?: boolean
+): T[] => (hide ? list.filter(h => !isStaleHighlight(dates?.[h.id], staleMonths)) : list)
+
+/**
  * How fresh a highlight is, from when it was created and its newest tip or photo. A ride of the
  * athlete's own past it counts as a sign of life too: it resets the clock, so a highlight they
  * rode past recently is not marked outdated (in a quiet region Komoot's tips say little, the
  * athlete's tracks say more), while a ride long ago does not keep it fresh for ever.
  */
 export const highlightAge = (d: HighlightDates | undefined, staleMonths = HIGHLIGHT_STALE_MONTHS, now = Date.now()): HighlightAge | null => {
-  if (!d) return null
-  const last = d.lastActivityAt ?? d.createdAt
-  if (!last) return null
-  const rode = d.riddenAt ? `${d.riddenAt.slice(0, 10)}T12:00:00` : null
-  const newest = rode && Date.parse(rode) > Date.parse(last) ? rode : last
-  const months = (now - Date.parse(newest)) / (30.44 * 24 * 3600 * 1000)
-  const stale = months >= staleMonths
+  const months = quietMonths(d, now)
+  if (!d || months === null) return null
+  const last = (d.lastActivityAt ?? d.createdAt)!
+  const stale = isStaleHighlight(d, staleMonths, now)
   const created = d.createdAt ? `Added ${monthYear(d.createdAt)}` : null
   const tip = d.lastActivityAt && d.lastActivityAt !== d.createdAt ? `newest tip or photo ${monthYear(d.lastActivityAt)}` : null
   const facts = [created, tip].filter(Boolean).join(', ') || `Last seen ${monthYear(last)}`

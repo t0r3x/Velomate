@@ -344,6 +344,8 @@ export const generateJson = async (
     temperature?: number; maxOutputTokens?: number; quickMs?: number; stepMs?: number; repair?: (raw: string) => string;
     /** The model that answered, and the attempts that failed before it. A thrown error carries `aiFailures`. */
     onModel?: (model: string, failed: AiFailure[]) => void;
+    /** Stops the call (and a retry wait) at once with GenerationCancelledError. */
+    signal?: AbortSignal;
   } = {}
 ): Promise<any> => {
   const key = getGeminiKey();
@@ -378,13 +380,14 @@ export const generateJson = async (
   if (opts.quickMs) {
     model = chain.slice(-1)[0];
     try {
-      response = await callGemini(label, model, key, buildBody(model), Date.now() + opts.quickMs);
+      response = await callGemini(label, model, key, buildBody(model), Date.now() + opts.quickMs, opts.signal);
     } catch (err: any) {
+      if (isGenerationCancelled(err)) throw err;
       failures.push({ model, reason: aiFailReason(err) });
       throw withFailures(err, failures);
     }
   } else {
-    ({ response, model } = await callGeminiWithFallback(label, chain, key, buildBody, false, opts.stepMs));
+    ({ response, model } = await callGeminiWithFallback(label, chain, key, buildBody, false, opts.stepMs, opts.signal));
   }
   /** An answer that cannot be used: this model is the one that failed, for that reason. */
   const unusable = (message: string, reason: AiFailReason) => {

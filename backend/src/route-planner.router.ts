@@ -4,10 +4,10 @@ import {
   markPlannedRouteSynced
 } from './services/database.service';
 import {
-  generateRoutes, parseRouteRequest, getRouteProgress, getRoutePartials, getGenerationNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
+  generateRoutes, cancelGeneration, parseRouteRequest, getRouteProgress, getRoutePartials, getGenerationNotice, getRoutePrefs, setRouteHome, sanitizeStart, isRouteType,
   sanitizeForm, setRouteForm, sanitizeMapLayers, setRouteMap,
   buildGpx, gpxFileName, RouteError, reworkRoute, ROUTE_ADJUSTMENTS, RouteAdjustment, withEstimates, MAX_REWORK_NOTE_CHARS,
-  trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
+  trainingTargets, reshapeRoute, reverseRoute, stepRouteEdit, editState, forgetRouteEdit, finishRouteEdit, cancelRouteEdit, pendingRouteEdits, isRouteBusy, beginSend, endSend, highlightsInView, effortScale, nearbyHighlights, withEstimatesAll,
   fillSurfaceLine, backfillSurfaces, highlightDates, renameRoute, garminCoursesForImport, importGarminCourse, importGpx, MAX_GPX_BYTES,
   MIN_DISTANCE_KM, MAX_DISTANCE_KM, MAX_ROUTE_COUNT, MAX_WISHES_CHARS
 } from './services/route.service';
@@ -63,6 +63,8 @@ routePlannerRouter.get('/api/routes', (_req: Request, res: Response) => {
     saved,
     // What can be undone and redone per saved route, so a reloaded planner shows it right.
     editHistory: Object.fromEntries(saved.map(r => [r.id, editState(r.id)])),
+    // Saved routes left mid-edit (neither Done nor Cancel): the planner opens them in edit mode again.
+    editing: pendingRouteEdits(),
     prefs: getRoutePrefs(),
     progress: getRouteProgress(),
     limits: { minKm: MIN_DISTANCE_KM, maxKm: MAX_DISTANCE_KM, maxCount: MAX_ROUTE_COUNT, maxWishes: MAX_WISHES_CHARS },
@@ -92,6 +94,11 @@ routePlannerRouter.post('/api/routes/generate', async (req: Request, res: Respon
   } catch (err: any) {
     fail(res, err, 'Routes could not be generated.');
   }
+});
+
+/** Stop the running generation; the suggestions stay as they were. `cancelled` false when none was running. */
+routePlannerRouter.post('/api/routes/cancel', (_req: Request, res: Response) => {
+  res.json({ cancelled: cancelGeneration() });
 });
 
 /** One route again with one thing changed (see reworkRoute()). Answers with the new version. */
@@ -264,6 +271,27 @@ for (const direction of ['undo', 'redo'] as const) {
     }
   });
 }
+
+/** Done: the hand edit is the route now. */
+routePlannerRouter.post('/api/routes/:id/edit-done', (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  // Not refused while a change is being routed: that change began the session, and lands as part of it.
+  finishRouteEdit(route.id);
+  res.json({ route: withEstimates(route), ...editState(route.id) });
+});
+
+/** Cancel: the route as it was before the edit began. */
+routePlannerRouter.post('/api/routes/:id/edit-cancel', (req: Request, res: Response) => {
+  const route = routeFromParam(req, res);
+  if (!route) return;
+  try {
+    const { route: restored, putBack } = cancelRouteEdit(route.id);
+    res.json({ route: restored, putBack, ...editState(route.id) });
+  } catch (err: any) {
+    fail(res, err, 'The edit could not be cancelled.');
+  }
+});
 
 routePlannerRouter.post('/api/routes/map', (req: Request, res: Response) => {
   res.json({ prefs: setRouteMap(sanitizeMapLayers(req.body)) });

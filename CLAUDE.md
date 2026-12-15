@@ -99,7 +99,7 @@ free_suggestion -- free training mode: one dateless "next workout" per row
   status ('open'|'synced'|'completed'|'dismissed'|'superseded'|'expired'),
   generatedAt, syncedAt, syncedForDate, completedDate, completedActivityId, executionScore, executionNote
 
-planned_route -- route planner: one generated or saved route per row
+planned_route -- route planner: one generated or saved route per row (editBase: the line before an unconfirmed hand edit)
   id PK, name, description, type ('road'|'gravel'|'mtb'), status ('suggested'|'saved'),
   source ('ai'|'garmin'|'highlights'|'import'), router ('garmin'|'komoot'|'mixed'), garminShare REAL,
   newShare REAL (NULL when no ridden tracks are known), targetKm, distanceKm, elevationUp, elevationDown,
@@ -251,7 +251,7 @@ Rides are one line each via `formatActivityLines()`; the column order is documen
 | `birth_date` / `birth_date_source` / `garmin_birth_date` | Age, same Garmin/manual pattern as FTP (`age.service.ts`). Prompt gets `ATHLETE: N years old` and the AGE bullet in `calibration.md` |
 | `ui_theme` / `mintberry_unlocked` | Theme (validated server-side) and easter-egg discovery flag |
 | `ride_review` | JSON: the last Coach's view (`RideReview`), written by every plan / free generation. Earlier formats (no `progress`) read as none |
-| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread`, `routing` (`garmin` | `both` | `komoot`, default `garmin`) and `staleMonths` (1-60, default 18); `map` holds the map's layers (`base`, `heatmap`, `kmMarks`, `highlights`), saved on every change |
+| `route_prefs` | JSON `{ home, last, form }` for the route planner, re-validated on read (`getRoutePrefs()`). `form` also holds `count`, `adventure`, `matchTraining`, `spread`, `routing` (`garmin` | `both` | `komoot`, default `garmin`), `staleMonths` (1-60, default 18), `hideStale` and `folded` (the request form folded) (also sent with a generate request: the form is saved 800 ms after a change); `map` holds the map's layers (`base`, `heatmap`, `kmMarks`, `highlights`), saved on every change |
 
 ---
 
@@ -314,6 +314,8 @@ GET    /api/routes                          ← { suggestions[], saved[], prefs,
 GET    /api/routes/progress                 ← { progress, partial, notice }: notice of the last finished generation
 POST   /api/routes/generate                 ← { start, distanceKm (10-250), type, count (1-10), wishes?, adventure?, matchTraining? }
                                                409 while running, 422 when too few highlights
+POST   /api/routes/cancel                   ← stop the running generation (`cancelGeneration()`): the AI call aborts at once,
+                                               routing stops between routes, nothing stored; its generate answers 409. Stop shows for new routes only (a rework cannot be stopped); the date lookup of the 'age' step races its budget and the stop per batch, and a stopped run's Garmin loops add no notice
 POST   /api/routes/form | /api/routes/home | /api/routes/map
 GET    /api/routes/places?q=&lat=&lng= | place-name?lat=&lng=
 POST   /api/routes/:id/save
@@ -321,6 +323,7 @@ POST   /api/routes/:id/rework               ← { adjust: unpaved|paved|highligh
                                                → { route, summary, unchanged, notice }
 POST   /api/routes/:id/reshape              ← saved only: { from, to }, { moveIndex, to }, { removeIndex } or { insertAt }
 POST   /api/routes/:id/reverse | undo-edit | redo-edit
+POST   /api/routes/:id/edit-done | edit-cancel ← confirm the hand edit, or put the line back as it was before it
 GET    /api/routes/:id/nearby               ← highlights within 2.5 km it does not pass (or ?lat&lng&radiusKm)
 POST   /api/routes/:id/surface-line         ← fill a missing surface per point (Garmin paved/unpaved), no history
 GET    /api/routes/:id/highlight-dates      ← { dates: { [highlightId]: { createdAt, lastActivityAt } } }
@@ -546,9 +549,10 @@ selected (matched by its line).
 
 **Editing a saved route** (works like Garmin's course editor):
 - The line hangs on `waypoints` (`viaPointsOn()`: stops and turn-offs merged under 300 m, gaps over 3 km (`VIA_MAX_GAP_M`) filled). **Stored points are never merged, filtered, re-sorted or filled afterwards** (filled on read, a removed point came straight back). They are placed on the line by forward search (`locateVias()`, `nearestFrom()`), the same way in the UI and the reshape.
-- Reshape routes only from the previous via through `to` to the next; the rest stays exactly. **Remove** (`removeIndex`, a click or right-click on a handle opens "Remove point") routes from the previous via straight to the next, as Garmin's editor does; refused for the last point and when its neighbours meet (a loop's ends). **Add** (`insertAt`, a click on the line) puts a via on the line where it was clicked, between its neighbours in riding order; the line, metrics and Garmin course link stay (refused within 25 m of another via or 300 m off the line), undo removes it. Click or drag is decided by the pointer's own movement before ring snapping (a click beside a ring used to move the point onto it); the menu opens after the click, or the map's click handling closes it. U-turns at the joins (`JOIN_TURN_M`) are cut, pre-existing ones stay. Metrics re-measured, name kept, Garmin course link dropped.
+- Reshape routes only from the previous via through `to` to the next; the rest stays exactly. **Remove** (`removeIndex`, a click or right-click on a handle opens "Remove point") routes from the previous via straight to the next, as Garmin's editor does; refused for the last point and when its neighbours meet (a loop's ends). **Add** (`insertAt`, a click on the line) puts a via on the line where it was clicked, between its neighbours in riding order; the line, metrics and Garmin course link stay (refused within 25 m of another via or 300 m off the line), undo removes it. Click or drag is decided by the pointer's own movement before ring snapping (a click beside a ring used to move the point onto it); the menu opens after the click, or the map's click handling closes it. U-turns at the joins (`JOIN_TURN_M`) are cut, pre-existing ones stay, and never one with a via point or the start on it (`PIN_ON_LINE_M`): the neighbouring points stay exactly where they are (cutting one moved the point before a dragged one along). Metrics re-measured, name kept, Garmin course link dropped.
 - Rings = nearby unpassed highlights (`/nearby`, plus the view on pan/zoom via `highlightsInView()`); drops within 22 px snap.
 - **Undo/redo** in memory, up to 50, per route; dropped on restart and when sent to Garmin (undo would orphan the new course). `editHistory` in `GET /api/routes`.
+- **Done / Cancel** (the athlete, Dec 2026: changes count only after Done): every change is still written as it is made (the next one routes against it), but the first change of a session stores the line as it was (`editBase` column, `beginRouteEdit()` in reshape, reverse and undo/redo). Done (`edit-done`) clears it; Cancel (`edit-cancel`, card and map) writes it back, Garmin course link included, and drops the session's undo steps. Leaving edit mode any other way (another route, a generation, another tab) counts as Done; sending to Garmin confirms it (`forgetRouteEdit()`) and ends edit mode in the store. Edit-cancel answers `putBack`; Cancel after changes that were confirmed meanwhile says so ("Nothing to put back"). A route left mid-edit (reload, restart) comes back in `editing` of `GET /api/routes` and opens in edit mode again.
 - **Reverse** re-routes through the via points in reverse order (`reverseRoute()`, `routeStretch()`), never flips the line (one-way streets). A route whose ends lie > 300 m apart moves its start to its new first point (label from Photon); undo restores it. Loops keep their start.
 - An edit or reverse without Komoot's pool re-measures the stored highlights on the new line (`storedHighlightsAlong()`) and drops those no longer passed.
 - `isRouteBusy()` (reshaping or sending): Send to Garmin, Send with workout and delete return 409 meanwhile; one upload per route at a time (`beginSend()` refuses a second). A suggestion being sent when a new batch lands is kept (`replaceSuggestedRoutes(routes, keepIds)`).
@@ -599,8 +603,16 @@ selected route's highlights, 4 at a time, stored a month. `highlightAge()` marks
 `riddenAt` (latest ride whose track passes within ~60 m, `lastRiddenPast()` on a cached grid of all tracks) resets
 the clock, because in a quiet region Komoot's tips say little (Nov 2026: 70% of the home pool was quiet for 18+
 months, and half of those had been ridden that month). The store asks a route's dates again after an hour.
-Display only: never used in scoring (that would cost three requests per pool highlight, and would mostly measure
-how active Komoot is locally). On the map an outdated pin is inverted (dark, amber rim, exclamation mark).
+Outdated is `isStaleHighlight()` in `services/highlight-age.ts`, a mirror of the frontend's `quietMonths()` /
+`isStaleHighlight()` in `utils/routes.ts` (unit-tested side by side): unknown dates are never outdated.
+**Generation uses it** (`prepare()`, so rework too), within `STALE_LOOKUP_MS` (20 s; the candidates' dates are
+looked up, ~90 highlights the first time around a start, then stored a month): with **Leave them out**
+(`hideStale`) the pool loses every highlight known to be outdated (stored dates), then up to `STALE_ROUNDS` rounds
+check the candidates that take their places, and density is marked again; without it the candidates get a
+`quiet` column (`routes/system.md`, `rework-system.md`: only when a direction has nothing else). With
+`hideStale` the edits, the import and the rings (`withoutStale()`) drop highlights known to be outdated from
+stored dates only (no Komoot request), and the map, the profile badges and the card's list and count hide them
+(`visibleHighlights()`). Never in the ranking or the line's scoring beyond that. On the map an outdated pin is inverted (dark, amber rim, exclamation mark).
 
 **Import** (Saved tab → Import, `ImportDialog.vue`): a Garmin course (`web-gateway/course/owner/` lists them,
 `course-service/course/{id}` has `geoPoints`; the detail has no type key, so the list's is used) or a GPX file
@@ -685,7 +697,8 @@ Garmin paths are called on `connectapi.garmin.com` with the bearer token (confir
 - Suggestions are replaced per batch in one transaction; saved routes are never touched. Delete exists for saved routes only (400 otherwise). A reworked Garmin loop or imported route becomes `source: 'highlights'`. The select call retries once on the fastest model also when its answer has no usable ids (unless the fastest model gave it), before `fallbackPicks()`.
 - Effort and training fit are computed on every read (`withEstimates()`), never stored, so they follow the athlete's current fitness and plan, imported routes included.
 - Requests to Komoot carry coordinates only; the AI prompt never carries the start's coordinates or label.
-- Route cards: main action filled, full width (Save / Edit / Done).
+- Route cards: the secondary actions (Rework on a suggestion, Send to Garmin, GPX, each with a leading icon, delete on the right; a suggestion's three share one line, never wrapping) on one row, under it the main action filled, full width (Save / Edit / Done, with Cancel left of Done while editing).
+- **Height for the list** (the athlete, Dec 2026): the request form folds to one line when Generate is pressed, and only then (the athlete's choice: not on tab switches). That line (what was asked, in a box styled like the fields, chevron at its right) is the form's only toggle, open or folded (a "Fold" link, and then a heading with its own chevron beside the box, were unclear or doubled); no Generate in it: open it to generate. The folded state is kept (`folded` in `route_prefs.form`). Saved gets a search (name, description, start, highlight names, accents ignored, every word must match) and an order (newest, ridden lately, name, shortest) from 4 routes on (`searchRoutes()`, `sortSavedRoutes()` in `utils/routes.ts`, kept for the session only).
 - **Leaflet**: path colours are CSS classes, never options (`var()` fails in SVG attributes); overlay colours follow the map, not the theme. OSM tiles darkened by CSS filter in dark themes. Popup content built as DOM nodes (Komoot names are not markup). Dragging uses pointer events on the elements (`touch-action: none`), not Leaflet mouse events; right-click start is off while editing and on touch (`COARSE`). Map layout below 640px is a **container query** on `.rp-map`.
 - Garmin's popularity tiles sit in their own pane (`rp-heat`, z-index 420, no pointer events) **above** the route lines: a line that follows a popular road takes its colour, one that leaves it stays blue. On CyclOSM the line is see-through (`.on-cycling`), so the cycle network shows under it.
 - The selected line is drawn in runs by `surfaceLine` (`surfaceRuns()` in `RouteMap.vue`, `.is-surf-<letter>`):

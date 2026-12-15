@@ -203,6 +203,12 @@ if (!hasColumn('planned_route', 'surfaceChecked')) {
   db.exec('ALTER TABLE planned_route ADD COLUMN surfaceChecked INTEGER NOT NULL DEFAULT 0');
 }
 
+// A hand edit not yet confirmed: the route's line as it was when the edit began (JSON of a
+// RouteLineUpdate). Done clears it, Cancel writes it back (route.service.ts, editing by hand).
+if (!hasColumn('planned_route', 'editBase')) {
+  db.exec('ALTER TABLE planned_route ADD COLUMN editBase TEXT');
+}
+
 // The training session a route was made for ("Match my training"): the plan's date (null in
 // free mode) and the workout type. What lets the route and that day's workout go to Garmin together.
 if (!hasColumn('planned_route', 'forSession')) {
@@ -1366,6 +1372,18 @@ export const renamePlannedRoute = (id: number, name: string): boolean =>
 export const savePlannedRoute = (id: number): boolean =>
   db.prepare(`UPDATE planned_route SET status = 'saved', savedAt = COALESCE(savedAt, ?) WHERE id = ?`)
     .run(new Date().toISOString(), id).changes > 0;
+
+/** The line a route had when its unconfirmed hand edit began (JSON), or null. */
+export const getRouteEditBase = (id: number): string | null =>
+  (db.prepare('SELECT editBase FROM planned_route WHERE id = ?').get(id) as { editBase: string | null } | undefined)?.editBase ?? null;
+
+export const setRouteEditBase = (id: number, base: string | null): void => {
+  db.prepare('UPDATE planned_route SET editBase = ? WHERE id = ?').run(base, id);
+};
+
+/** Saved routes with a hand edit not yet confirmed or cancelled. */
+export const routesBeingEdited = (): number[] =>
+  (db.prepare("SELECT id FROM planned_route WHERE editBase IS NOT NULL AND status = 'saved'").all() as Array<{ id: number }>).map(r => r.id);
 
 export const deletePlannedRoute = (id: number): boolean => {
   db.prepare('DELETE FROM route_ride WHERE routeId = ?').run(id);

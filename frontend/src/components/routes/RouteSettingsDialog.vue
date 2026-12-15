@@ -42,6 +42,18 @@
               />
               months
             </span>
+            <label class="rp-check rp-settings-sub">
+              <input v-model="store.hideStale" type="checkbox" />
+              <span class="rp-check-text">
+                <span class="rp-check-title">Leave them out</span>
+                <span class="rp-check-hint">
+                  New routes are not built through them, and the map, the profile and the list do not
+                  show them. Their age is looked up while routes are made, so the first time around a
+                  start takes a little longer. Off, the AI still knows which ones are quiet and only
+                  uses them when a direction has nothing else.
+                </span>
+              </span>
+            </label>
           </div>
 
           <!-- Which router's line is preferred where Garmin's and Komoot's differ. -->
@@ -103,15 +115,15 @@ const store = useRoutesStore()
 const ROUTING: Array<{ id: RoutingPreference; label: string; hint: string }> = [
   {
     id: 'garmin', label: 'Prefer Garmin',
-    hint: 'Garmin\'s popular roads take you from highlight to highlight. Komoot\'s line is only used where it passes clearly more highlights (or, off-road, clearly more unpaved). Editing a saved route asks Garmin first.'
+    hint: 'Garmin\'s popular roads take you from highlight to highlight. Where Komoot\'s road between two highlights passes clearly more other highlights on the way (or, off-road, clearly more unpaved), that stretch is Komoot\'s. Editing a saved route asks Garmin first.'
   },
   {
     id: 'komoot', label: 'Prefer Komoot',
-    hint: 'Komoot\'s roads take you from highlight to highlight. Garmin\'s line is only used where it passes clearly more highlights (or, off-road, clearly more unpaved). Editing a saved route asks Komoot first.'
+    hint: 'Komoot\'s roads take you from highlight to highlight. Where Garmin\'s road between two highlights passes clearly more other highlights on the way (or, off-road, clearly more unpaved), that stretch is Garmin\'s. Editing a saved route asks Komoot first.'
   },
   {
     id: 'both', label: 'Both',
-    hint: 'Garmin and Komoot both draw every stretch, and the one that passes more highlights (or, off-road, more unpaved) is used. Garmin\'s only wins a tie. Editing a saved route asks Komoot first.'
+    hint: 'Garmin and Komoot both draw the road between every two highlights, and the one that passes more other highlights on the way (or, off-road, more unpaved) is used. Garmin\'s only wins a tie. Editing a saved route asks Komoot first.'
   }
 ]
 
@@ -167,6 +179,7 @@ watch(() => props.open, async open => {
 .rp-settings-field .rp-seg-btn { padding: 0.5rem 0.5rem; white-space: nowrap; }
 .rp-settings-months { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; color: var(--text-secondary); }
 .rp-settings-months .rp-input { width: 4.5rem; }
+.rp-settings-sub { margin-top: 0.75rem; }
 .confirm-fade-enter-active, .confirm-fade-leave-active { transition: opacity 0.18s ease; }
 .confirm-fade-enter-from, .confirm-fade-leave-to { opacity: 0; }
 </style>

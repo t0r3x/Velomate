@@ -4,7 +4,8 @@ import {
   saveRouteRide, getRouteRides, getActivityTrack, getFreeSuggestionHistory, RouteRide, RouteRideLink, getHighlightDates, saveHighlightDates, HighlightDates,
   getSetting, setSetting, getTrackedActivityIds, getDatedActivityTracks, activityTracksVersion,
   NewPlannedRoute, PlannedRoute, RouteEffort, RouteHighlight, RouteType, RouteTrainingFit,
-  getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure
+  getStoredRecommendation, getCurrentFreeSuggestion, WorkoutStructure, AiFallback, AiFailure,
+  getRouteEditBase, setRouteEditBase, routesBeingEdited
 } from './database.service';
 import { localDate, toRpe, toFeeling } from '../utils';
 import { fetchHighlights, fetchHighlightDates, fetchHighlightLine, routeThrough, reversePlace, Highlight, LatLng, RoutePoint, RoutedTour, SurfaceGroup, SurfaceShares, ShareGroup, shareGroupOf, isUnpavedSurface, withIssue } from './komoot.service';
@@ -13,7 +14,8 @@ import {
   listGarminCourses, fetchGarminCourse, GarminCourseSummary
 } from './garmin-routes.service';
 import { syncActivityTracks, buildRiddenIndex, RiddenIndex } from './ridden.service';
-import { generateJson, aiFallbackOf, aiFailReason, uniqueFailures, getGeminiModel, getModelChain } from './gemini.service';
+import { isStaleHighlight } from './highlight-age';
+import { generateJson, aiFallbackOf, aiFailReason, uniqueFailures, getGeminiModel, getModelChain, isGenerationCancelled } from './gemini.service';
 import { fallbackMinutes } from './workout.service';
 import { loadPrompt, renderPrompt } from '../prompts/loader';
 import logger from '../logger';
@@ -74,6 +76,8 @@ export interface RouteRequest {
   routing?: RoutingPreference;
   /** "Match my training": the coach's next session the route is for; `distanceKm` then comes from it. */
   training?: TrainingTarget | null;
+  /** Outdated highlights (the planner's settings): after how many quiet months, and whether to leave them out. */
+  stale?: { months: number; hide: boolean };
 }
 
 interface TypeConfig {
@@ -511,6 +515,8 @@ interface Candidate extends Highlight {
   nearby: number;
   /** Adventure mode: how many past rides (or saved routes) came past it. 0 otherwise. */
   ridden: number;
+  /** Outdated (the planner's settings): nothing new on Komoot and no ride of the athlete's past it for a long time. */
+  quiet?: boolean;
 }
 
 const normaliseName = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -598,7 +604,7 @@ const formatCandidates = (candidates: Candidate[], adventure: boolean, surfaceHi
     // The id is a bare number on purpose. Written as "[id 123]", the smallest model copied
     // the brackets into its answer ("highlightIds": [[id 123], ...]), which is not JSON, and
     // the athlete got no highlight routes at all.
-    const lines = here.map(c => `${c.id} | ${c.name.replace(/\s+/g, ' ')} | ${describeKind(c)} | ${SPORT_WORDS[c.sport] ?? c.sport} | ${c.distKm.toFixed(1)} km | ${c.nearby} close${surfaceHint && c.rough ? ' | unpaved' : ''}${adventure ? (c.ridden > 0 ? ` | ridden ${c.ridden}x` : ' | new') : ''}`);
+    const lines = here.map(c => `${c.id} | ${c.name.replace(/\s+/g, ' ')} | ${describeKind(c)} | ${SPORT_WORDS[c.sport] ?? c.sport} | ${c.distKm.toFixed(1)} km | ${c.nearby} close${surfaceHint && c.rough ? ' | unpaved' : ''}${c.quiet ? ' | quiet' : ''}${adventure ? (c.ridden > 0 ? ` | ridden ${c.ridden}x` : ' | new') : ''}`);
     return `${name}:\n${lines.join('\n')}`;
   }).filter(Boolean).join('\n\n');
 
@@ -2172,6 +2178,10 @@ export interface RouteForm {
   routing: RoutingPreference;
   /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
   staleMonths: number;
+  /** Outdated highlights are left out: no route is built through them and the map does not show them. */
+  hideStale: boolean;
+  /** The request form folded to one line (the planner's own state, kept between visits). */
+  folded: boolean;
 }
 
 /** The default for `staleMonths`, and its bounds. */
@@ -2228,7 +2238,9 @@ export const sanitizeForm = (raw: any): RouteForm | null => {
     matchTraining: raw?.matchTraining === true,
     spread: raw?.spread === true,
     routing: sanitizeRouting(raw?.routing),
-    staleMonths: Number.isInteger(raw?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, raw.staleMonths)) : DEFAULT_STALE_MONTHS
+    staleMonths: Number.isInteger(raw?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, raw.staleMonths)) : DEFAULT_STALE_MONTHS,
+    hideStale: raw?.hideStale === true,
+    folded: raw?.folded === true
   };
 };
 
@@ -2250,6 +2262,12 @@ const saveRoutePrefs = (prefs: RoutePrefs): void => setSetting('route_prefs', JS
 
 /** The routing preference as last saved, for the paths that carry no form: rework, edits, reverse. */
 const routingPref = (): RoutingPreference => getRoutePrefs().form?.routing ?? DEFAULT_ROUTING;
+
+/** The outdated-highlights settings as last saved: after how many quiet months, and whether to leave them out. */
+const staleSetting = (): { months: number; hide: boolean } => {
+  const form = getRoutePrefs().form;
+  return { months: form?.staleMonths ?? DEFAULT_STALE_MONTHS, hide: form?.hideStale === true };
+};
 
 /** Remember the form as the athlete left it: bike type, distance, number of routes, adventure. */
 export const setRouteForm = (form: RouteForm): RoutePrefs => {
@@ -2294,14 +2312,19 @@ export const parseRouteRequest = (body: any): RouteRequest => {
     start, type: body.type, distanceKm: training ? training.km : Math.round(km),
     count: Math.max(1, Math.min(MAX_ROUTE_COUNT, count || DEFAULT_ROUTE_COUNT)), wishes, adventure: body?.adventure === true, training,
     spread: body?.spread === true,
-    routing: ROUTING_PREFERENCES.includes(body?.routing) ? body.routing : routingPref()
+    routing: ROUTING_PREFERENCES.includes(body?.routing) ? body.routing : routingPref(),
+    // From the request: the form is saved a moment after it changes, and Generate may come first.
+    stale: {
+      months: Number.isInteger(body?.staleMonths) ? Math.max(STALE_MONTHS_MIN, Math.min(STALE_MONTHS_MAX, body.staleMonths)) : staleSetting().months,
+      hide: typeof body?.hideStale === 'boolean' ? body.hideStale : staleSetting().hide
+    }
   };
 };
 
 // ── Generation ───────────────────────────────────────────────────────────────
 
 export interface RouteProgress {
-  step: 'highlights' | 'history' | 'ai' | 'routing' | 'naming';
+  step: 'highlights' | 'history' | 'age' | 'ai' | 'routing' | 'naming';
   done?: number;
   total?: number;
 }
@@ -2543,7 +2566,7 @@ const alreadyUsedIds = (candidates: Candidate[]): number[] => {
  * come back; those far from the asked distance are dropped. Never throws: this is an extra,
  * and when the endpoint is not available the planner simply shows AI routes only.
  */
-const collectGarminLoops = async (req: RouteRequest, pool: Highlight[], ownSport: string, known: RiddenIndex | null): Promise<Draft[]> => {
+const collectGarminLoops = async (req: RouteRequest, pool: Highlight[], ownSport: string, known: RiddenIndex | null, signal?: AbortSignal): Promise<Draft[]> => {
   const results = await Promise.allSettled(
     ROUND_TRIP_DIRECTIONS.map(d => garminRoundTrips(req.type, req.start, req.distanceKm * 1000, d))
   );
@@ -2551,7 +2574,8 @@ const collectGarminLoops = async (req: RouteRequest, pool: Highlight[], ownSport
   if (failed.length > 0) {
     const reason = failed[0].reason;
     logger.warn(`[Routes] Garmin round trips: ${failed.length}/4 directions failed (${reason?.response?.status ?? reason?.message})`);
-    if (failed.length === results.length) addNotice('Garmin\'s own popular loops could not be loaded.');
+    // A stopped run's loops arrive after the next run may have begun: its notices are that run's.
+    if (failed.length === results.length && !signal?.aborted) addNotice('Garmin\'s own popular loops could not be loaded.');
   }
   const drafts: Draft[] = [];
   for (const r of results) {
@@ -2650,7 +2674,7 @@ const nameWords = (text: string): string[] =>
  * asked about again, alone, where there is nothing to borrow from, and gets a computed name
  * when that fails too.
  */
-const nameDrafts = async (drafts: Draft[], req: RouteRequest): Promise<Naming[]> => {
+const nameDrafts = async (drafts: Draft[], req: RouteRequest, signal?: AbortSignal): Promise<Naming[]> => {
   const fallback = drafts.map(d => fallbackNaming(d, req.start));
   const ownWords = drafts.map(d => new Set(nameWords(d.highlights.map(h => h.name).join(' '))));
   const borrowed = (i: number, naming: Naming): string | undefined =>
@@ -2666,7 +2690,7 @@ const nameDrafts = async (drafts: Draft[], req: RouteRequest): Promise<Naming[]>
     logger.info(`[Routes] Naming prompt (${prompt.length} chars):\n${prompt}`);
     // Quick on purpose: the routes are finished, and the athlete is waiting on a caption.
     // A real run sat on this call for over a minute while the chosen model was overloaded.
-    const answer = await generateJson('Route names', DESCRIBE_SYSTEM_INSTRUCTION, prompt, { temperature: 0.4, maxOutputTokens: 4096, quickMs: NAMING_BUDGET_MS });
+    const answer = await generateJson('Route names', DESCRIBE_SYSTEM_INSTRUCTION, prompt, { temperature: 0.4, maxOutputTokens: 4096, quickMs: NAMING_BUDGET_MS, signal });
     logger.info(`[Routes] Naming answer: ${JSON.stringify(answer).slice(0, 1200)}`);
     const list: any[] = Array.isArray(answer?.routes) ? answer.routes : Array.isArray(answer) ? answer : [];
     // "route": 1, "1" and "ROUTE 1" have all come back; with no number at all, the order has to do.
@@ -2702,7 +2726,7 @@ const nameDrafts = async (drafts: Draft[], req: RouteRequest): Promise<Naming[]>
  * the athlete has ridden, the candidates, and the router that draws and cross-references a
  * loop. Shared by a full generation and by reworking one route.
  */
-const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = null) => {
+const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = null, signal?: AbortSignal) => {
   const config = ROUTE_TYPES[req.type];
   const ownSport = config.highlightSports[0];
   progress = { step: 'highlights' };
@@ -2748,7 +2772,39 @@ const prepare = async (req: RouteRequest, tilt: Tilt, reworkOf: number | null = 
     logger.info(`[Routes] ${known.lines} ridden or saved line(s) near the start${avoid ? ', steering away from them' : ''}`);
   }
 
-  const candidates = pickCandidates(pool, req.start, req.distanceKm, req.type, avoid);
+  let candidates = pickCandidates(pool, req.start, req.distanceKm, req.type, avoid);
+
+  // Outdated highlights (the planner's settings): left out altogether when the athlete asked for
+  // that, else marked "quiet" for the AI. Komoot's list carries no dates, so the candidates' are
+  // looked up (three requests each, stored a month) within a time budget; a highlight whose dates
+  // are not known counts as fresh. Leaving out starts from every stored date in the pool, then
+  // checks the candidates that take the dropped ones' places, a few rounds at most.
+  const age = req.stale ?? staleSetting();
+  const ageUntil = Date.now() + STALE_LOOKUP_MS;
+  if (candidates.length > 0) progress = { step: 'age' };
+  if (age.hide) {
+    const dropped = staleKnown(pool, age.months);
+    for (let round = 0; ; round++) {
+      if (dropped.size > 0) {
+        pool = pool.filter(h => !dropped.has(h.id));
+        candidates = pickCandidates(pool, req.start, req.distanceKm, req.type, avoid);
+      }
+      if (round >= STALE_ROUNDS || Date.now() >= ageUntil || signal?.aborted) break;
+      const stale = await staleAmong(candidates, age.months, ageUntil - Date.now(), signal);
+      if (stale.size === 0) break;
+      stale.forEach(id => dropped.add(id));
+    }
+    if (dropped.size > 0) {
+      // Density is a quality measure: a cluster of closed paths is no cluster.
+      markDensity(pool);
+      candidates = pickCandidates(pool, req.start, req.distanceKm, req.type, avoid);
+      logger.info(`[Routes] Left out ${dropped.size} outdated highlight(s) (quiet for ${age.months}+ months)`);
+    }
+  } else if (candidates.length > 0) {
+    const stale = await staleAmong(candidates, age.months, STALE_LOOKUP_MS, signal);
+    for (const c of candidates) c.quiet = stale.has(c.id);
+    if (stale.size > 0) logger.info(`[Routes] ${stale.size} candidate(s) marked quiet (no sign of life for ${age.months}+ months)`);
+  }
   logger.info(`[Routes] ${config.label} ${req.distanceKm} km: ${pool.length} highlights within ${(reachM / 1000).toFixed(0)} km, ${candidates.length} offered to the AI`);
 
   // Every loop is routed by both engines at once and cross-referenced stretch by stretch.
@@ -2865,13 +2921,16 @@ const toNewRoute = (d: Draft, naming: Naming, req: RouteRequest, speed: { kmh: n
   };
 };
 
-const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
+const runGeneration = async (req: RouteRequest, signal: AbortSignal): Promise<PlannedRoute[]> => {
   const startedAt = Date.now();
   const { config, ownSport, reachM: _reachM, pool, avoid, measured, candidates, garminAtStart, route, routerFor, finish, komootOk } =
-    await prepare(req, trainingTilt(req));
+    await prepare(req, trainingTilt(req), null, signal);
+  stopIfCancelled(signal);
 
   // Started now, so Garmin's loops arrive while the AI is still thinking.
-  const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured) : Promise.resolve<Draft[]>([]);
+  const garminLoops = garminAtStart ? collectGarminLoops(req, pool, ownSport, measured, signal) : Promise.resolve<Draft[]>([]);
+  // A stopped generation never awaits it: a late failure must not become an unhandled rejection.
+  garminLoops.catch(() => undefined);
 
   const aiDrafts: Draft[] = [];
   /** Highlight routes that could not be routed at all (said when fewer come back than asked). */
@@ -2906,6 +2965,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     // Warmer than the plan's 0.2: the athlete presses this to see something new.
     const ask = async (limits: { stepMs?: number; quickMs?: number }): Promise<Candidate[][]> => {
       const answer = await generateJson('Route suggestions', SELECT_SYSTEM_INSTRUCTION, prompt, {
+        signal,
         temperature: 0.7, maxOutputTokens: 4096, ...limits, onModel: (m, before) => { pickedBy = m; failed.push(...before); },
         // Ids dressed up as "[id 123]" or "id 123": seen from the smallest model.
         repair: raw => raw.replace(/\[\s*id\s*(\d+)\s*\]/gi, '$1').replace(/\bid\s+(\d+)/gi, '$1')
@@ -2933,6 +2993,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
         logger.warn(`[Routes] AI answer from ${answeredBy ?? 'the model'} had no usable highlight ids, asking ${fastest} once more`);
       }
     } catch (err: any) {
+      if (isGenerationCancelled(err)) stopIfCancelled(signal, true);
       noteFailure(err);
       logger.warn(`[Routes] AI call failed: ${err.response?.data?.error?.message ?? err.message}`);
       // An unreadable answer is worth one more try on the fastest model; a used-up quota is not.
@@ -2940,11 +3001,13 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     }
     if (retry) {
       picks = await ask({ quickMs: SELECT_STEP_MS }).catch((again: any) => {
+        if (isGenerationCancelled(again)) stopIfCancelled(signal, true);
         noteFailure(again);
         logger.warn(`[Routes] AI call failed again: ${again.response?.data?.error?.message ?? again.message}`);
         return [];
       });
     }
+    stopIfCancelled(signal);
     if (picks.length === 0) {
       picks = fallbackPicks(candidates, req.count, req.distanceKm);
       source = 'highlights';
@@ -2970,7 +3033,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
     const built: Array<{ draft: Draft; tour: RoutedTour; fitted: FittedLoop } | null> = new Array(picks.length).fill(null);
     let next = 0;
     const worker = async () => {
-      while (next < picks.length) {
+      while (next < picks.length && !signal.aborted) {
         const i = next++;
         try {
           const tilt = trainingTilt(req);
@@ -2985,6 +3048,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
               pool, req.distanceKm, req.type, ownSport, route, avoid, tilt);
           // Komoot's surface for the whole line before it is shown, so it arrives with its singletrack.
           const tour = await checkSurface(req.type, await finish(fitted.tour), komootOk);
+          if (signal.aborted) return;
           built[i] = { draft: { ...makeDraft(source, tour, pool, new Set([...fitted.stops, ...fitted.detours].map(s => s.id)), ownSport, measured), via: [...fitted.stops, ...fitted.detours], aiFallback }, tour, fitted };
           // Shown straight away, with a name written in code until the AI names the batch.
           const draft = built[i]!.draft;
@@ -3001,6 +3065,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
       }
     };
     await Promise.all(Array.from({ length: Math.min(FIT_CONCURRENCY, picks.length) }, worker));
+    stopIfCancelled(signal);
 
     built.forEach((b, i) => {
       if (!b) return;
@@ -3058,6 +3123,7 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   // riders of the type ride, and in a flat country that is often the road.
   const drafts: Draft[] = [...aiDrafts];
   const loops = (await garminLoops).sort((a, b) => b.per10Km - a.per10Km);
+  stopIfCancelled(signal);
   let shown = 0;
   let checked = 0;
   for (const loop of loops) {
@@ -3099,7 +3165,9 @@ const runGeneration = async (req: RouteRequest): Promise<PlannedRoute[]> => {
   drafts.sort((a, b) => rank(b) - rank(a));
 
   progress = { step: 'naming' };
-  const names = await nameDrafts(drafts, req);
+  const names = await nameDrafts(drafts, req, signal);
+  // The last moment to stop: after this the batch replaces the suggestions on screen.
+  stopIfCancelled(signal);
   const speed = pavedSpeedKmh(req.type);
   const taken = new Set<string>();
   const routes: NewPlannedRoute[] = drafts.map((d, i) => {
@@ -3779,7 +3847,55 @@ export const editState = (id: number): { canUndo: boolean; canRedo: boolean } =>
  * Drop a route's history: once the edited line is sent to Garmin (an undo would put back the
  * old course link and orphan the new course) or the route is deleted.
  */
-export const forgetRouteEdit = (id: number): void => { editHistory.delete(id); waypointCache.delete(id); };
+export const forgetRouteEdit = (id: number): void => { editHistory.delete(id); waypointCache.delete(id); setRouteEditBase(id, null); };
+
+/**
+ * An edit session: changes are written as they are made (each one is routed against the line
+ * as it is), but count only once confirmed. The first change of a session keeps the line as it
+ * was (`editBase`, stored, so a restart mid-edit loses nothing); Done drops it, Cancel writes it
+ * back. Sending the route to Garmin confirms the edit (forgetRouteEdit()).
+ */
+const beginRouteEdit = (route: PlannedRoute): void => {
+  if (getRouteEditBase(route.id) === null) setRouteEditBase(route.id, JSON.stringify(lineOf(route)));
+};
+
+/** Done: the edited line is the route now. */
+export const finishRouteEdit = (id: number): void => setRouteEditBase(id, null);
+
+/** Saved routes whose edit was neither confirmed nor cancelled (a reload or restart mid-edit). */
+export const pendingRouteEdits = (): number[] => routesBeingEdited();
+
+/**
+ * Cancel: the line as it was before the session's first change, its Garmin course link included
+ * (the course is still that line). The session's undo steps go with it.
+ */
+/**
+ * `putBack` false: nothing was kept to put back (no change made, or the edit was already
+ * confirmed, e.g. by sending the route to Garmin), so the line stays as it is.
+ */
+export const cancelRouteEdit = (id: number): { route: PlannedRoute; putBack: boolean } => {
+  if (reshaping === id) throw new RouteError(409, 'A change is still being routed.');
+  if (sending.has(id)) throw new RouteError(409, 'This route is being sent to Garmin.');
+  const route = getPlannedRoute(id);
+  if (!route) throw new RouteError(404, 'Route not found.');
+  const base = getRouteEditBase(id);
+  let putBack = false;
+  if (base !== null) {
+    let version: LineVersion | null = null;
+    try { version = JSON.parse(base); } catch { /* unreadable: nothing to put back */ }
+    if (version?.geometry?.length) {
+      updateRouteLine(id, version);
+      putBack = true;
+      logger.info(`[Routes] Edit of "${route.name}" cancelled: line put back as it was`);
+    }
+  }
+  editHistory.delete(id);
+  waypointCache.delete(id);
+  setRouteEditBase(id, null);
+  const stored = getPlannedRoute(id);
+  if (!stored) throw new RouteError(404, 'Route not found.');
+  return { route: withEstimates(stored), putBack };
+};
 
 /**
  * One router's line for the bike type through the points, the other's when the first fails:
@@ -3844,10 +3960,15 @@ const VIA_INSERT_MIN_M = 25;
 
 /** A U-turn this close to a via point where the new stretch joins the old line is cut (metres). */
 const JOIN_TURN_M = 150;
+/** A cut span passing this close to a via point holds it, and is not cut (metres; the line is thinned to 4 m). */
+const PIN_ON_LINE_M = 20;
+/** Step along a span when looking for a via point on it (metres). */
+const PIN_SCAN_STEP_M = 10;
 
 const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedRoute> => {
   const original = getPlannedRoute(id);
   if (!original) throw new RouteError(404, 'Route not found.');
+  beginRouteEdit(original);
   const coords = original.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   const line = indexLine(coords);
   const total = line.along[line.along.length - 1];
@@ -3935,15 +4056,27 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
   // back up the road the rider just rode (a U-turn at the via point). Those turns are cut. Not
   // cut: a turn at the dropped point itself, and one the line already had (a dead end the
   // athlete dropped a point on earlier looks the same at its join, and is their choice too).
+  // Never cut: a turn with a via point (or the start) on it. The joins are the neighbouring via
+  // points, and they stay exactly where they are: cutting the in-and-back to one took the point
+  // off the line, and it was moved onto the line elsewhere (Dec 2026: dragging a point dragged
+  // the one before it along). A U-turn at a point is what Garmin's editor rides too.
   const joins = [coords[iA], coords[iB]];
   const tipOf = (l: LineIndex, st: { fromM: number; toM: number }) => l.pointAt((st.fromM + st.toM) / 2);
   const oldTips = stubsOf(line).map(st => tipOf(line, st));
   const newLine = indexLine(newCoords);
+  const holdsJoin = (st: { fromM: number; toM: number }): boolean => {
+    for (let m = st.fromM; m <= st.toM; m += PIN_SCAN_STEP_M) {
+      const p = newLine.pointAt(m);
+      if (joins.some(j => distanceKm(j, p) * 1000 <= PIN_ON_LINE_M)) return true;
+    }
+    return false;
+  };
   const turns = stubsOf(newLine).filter(st => {
     const tip = tipOf(newLine, st);
     return joins.some(j => distanceKm(j, tip) * 1000 <= JOIN_TURN_M)
       && (!to || distanceKm(to, tip) * 1000 > JOIN_TURN_M)
-      && !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M);
+      && !oldTips.some(t => distanceKm(t, tip) * 1000 <= JOIN_TURN_M)
+      && !holdsJoin(st);
   });
   if (turns.length > 0) {
     const cut = withoutSpans(newCoords, newSurface, newLine, turns);
@@ -3982,7 +4115,7 @@ const runReshape = async (id: number, change: RouteEditChange): Promise<PlannedR
 
   const config = ROUTE_TYPES[original.type];
   const pool = await fetchHighlights(original.start, Math.round(Math.max(distance, original.targetKm ?? distance) * REACH_SHARE * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
-    .catch(() => [] as Highlight[]);
+    .catch(() => [] as Highlight[]).then(withoutStale);
   markDensity(pool);
   const chosen = new Set(original.highlights.filter(h => h.chosen).map(h => h.id));
   // Without Komoot's pool the stored highlights are measured on the new line instead: kept as
@@ -4064,6 +4197,7 @@ const LOOP_ENDS_M = 300;
 const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm: number }> => {
   const original = getPlannedRoute(id);
   if (!original) throw new RouteError(404, 'Route not found.');
+  beginRouteEdit(original);
   const coords = original.geometry.map(([lat, lng, alt]) => ({ lat, lng, alt }));
   if (coords.length < 2) throw new RouteError(400, 'This route has no line to reverse.');
   const line = indexLine(coords);
@@ -4112,7 +4246,7 @@ const runReverse = async (id: number): Promise<{ route: PlannedRoute; changedKm:
 
   const config = ROUTE_TYPES[original.type];
   const pool = await fetchHighlights(original.start, Math.round(Math.max(distance, original.targetKm ?? distance) * REACH_SHARE * 1000), config.highlightSports, HIGHLIGHTS_PER_SPORT)
-    .catch(() => [] as Highlight[]);
+    .catch(() => [] as Highlight[]).then(withoutStale);
   markDensity(pool);
   const chosen = new Set(original.highlights.filter(h => h.chosen).map(h => h.id));
   const highlights = pool.length > 0
@@ -4504,6 +4638,13 @@ export const backfillSurfaces = (): Promise<void> => {
 const HIGHLIGHT_DATES_MAX_AGE_DAYS = 30;
 /** Komoot requests at a time when looking dates up (each highlight costs three). */
 const HIGHLIGHT_DATES_CONCURRENCY = 4;
+/**
+ * How long a generation may spend looking up the candidates' dates. The first time around a
+ * start that is up to ~90 highlights (about 10 s); after that they are stored for a month.
+ */
+const STALE_LOOKUP_MS = 20_000;
+/** Leaving outdated highlights out: rounds of checking the candidates that take their places. */
+const STALE_ROUNDS = 3;
 
 /**
  * A highlight counts as ridden past when a ride's track comes within about this distance: the
@@ -4580,6 +4721,79 @@ const lastRiddenPast = (highlights: Array<{ id: number; lat: number; lng: number
 };
 
 /**
+ * Dates of these highlights: the stored ones (younger than a month), and the missing ones fetched
+ * from Komoot, HIGHLIGHT_DATES_CONCURRENCY at a time, while `budgetMs` lasts. A highlight whose
+ * dates cannot be fetched is left out.
+ */
+const datesOf = async (ids: number[], budgetMs = Infinity, signal?: AbortSignal): Promise<Map<number, HighlightDates>> => {
+  const until = Date.now() + budgetMs;
+  const since = new Date(Date.now() - HIGHLIGHT_DATES_MAX_AGE_DAYS * 24 * 3600 * 1000).toISOString();
+  const found = getHighlightDates(ids, since);
+  const missing = ids.filter(n => !found.has(n));
+  // Each batch races the time left and a Stop: a slow Komoot (every request to its own timeout)
+  // ran the 'age' step far past its budget. A batch left behind still stores what it finds.
+  let open = true;
+  for (let i = 0; i < missing.length && Date.now() < until && !signal?.aborted; i += HIGHLIGHT_DATES_CONCURRENCY) {
+    const batch = missing.slice(i, i + HIGHLIGHT_DATES_CONCURRENCY);
+    const done = Promise.allSettled(batch.map(n => fetchHighlightDates(n))).then(results => {
+      results.forEach((r, k) => {
+        if (r.status !== 'fulfilled') return;
+        saveHighlightDates(batch[k], r.value);
+        if (open) found.set(batch[k], r.value);
+      });
+      return true;
+    });
+    if (!(await raceBudget(done, until - Date.now(), signal))) break;
+  }
+  open = false;
+  return found;
+};
+
+/** The work, or false once `ms` have passed or the signal aborts, whichever comes first. */
+const raceBudget = <T>(work: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | false> => {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const finish = (value: T | false) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value); };
+    const onAbort = () => finish(false);
+    const timer = Number.isFinite(ms) ? setTimeout(() => finish(false), Math.max(0, ms)) : undefined;
+    signal?.addEventListener('abort', onAbort, { once: true });
+    work.then(finish, () => finish(false));
+  });
+};
+
+const highlightIds = (highlights: Array<{ id: number }>): number[] =>
+  [...new Set(highlights.map(h => h.id).filter(n => Number.isInteger(n) && n > 0))];
+
+/** The outdated ones among these highlights, by the dates found and the athlete's rides past them. */
+const staleOf = (highlights: Array<{ id: number; lat: number; lng: number }>, dates: Map<number, HighlightDates>, months: number): Set<number> => {
+  const ridden = lastRiddenPast(highlights.filter(h => dates.has(h.id)));
+  const now = Date.now();
+  return new Set([...dates].filter(([n, d]) => isStaleHighlight({ ...d, riddenAt: ridden.get(n) ?? null }, months, now)).map(([n]) => n));
+};
+
+/** Outdated by what is stored: no Komoot request, so cheap enough for a whole pool. */
+const staleKnown = (highlights: Array<{ id: number; lat: number; lng: number }>, months: number): Set<number> => {
+  const since = new Date(Date.now() - HIGHLIGHT_DATES_MAX_AGE_DAYS * 24 * 3600 * 1000).toISOString();
+  return staleOf(highlights, getHighlightDates(highlightIds(highlights), since), months);
+};
+
+/** Outdated, with the missing dates fetched within `budgetMs`. */
+const staleAmong = async (highlights: Array<{ id: number; lat: number; lng: number }>, months: number, budgetMs: number, signal?: AbortSignal): Promise<Set<number>> =>
+  staleOf(highlights, await datesOf(highlightIds(highlights), budgetMs, signal), months);
+
+/**
+ * The pool without the highlights known to be outdated, when the athlete chose to leave them out
+ * (the planner's settings), else the pool as it is. Only stored dates: for the edits, the import
+ * and the rings on the map, which cannot wait for Komoot.
+ */
+const withoutStale = <T extends { id: number; lat: number; lng: number }>(pool: T[]): T[] => {
+  const age = staleSetting();
+  if (!age.hide || pool.length === 0) return pool;
+  const stale = staleKnown(pool, age.months);
+  return stale.size > 0 ? pool.filter(h => !stale.has(h.id)) : pool;
+};
+
+/**
  * When each highlight of a route was created and last had a tip or photo added, stored for a
  * month, plus `riddenAt`: the athlete's latest ride past it (from the ride tracks every Garmin
  * sync fetches, computed on every call). A highlight whose dates cannot be fetched is left out.
@@ -4587,19 +4801,7 @@ const lastRiddenPast = (highlights: Array<{ id: number; lat: number; lng: number
 export const highlightDates = async (id: number): Promise<Record<number, HighlightDates & { riddenAt: string | null }>> => {
   const route = getPlannedRoute(id);
   if (!route) throw new RouteError(404, 'Route not found.');
-  const ids = [...new Set(route.highlights.map(h => h.id).filter(n => Number.isInteger(n) && n > 0))];
-  const since = new Date(Date.now() - HIGHLIGHT_DATES_MAX_AGE_DAYS * 24 * 3600 * 1000).toISOString();
-  const found = getHighlightDates(ids, since);
-  const missing = ids.filter(n => !found.has(n));
-  for (let i = 0; i < missing.length; i += HIGHLIGHT_DATES_CONCURRENCY) {
-    const batch = missing.slice(i, i + HIGHLIGHT_DATES_CONCURRENCY);
-    const results = await Promise.allSettled(batch.map(n => fetchHighlightDates(n)));
-    results.forEach((r, k) => {
-      if (r.status !== 'fulfilled') return;
-      saveHighlightDates(batch[k], r.value);
-      found.set(batch[k], r.value);
-    });
-  }
+  const found = await datesOf(highlightIds(route.highlights));
   const ridden = lastRiddenPast(route.highlights.filter(h => found.has(h.id)));
   return Object.fromEntries([...found].map(([n, d]) => [n, { ...d, riddenAt: ridden.get(n) ?? null }]));
 };
@@ -4680,7 +4882,8 @@ const importLine = async (
       highlightsFailed = true;
       logger.warn(`[Routes] Import: Komoot highlights failed (${err.message}), stored without highlights`);
       return [] as Highlight[];
-    });
+    })
+    .then(withoutStale);
   markDensity(pool);
   const highlights = pool.length > 0 ? highlightsAlong(line, pool, new Set(), config.highlightSports[0]) : [];
   const issues: RouteIssue[] = [
@@ -4906,7 +5109,7 @@ export const nearbyHighlights = async (id: number): Promise<RouteHighlight[]> =>
   const coords = route.geometry.map(([lat, lng]) => ({ lat, lng }));
   const line = indexLine(coords);
   const reachM = Math.round(Math.max(route.distanceKm, route.targetKm ?? 0) * REACH_SHARE * 1000) + NEARBY_REACH_M;
-  const pool = await fetchHighlights(route.start, reachM, config.highlightSports, HIGHLIGHTS_PER_SPORT);
+  const pool = withoutStale(await fetchHighlights(route.start, reachM, config.highlightSports, HIGHLIGHTS_PER_SPORT));
   markDensity(pool);
   const passed = new Set(route.highlights.map(h => h.id));
   return pool
@@ -4933,7 +5136,7 @@ export const highlightsInView = async (id: number, center: LatLng, radiusM: numb
   if (!route) throw new RouteError(404, 'Route not found.');
   const config = ROUTE_TYPES[route.type];
   const reach = Math.max(1000, Math.min(VIEW_MAX_RADIUS_M, Math.round(radiusM)));
-  const pool = await fetchHighlights(center, reach, config.highlightSports, HIGHLIGHTS_PER_SPORT);
+  const pool = withoutStale(await fetchHighlights(center, reach, config.highlightSports, HIGHLIGHTS_PER_SPORT));
   markDensity(pool);
   const passed = new Set(route.highlights.map(h => h.id));
   return pool
@@ -4957,6 +5160,7 @@ export const stepRouteEdit = (id: number, direction: 'undo' | 'redo'): PlannedRo
   if (sending.has(id)) throw new RouteError(409, 'This route is being sent to Garmin.');
   const current = getPlannedRoute(id);
   if (!current) throw new RouteError(404, 'Route not found.');
+  beginRouteEdit(current);
   const history = editHistory.get(id);
   const from = direction === 'undo' ? history?.undo : history?.redo;
   const to = direction === 'undo' ? history?.redo : history?.undo;
@@ -4990,10 +5194,32 @@ export const generateRoutes = (req: RouteRequest): Promise<PlannedRoute[]> => {
   if (inFlight) return Promise.reject(new RouteError(409, 'Routes are already being generated.'));
   partials = [];
   lastGenerationNotice = null;
-  inFlight = runGeneration(req)
+  const abort = new AbortController();
+  generationAbort = abort;
+  inFlight = runGeneration(req, abort.signal)
     .then(routes => { lastGenerationNotice = getRouteNotice(); return routes; })
-    .finally(() => { inFlight = null; progress = null; partials = []; });
+    .finally(() => { inFlight = null; progress = null; partials = []; if (generationAbort === abort) generationAbort = null; });
   return inFlight;
+};
+
+/**
+ * Stop the running generation: the AI call is aborted at once, routing stops between routes (a
+ * Komoot or Garmin call already on its way is let finish), and nothing is stored: the
+ * suggestions stay the batch before. False when no generation is running.
+ */
+export const cancelGeneration = (): boolean => {
+  if (!generationAbort || generationAbort.signal.aborted) return false;
+  generationAbort.abort();
+  logger.info('[Routes] Generation stopped by the athlete');
+  return true;
+};
+
+/** The running generation's stop switch (cancelGeneration()). */
+let generationAbort: AbortController | null = null;
+
+/** Thrown where a stopped generation notices it; `always` when the AI call already said so. */
+const stopIfCancelled = (signal: AbortSignal | undefined, always = false): void => {
+  if (always || signal?.aborted) throw new RouteError(409, 'Route generation stopped.');
 };
 
 // ── GPX ──────────────────────────────────────────────────────────────────────

@@ -2,12 +2,12 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import {
   getRoutes, getRouteProgress, postGenerateRoutes, postRouteHome, postSaveRoute, deleteRoute,
-  postSendRouteToGarmin, postReworkRoute, postRouteForm, postReshapeRoute, postReverseRoute, postStepRouteEdit, getNearbyHighlights, apiErrorText,
+  postSendRouteToGarmin, postReworkRoute, postRouteForm, postCancelRoutes, postReshapeRoute, postReverseRoute, postStepRouteEdit, postRouteEditDone, postRouteEditCancel, getNearbyHighlights, apiErrorText,
   postFillRouteSurface, getRouteHighlightDates, postRenameRoute, postImportGarminCourse, postImportGpx, getRouteTraining,
   postSendRouteWithWorkout, postRouteMap,
   type RouteEditChange
 } from '@/api/client'
-import { HIGHLIGHT_STALE_MONTHS } from '@/utils/routes'
+import { HIGHLIGHT_STALE_MONTHS, type SavedSort } from '@/utils/routes'
 import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdjustment, RouteEffort, RouteHighlight, RouteLimits, RoutePlace, RoutePrefs, RouteProgress, RouteType, RouteMapLayers, RoutingPreference } from '@/types'
 
 /**
@@ -21,7 +21,7 @@ import type { EffortScale, HighlightDates, PlannedRoute, RouteTraining, RouteAdj
 export type RouteTab = 'suggestions' | 'saved'
 export type RouteBusy = 'save' | 'send' | 'delete' | 'rework' | 'edit'
 
-interface ActionResult { ok: boolean; error?: string }
+interface ActionResult { ok: boolean; error?: string; cancelled?: boolean }
 
 const DEFAULT_LIMITS: RouteLimits = { minKm: 10, maxKm: 250, maxCount: 10, maxWishes: 300 }
 /** Before the athlete has chosen: five AI routes, as they asked. */
@@ -53,6 +53,17 @@ export const useRoutesStore = defineStore('routes', () => {
   const adventure  = ref(false)
   /** Months without a new tip or photo after which a highlight is marked as possibly outdated. */
   const staleMonths = ref(HIGHLIGHT_STALE_MONTHS)
+  /** Outdated highlights are left out: of new routes, the map, the profile and the list. */
+  const hideStale = ref(false)
+  /** The request form folded to one line (by Generate, or the chevron); kept with the form. */
+  const formFolded = ref(false)
+  /** Stop pressed and not yet answered or finished: the link says "Stopping" meanwhile. */
+  const cancelling = ref(false)
+  /** The Stop request on its way: whether the server stopped a run (generate() waits for it). */
+  let cancelRequest: Promise<boolean> | null = null
+  /** The Saved list's search and order (this session; the list is short-lived on screen). */
+  const savedQuery = ref('')
+  const savedSort = ref<SavedSort>('newest')
   /** Build for the coach's next session: the distance follows it. */
   const matchTraining = ref(false)
   /** Variety before the wishes: one route follows them, the others head out in other directions. */
@@ -108,6 +119,14 @@ export const useRoutesStore = defineStore('routes', () => {
       // A day picked on the plan keeps its own session; the list's is the next one.
       if (!sessionDate.value) training.value = data.training ?? null
       history.value     = data.editHistory ?? {}
+      // A route left mid-edit (a reload, a restart) opens in edit mode again: its changes count
+      // only after Done, and Cancel can still put it back.
+      const pending = !loaded.value ? data.saved.find(r => data.editing?.includes(r.id)) : undefined
+      if (pending) {
+        tab.value = 'saved'
+        selectedId.value = pending.id
+        void startEdit(pending.id)
+      }
       if (!loaded.value) {
         // First load: open the form the way it was left (saved as it changes, generated or
         // not), the last start, home otherwise.
@@ -117,6 +136,8 @@ export const useRoutesStore = defineStore('routes', () => {
         if (form) { type.value = form.type; distanceKm.value = form.distanceKm; count.value = form.count; adventure.value = form.adventure }
         effort.value = data.prefs.form?.effort ?? null
         staleMonths.value = data.prefs.form?.staleMonths ?? HIGHLIGHT_STALE_MONTHS
+        hideStale.value = data.prefs.form?.hideStale === true
+        formFolded.value = data.prefs.form?.folded === true
         spread.value = data.prefs.form?.spread === true
         routing.value = data.prefs.form?.routing ?? 'garmin'
         if (data.prefs.map) mapLayers.value = { ...data.prefs.map }
@@ -182,13 +203,13 @@ export const useRoutesStore = defineStore('routes', () => {
     }
   })
 
-  watch([type, distanceKm, count, adventure, effort, staleMonths, matchTraining, spread, routing], () => {
+  watch([type, distanceKm, count, adventure, effort, staleMonths, hideStale, matchTraining, spread, routing, formFolded], () => {
     if (!loaded.value) return
     if (formTimer) clearTimeout(formTimer)
     formTimer = setTimeout(() => {
       const km = Number(distanceKm.value)
       if (!Number.isFinite(km) || km < limits.value.minKm || km > limits.value.maxKm) return
-      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, matchTraining: matchTraining.value, spread: spread.value, routing: routing.value })
+      postRouteForm({ type: type.value, distanceKm: km, count: count.value, adventure: adventure.value, effort: effort.value, staleMonths: staleMonths.value, hideStale: hideStale.value, matchTraining: matchTraining.value, spread: spread.value, routing: routing.value, folded: formFolded.value })
         .then(r => { prefs.value = r.prefs })
         .catch(err => console.warn('[Routes] form not saved:', err))
     }, FORM_SAVE_DELAY_MS)
@@ -256,6 +277,7 @@ export const useRoutesStore = defineStore('routes', () => {
     // keep acting on a route that is no longer shown.
     stopEdit()
     generating.value = true
+    cancelling.value = false
     error.value = null
     notice.value = null
     // Straight to the suggestions, which fill as the routes are drawn.
@@ -269,6 +291,7 @@ export const useRoutesStore = defineStore('routes', () => {
     try {
       const data = await postGenerateRoutes({
         start: start.value, distanceKm: distanceKm.value, type: type.value, count: count.value, wishes: wishes.value, spread: spread.value, routing: routing.value,
+        staleMonths: staleMonths.value, hideStale: hideStale.value,
         adventure: adventure.value, matchTraining: matchTraining.value && training.value !== null,
         sessionDate: matchTraining.value ? sessionDate.value : null
       })
@@ -286,13 +309,17 @@ export const useRoutesStore = defineStore('routes', () => {
       selectedId.value = same?.id ?? data.suggestions[0]?.id ?? null
       return { ok: true }
     } catch (err) {
-      error.value = apiErrorText(err) ?? 'Routes could not be generated. Try again in a moment.'
+      // Stopped by the athlete: nothing went wrong, the list is simply the one before. Only when
+      // the server says it stopped the run: a run that failed on its own as Stop was pressed
+      // keeps its error.
+      const stopped = cancelRequest ? await cancelRequest : false
+      error.value = stopped ? null : (apiErrorText(err) ?? 'Routes could not be generated. Try again in a moment.')
       // The batch it would have replaced is back: show it the way it was, with a route selected.
       batchRunning.value = false
       tab.value = before.tab
       selectedId.value = before.selectedId
       ensureSelection()
-      return { ok: false, error: error.value }
+      return { ok: false, error: error.value ?? undefined, cancelled: stopped }
     } finally {
       batchRunning.value = false
       partial.value = []
@@ -301,6 +328,26 @@ export const useRoutesStore = defineStore('routes', () => {
       progress.value = null
     }
   }
+
+  /**
+   * Stop the running generation. The AI call stops at once, routing between routes; the routes
+   * drawn so far go, the suggestions before stay. Also for a run this tab only watches (reload).
+   */
+  async function cancelGenerate(): Promise<boolean> {
+    if (!batchRunning.value || cancelling.value) return false
+    cancelling.value = true
+    cancelRequest = postCancelRoutes().then(r => r.cancelled, () => false)
+    const stopped = await cancelRequest
+    // Nothing was running any more (it had just finished or failed): Stop is usable again.
+    if (!stopped) cancelling.value = false
+    return stopped
+  }
+  // A run that ended, however it ended, leaves nothing to stop.
+  watch(generating, running => {
+    if (running) return
+    cancelling.value = false
+    cancelRequest = null
+  })
 
   function replace(route: PlannedRoute) {
     suggestions.value = suggestions.value.filter(r => r.id !== route.id)
@@ -367,11 +414,36 @@ export const useRoutesStore = defineStore('routes', () => {
     }
   }
 
-  function stopEdit() {
+  /**
+   * Leave edit mode. The edit counts (Done): leaving it any other way than Cancel (another route,
+   * a generation, another tab) keeps the changes too, as they are on screen. `confirm` false only
+   * for Cancel and for a route that is gone.
+   */
+  function stopEdit(confirm = true) {
+    const id = editingId.value
     editingId.value = null
     nearby.value = []
     covered = []
     nearbyFailed.value = false
+    if (confirm && id !== null && saved.value.some(r => r.id === id)) {
+      postRouteEditDone(id).catch(err => console.warn('[Routes] edit not confirmed:', err))
+    }
+  }
+
+  /** Cancel: the route as it was when the edit began, and out of edit mode. */
+  const cancelEdit = async (id: number): Promise<ActionResult & { notPutBack?: boolean }> => {
+    // Changes made, yet the backend had nothing kept to put back: they were confirmed meanwhile
+    // (sent to Garmin from elsewhere), and the athlete is told the line stays.
+    const hadChanges = history.value[id]?.canUndo === true
+    let notPutBack = false
+    const result = await withBusy(id, 'edit', async () => {
+      const data = await postRouteEditCancel(id)
+      notPutBack = hadChanges && !data.putBack
+      putSaved(data.route)
+      history.value = { ...history.value, [id]: { canUndo: data.canUndo, canRedo: data.canRedo } }
+      if (editingId.value === id) stopEdit(false)
+    }, 'The edit could not be cancelled.')
+    return { ...result, notPutBack }
   }
 
   /** Add highlights to the rings, leaving out what the route passes now. */
@@ -503,7 +575,7 @@ export const useRoutesStore = defineStore('routes', () => {
   const remove = (id: number) => withBusy(id, 'delete', async () => {
     await deleteRoute(id)
     forgetUndo(id)
-    if (editingId.value === id) stopEdit()
+    if (editingId.value === id) stopEdit(false)
     suggestions.value = suggestions.value.filter(r => r.id !== id)
     saved.value = saved.value.filter(r => r.id !== id)
     if (selectedId.value === id) selectedId.value = null
@@ -517,6 +589,8 @@ export const useRoutesStore = defineStore('routes', () => {
       const data = await postSendRouteToGarmin(id)
       alreadySent = data.alreadySent
       if (!alreadySent) forgetUndo(id)
+      // Sending confirms a hand edit (the backend drops what Cancel would put back): edit mode ends.
+      if (editingId.value === id) stopEdit(false)
       replace(data.route)
       tab.value = 'saved'
       selectedId.value = data.route.id
@@ -561,6 +635,7 @@ export const useRoutesStore = defineStore('routes', () => {
       workoutError = data.workoutError
       workoutWarnings = data.workoutWarnings ?? []
       forgetUndo(id)
+      if (editingId.value === id) stopEdit(false)
       replace(data.route)
       tab.value = 'saved'
       selectedId.value = data.route.id
@@ -698,10 +773,10 @@ export const useRoutesStore = defineStore('routes', () => {
 
   return {
     suggestions, saved, prefs, limits, loaded, effortScale,
-    start, type, distanceKm, count, wishes, spread, routing, mapLayers, setMapLayers, adventure, staleMonths, effort, chooseEffort, matchTraining, training, trainingKm,
+    start, type, distanceKm, count, wishes, spread, routing, mapLayers, setMapLayers, adventure, staleMonths, hideStale, formFolded, cancelling, cancelGenerate, savedQuery, savedSort, effort, chooseEffort, matchTraining, training, trainingKm,
     generating, progress, error, notice,
     tab, selectedId, busy, visible, selected, reworkSummary, reworkUnchanged, reworkNotice,
-    editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, reshape, reverse, stepEdit, loadNearbyInView,
+    editingId, nearby, nearbyFailed, canUndo, canRedo, startEdit, stopEdit, cancelEdit, reshape, reverse, stepEdit, loadNearbyInView,
     load, generate, save, rework, remove, sendToGarmin, setHome, setTab,
     rename, ensureSurface, surfaceLoading, highlightDates, importGarmin, importGpx,
     sessionDate, useSession, sendWithWorkout, batchRunning

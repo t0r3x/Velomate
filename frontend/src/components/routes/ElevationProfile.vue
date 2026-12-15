@@ -65,7 +65,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { HighlightDates, PlannedRoute } from '@/types'
-import { SURFACE_LEGEND, cumulativeKm, highlightAge, highlightTipRows, surfaceText } from '@/utils/routes'
+import { SURFACE_LEGEND, cumulativeKm, highlightAge, highlightTipRows, surfaceText, visibleHighlights } from '@/utils/routes'
 import { useDataTip } from '@/composables/useDataTip'
 import SurfaceLegend from './SurfaceLegend.vue'
 
@@ -75,6 +75,8 @@ const props = defineProps<{
   editing?: boolean
   dates?: Record<number, HighlightDates>
   staleMonths?: number
+  /** Outdated highlights are left out (the planner's settings): no badge. */
+  hideStale?: boolean
   /** The surface per point is being looked up. */
   surfaceLoading?: boolean
 }>()
@@ -171,7 +173,7 @@ const hoverSurface = computed(() => {
 /** Badges closer than this (px) are merged into one, which lists them all. */
 const BADGE_MIN_PX = 58
 const badges = computed(() => {
-  const list = [...props.route.highlights].sort((a, b) => a.atKm - b.atKm)
+  const list = [...visibleHighlights(props.route.highlights, props.dates, props.staleMonths, props.hideStale)].sort((a, b) => a.atKm - b.atKm)
   const groups: Array<typeof list> = []
   // A badge stands at its first highlight, so the next one needs room from there.
   for (const h of list) {
